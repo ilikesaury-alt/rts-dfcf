@@ -78,6 +78,11 @@ def _has_index(conn: sqlite3.Connection, index: str) -> bool:
     return row is not None
 
 
+def _has_view(conn: sqlite3.Connection, view: str) -> bool:
+    row = conn.execute("SELECT 1 FROM sqlite_master WHERE type='view' AND name=?", (view,)).fetchone()
+    return row is not None
+
+
 @dataclass(frozen=True)
 class Migration:
     """一条 schema 迁移。`id` 发布后不得改名/删除（老库会当新迁移重跑）。"""
@@ -745,6 +750,42 @@ def _check_crosssection_archive(conn: sqlite3.Connection) -> bool:
     )
 
 
+def _up_crosssection_views(conn: sqlite3.Connection) -> None:
+    """m029（2026-11-30）：横截面语义视图隔离 —— 把「两义」在物理上分开。
+
+    为什么需要（实测代价）：`crosssection_signal` 一表两义 ——
+      · **盘中快照**（percent / speed_* / vol_ratio / main_net）：入场那一刻观测到的事实；
+      · **隔夜标签**（next_day_pct）：盘中 T+2 才回填的绩效读数。
+    `SELECT *` 出来的行一半是「当时」、一半是「事后」，分析时混用即得出**相反结论**
+    （2026-11-30 实测：用 next_day_pct 判断「涨起来不能下手」与盘中「入场后 61.6%
+    继续涨、中位 +0.25pp」完全相反；同轮分析至少误判三次）。
+
+    做法：建两个视图把语义**在 SQL 层**钉死，而不是靠人记住 ——
+      · `v_cs_intraday`：**不含** next_day_pct。盘中/实时分析的唯一入口；
+        想混用标签会直接 `no such column`，编译期就失败。
+      · `v_cs_labeled`：仅含已回填标签的行。回测/研究/IC 分析的唯一入口。
+
+    ⚠ 不改任何表的物理结构、不改写侧、不改既有查询（旧代码照跑）；纯增量视图。
+    ⚠ 视图只做**列裁剪 + 行裁剪**，不做任何计算 —— 口径仍在 `crosssection_store` 单源。
+    """
+    conn.execute(
+        "CREATE VIEW IF NOT EXISTS v_cs_intraday AS "
+        "SELECT date, round_seq, symbol, name, price, percent, speed_1, speed_3, speed_5, "
+        "amount_surge, vol_ratio, pct_rank, main_net, updated_at "
+        "FROM crosssection_signal"
+    )
+    conn.execute(
+        "CREATE VIEW IF NOT EXISTS v_cs_labeled AS "
+        "SELECT date, round_seq, symbol, name, price, percent, speed_1, speed_3, speed_5, "
+        "amount_surge, vol_ratio, pct_rank, main_net, updated_at, next_day_pct "
+        "FROM crosssection_signal WHERE next_day_pct IS NOT NULL"
+    )
+
+
+def _check_crosssection_views(conn: sqlite3.Connection) -> bool:
+    return _has_view(conn, "v_cs_intraday") and _has_view(conn, "v_cs_labeled")
+
+
 # ── 迁移总表（顺序即执行顺序；只在末尾追加）──
 MIGRATIONS: list[Migration] = [
     add_column(
@@ -923,6 +964,12 @@ MIGRATIONS: list[Migration] = [
         desc="crosssection_signal 补存档维度：main_net（画像资金）+ next_day_pct（次日收盘标签，盘后回填）",
         check=_check_crosssection_archive,
         up=_up_crosssection_archive,
+    ),
+    Migration(
+        id="m029_crosssection_views",
+        desc="横截面语义视图隔离：v_cs_intraday（盘中事实·无标签）/ v_cs_labeled（回测·仅已回填）",
+        check=_check_crosssection_views,
+        up=_up_crosssection_views,
     ),
 ]
 

@@ -198,6 +198,7 @@ class TestMigrationCatalog:
             "m026_offboard_evidence_chain",
             "m027_crosssection_signal",
             "m028_crosssection_archive",
+            "m029_crosssection_views",
         ]
 
     def test_every_migration_has_desc(self):
@@ -265,6 +266,56 @@ class TestInitDbIntegration:
         try:
             state = mig.migration_state(conn)
             assert set(state.values()) == {"applied"}, state
+        finally:
+            conn.close()
+
+    def test_crosssection_intraday_view_hides_next_day_label(self, tmp_path, monkeypatch):
+        """m029：盘中视图**不得**暴露 `next_day_pct`（语义隔离的物理保证）。
+
+        动机（2026-11-30 实测）：`crosssection_signal` 一表两义 —— 盘中快照
+        （percent/speed_*/vol_ratio）与隔夜标签（next_day_pct）时效不同，
+        `SELECT *` 混用会得出**相反结论**（用 next_day_pct 判断「不能下手」，
+        而盘中入场后 61.6% 继续涨 / 中位 +0.25pp）。
+
+        本守卫是**编译期**隔离：任何试图在盘中分析里取该列的代码会直接
+        `no such column` 失败，而不是悄悄算错。
+        """
+        p = tmp_path / "views.db"
+        conn = _init_db_at(p, monkeypatch)
+        try:
+            intraday_cols = {r[1] for r in conn.execute("PRAGMA table_info(v_cs_intraday)").fetchall()}
+            assert intraday_cols, "v_cs_intraday 未创建"
+            assert "next_day_pct" not in intraday_cols, f"盘中视图混入了隔夜标签：{sorted(intraday_cols)}"
+            # 盘中视图必须带齐实时决策所需的快照列（缺列 = 静默降级）
+            for required in ("date", "round_seq", "symbol", "percent", "speed_1", "vol_ratio", "main_net"):
+                assert required in intraday_cols, f"盘中视图缺列 {required}"
+
+            labeled_cols = {r[1] for r in conn.execute("PRAGMA table_info(v_cs_labeled)").fetchall()}
+            assert "next_day_pct" in labeled_cols, "回测视图必须含标签列"
+        finally:
+            conn.close()
+
+    def test_crosssection_labeled_view_only_has_backfilled_rows(self, tmp_path, monkeypatch):
+        """m029：`v_cs_labeled` 只含**已回填**标签的行（未回填 = 不可用于回测）。
+
+        若把 `next_day_pct IS NULL` 的行也放进来，任何 `AVG(next_day_pct)`
+        都会被「还没到期」的行稀释 —— 这是回测口径的静默失真。
+        """
+        p = tmp_path / "labeled.db"
+        conn = _init_db_at(p, monkeypatch)
+        try:
+            conn.execute(
+                "INSERT INTO crosssection_signal(date, round_seq, symbol, name, price, percent, updated_at, next_day_pct)"
+                " VALUES('2026-11-27', 100, 'SZ300001', 't', 10.0, 1.0, 'x', 3.5)"
+            )
+            conn.execute(
+                "INSERT INTO crosssection_signal(date, round_seq, symbol, name, price, percent, updated_at, next_day_pct)"
+                " VALUES('2026-11-28', 101, 'SZ300002', 't', 10.0, 1.0, 'x', NULL)"
+            )
+            conn.commit()
+            assert conn.execute("SELECT COUNT(*) FROM v_cs_intraday").fetchone()[0] == 2
+            assert conn.execute("SELECT COUNT(*) FROM v_cs_labeled").fetchone()[0] == 1
+            assert conn.execute("SELECT symbol FROM v_cs_labeled").fetchone()[0] == "SZ300001"
         finally:
             conn.close()
 

@@ -9,10 +9,11 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from scanner.config import CS_KEEP_DAYS, now_beijing
+from scanner.trading_session import nth_trading_day_after
 from scanner.utils import EXTERNAL_FAILURES, to_float
 
 logger = logging.getLogger(__name__)
@@ -107,9 +108,36 @@ def backfill_next_day(conn: sqlite3.Connection, adapter: Any, signal_date: str |
     # `_next_bar_is_next_session` 复用 B 段单源（onboard_anomaly 同款），不复制第二份。
     from scanner.offboard_watch import _next_bar_is_next_session, load_offboard_klines
 
-    by_symbol: dict[str, list[str]] = {}
+    # 🔴 补取预算预筛（2026-11-30 性能修复）：**在发起任何网络请求之前**，先把
+    # 「即使取回 K 线也必然被防呆③跳过」的 (date, symbol) 剔掉。
+    #
+    # 判据：`d` 之后第 1 个交易日 >= today ⇒ 次日 bar 只可能是今日盘中 bar ⇒ 必跳。
+    # 这是**纯内存日期运算**（`nth_trading_day_after` 无 IO），结论与防呆③ 完全等价
+    # —— 只是把判定提前到取数之前，不改变任何标签口径。
+    #
+    # 为什么必须前置（实测）：`load_offboard_klines` 会对入参里所有「当日未缓存」的票
+    # **全量并发补取**。而每个交易日**首轮**，昨日信号的「次日」恰好 == 今天
+    # （防呆③ 把它们全拦下），却仍然对 1000+ 只票发真实网络请求 ——
+    # 2026-11-30 09:36 单轮补取并写入 `offboard_kline_cache` **1223 只**，
+    # 11-27 09:33 同样 1138 只，正是「每天第一次启动要等几分钟才出首屏」的来源。
+    # 预筛后这些 tick 一行都不发请求（缓存本就 miss，取了也是白取）。
+    #
+    # ⚠ 只提前「必然出不了标签」的判定，**不做任何宽松化**：能出标签的行照旧走下方
+    #   完整的防呆①②③，语义与改前逐字节一致。
+    eligible: dict[str, list[str]] = {}
     for d, sym in rows:
-        by_symbol.setdefault(str(sym), []).append(str(d))
+        d, sym = str(d), str(sym)
+        try:
+            nxt_min = nth_trading_day_after(date.fromisoformat(d), 1)
+        except ValueError:
+            continue  # 脏日期：验不了就不产出（与 _next_bar_is_next_session 同款保守）
+        if nxt_min is None or nxt_min.isoformat() >= today:
+            continue  # 最早可能的「次日」尚未定稿 ⇒ 本轮无论如何都出不了标签
+        eligible.setdefault(sym, []).append(d)
+    if not eligible:
+        return 0
+
+    by_symbol = eligible
 
     filled = 0
     now = _now().isoformat(timespec="seconds")
@@ -171,6 +199,37 @@ def _hydrate_persist(conn: sqlite3.Connection, date: str) -> dict[str, int]:
         logger.warning("横截面 persist 恢复失败（退化为从零计数）: %s: %s", type(e).__name__, e)
         return {}
     return {str(sym): int(n) for sym, n in rows}
+
+
+def _hydrate_first_seen(conn: sqlite3.Connection, date: str) -> dict[str, tuple[int, float | None]]:
+    """从当日的 `crosssection_signal` 行**恢复「首进时刻 + 首进涨幅」**（重启/跨日首轮）。
+
+    语义与写侧同源：写侧只在该票**当日第一次**进 p95+ 时记账、此后不再改写
+    ⇒ 恢复口径就是「该票当日最小的 `round_seq` 对应的 `percent`」。
+
+    不恢复的后果（与 `_hydrate_persist` 同因，2026-11-30）：「早盘低位」是**当日早先
+    发生的事实**。盘中午重启后若从空表开始，所有票都被当成「刚首进」，加速位对全部
+    票同时生效 ⇒ 等于没排序（且把真正早盘首进的票的优先级稀释掉）。
+
+    fail-open：表未建/查询失败 ⇒ `{}`（退化为旧行为，绝不阻断 observe）。
+    """
+    try:
+        rows = conn.execute(
+            "SELECT symbol, round_seq, percent FROM crosssection_signal s "
+            "WHERE date=? AND round_seq = ("
+            "  SELECT MIN(round_seq) FROM crosssection_signal s2 WHERE s2.date=s.date AND s2.symbol=s.symbol"
+            ")",
+            (date,),
+        ).fetchall()
+    except EXTERNAL_FAILURES as e:
+        logger.warning("横截面首进时刻恢复失败（退化为从零记账）: %s: %s", type(e).__name__, e)
+        return {}
+    out: dict[str, tuple[int, float | None]] = {}
+    for sym, rs, pct in rows:
+        pct_v = to_float(pct, None)
+        out[str(sym)] = (int(rs), pct_v if pct_v is not None else None)
+    return out
+
 
 def _load_rows(conn: sqlite3.Connection, date: str) -> list[sqlite3.Row]:
     conn.row_factory = sqlite3.Row

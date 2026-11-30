@@ -217,6 +217,7 @@ python -m scanner.hot_watch --offline-demo   # 12 条内置样本逐条核对，
 
 ### 横截面异动观察层（`scanner/crosssection.py`，m027）
 并列观察层，与飙升榜解耦（榜空轮照记），只写 `crosssection_signal`、**不进 B 段冻结表/回测口径**。`RTS_CROSSSECTION=0` 一键关，`python -m scanner.crosssection --health` 离线核对；60s/轮·预热 6 轮·`≡` 段·限频注意等细节见 COMMANDS.md。⚠ 画像「主力资金」单源=东财 f62（`market_extra_cache`），**勿用**雪球 screener 的 `main_net_inflows`（非 f62 口径，42% 符号相反）。
+- 🔴 **`crosssection_signal` 一表两义，分析必须走视图**（m029）：`percent`/`speed_*`/`vol_ratio`/`main_net` 是**盘中快照**（入场那一刻的事实），`next_day_pct` 是**隔夜标签**（T+2 才回填的绩效）。混用会得出**相反结论**——2026-11-30 实测：按 `next_day_pct` 判「涨起来不能下手」，而盘中口径是「入场后 61.6% 继续涨、中位 +0.25pp」。**实时分析只用 `v_cs_intraday`（物理上无标签列，取即报错）；回测/IC 只用 `v_cs_labeled`（仅已回填行）**。守卫 `test_crosssection_intraday_view_hides_next_day_label`。
 ## Architecture
 
 ```

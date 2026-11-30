@@ -19,6 +19,7 @@ import scanner.crosssection as cs
 import scanner.crosssection_store as cs_store
 import scanner.crosssection_view as cs_view
 import scanner.market_extra as me
+import scanner.offboard_watch as cs_offboard
 from scanner.config import BEIJING_TZ, now_beijing
 from scanner.db.migrations import run_migrations
 from scanner.offboard_watch import _save_klines
@@ -735,6 +736,80 @@ class TestSignalRanking:
         # 档位优先：顶部(0.999, 3轮) 仍排在 中部(0.98, 4轮) 之前。
         assert cs.signal_sort_key(less_persist) < cs.signal_sort_key(lower_pct)
 
+
+class TestEarlyLowBoost:
+    """早盘低位加速（2026-11-30）：首进 <10:00 且 <3% 的票在展示序里提前。
+
+    动机（用户原话）：「虽然进入展示的[涨幅低]的很少，尤其是早上。但是只要能进入的，
+    感觉后续走势都还不错」。实测早盘×首进<3% 的 hit≥7% 25.8% / 平均 +2.13%
+    （全场最强），且该组合里 persist 低的反优于 persist 高的 ⇒ 必须排在轮次之前。
+    """
+
+    def test_is_early_low_boundaries(self):
+        """边界：10:00 整不算早盘；3.0% 整不算低位（严格小于）；缺值 fail-open。"""
+        assert cs_view._is_early_low((93500, 1.5)) is True
+        assert cs_view._is_early_low((95959, 2.99)) is True
+        assert cs_view._is_early_low((100000, 1.5)) is False, "10:00 整已过早盘"
+        assert cs_view._is_early_low((93500, 3.0)) is False, "3% 整不加速（严格小于）"
+        assert cs_view._is_early_low((140000, 1.0)) is False, "午后首进不加速"
+        assert cs_view._is_early_low((93500, None)) is False, "涨幅缺失 ⇒ 不虚构加速"
+        assert cs_view._is_early_low(None) is False, "无首进记录"
+
+    def test_early_low_breaks_tie_within_same_quality_tier(self):
+        """核心语义：**同一质量档内**，早盘低位票优先于非早盘低位的同档票。
+
+        ⚠ 加速位在质量层**之后**（不是之前），原因：`_quality_rank` 已内嵌 persist
+        （persist≥13 给 3/4 档），而实测早盘低位票里 51.6% 本身就是 persist≥13
+        —— 它们本就能拿到最高质量档，加速位只需在同档内做区分即可。
+        把加速位提到质量层之前会**破坏**「确实是异动」这个前置条件。
+        """
+        early_low = {
+            "symbol": "SZ300001", "persist": 13, "pct_rank": 0.96,
+            "early_low": True, "consistency": "全正", "volume_price": "配合",
+        }
+        same_tier_normal = {
+            "symbol": "SZ300002", "persist": 13, "pct_rank": 0.96,
+            "early_low": False, "consistency": "全正", "volume_price": "配合",
+        }
+        # 同质量档（quality_rank 均为 3 = 强持续）⇒ 早盘低位胜出
+        assert cs.signal_sort_key(early_low) < cs.signal_sort_key(same_tier_normal)
+
+    def test_early_low_does_not_override_lower_quality(self):
+        """反向守卫：加速位**不得**越质量层 —— 低质量档的早盘低位票不应压过高档票。
+
+        这条守的是「质量层是前置条件」：加速只回答「同质量里谁更值得看」，
+        不回答「这只票是否值得看」。
+        """
+        low_quality_early = {
+            "symbol": "SZ300001", "persist": 5, "pct_rank": 0.96,   # quality_rank=1（中部）
+            "early_low": True, "consistency": None, "volume_price": None,
+        }
+        high_quality_normal = {
+            "symbol": "SZ300002", "persist": 13, "pct_rank": 0.999,  # quality_rank=4（双强）
+            "early_low": False, "consistency": "全正", "volume_price": "配合",
+        }
+        assert cs.signal_sort_key(high_quality_normal) < cs.signal_sort_key(low_quality_early)
+
+    def test_quality_still_outranks_early_low(self):
+        """质量层仍在加速位之前：质量差的早盘低位票不得压过质量好的票。"""
+        weak_early_low = {
+            "symbol": "SZ300001", "persist": 5, "pct_rank": 0.96,
+            "early_low": True, "consistency": None, "volume_price": None,
+        }
+        strong_normal = {
+            "symbol": "SZ300002", "persist": 5, "pct_rank": 0.96,
+            "early_low": False, "consistency": "全正", "volume_price": "配合",
+        }
+        assert cs.signal_sort_key(strong_normal) < cs.signal_sort_key(weak_early_low)
+
+    def test_no_early_low_recovers_original_order(self):
+        """回退：全部无 early_low 时，排序退化为改前逐位相同（零行为漂移）。"""
+        a = {"symbol": "SZ300001", "persist": 10, "pct_rank": 0.99,
+             "amount_surge": 2.0, "vol_ratio": 1.5, "consistency": "全正", "volume_price": "配合"}
+        b = {**a, "symbol": "SZ300002", "persist": 3}
+        # 改前口径：分组 → 质量 → 档位 → 轮次 → 分位 → 额涌 → 量比
+        assert cs.signal_sort_key(a) < cs.signal_sort_key(b)
+
     def test_block_shows_sort_legend_and_observe_sorts(self, monkeypatch, db):
         monkeypatch.setattr(cs_view, "CS_DISPLAY_MAX_PERCENT", 100.0)  # 展示闸已拆到 view 模块
         feed = _Feed()
@@ -994,6 +1069,52 @@ class TestBackfillNextDay:
         _save_klines(db, {sym: _bars_by_date([(s2, 11.0)])}, now_beijing().date().isoformat())
         _insert_cs_signal(db, sym, s1)
         assert cs.backfill_next_day(db, None) == 0
+
+    def test_never_fetches_klines_that_cannot_produce_label(self, db, monkeypatch):
+        """补取预算预筛（2026-11-30）：必然被防呆③跳过的票，**一行请求都不发**。
+
+        回归现场：每个交易日**首轮**，昨日信号的「次日」恰好 == 今天（防呆③ 全拦下），
+        但改前仍对入参里 1000+ 只票全量并发补取 —— 实测 2026-11-30 09:36 单轮写
+        `offboard_kline_cache` 1223 只、11-27 09:33 1138 只，正是「每天第一次启动
+        要等几分钟才出首屏」的来源。
+
+        守卫方式：让 `load_offboard_klines` 记录**实际收到的 fetch 入参**，
+        断言「今日盘中 bar 的票」一个都不在里面（同时标签不该产出）。
+        """
+        today = now_beijing().date().isoformat()
+        prev = (now_beijing().date() - _td(days=1)).isoformat()
+        blocked_sym = "SZ300201"   # 次日 == today ⇒ 必跳
+        normal_sym = "SZ300202"    # 次日 == 昨天（已定稿）⇒ 正常出标签
+        s1, s2 = _last_sessions(2)
+        _save_klines(
+            db,
+            {
+                blocked_sym: _bars_by_date([(prev, 10.0), (today, 11.0)]),
+                normal_sym: _bars_by_date([(s1, 10.0), (s2, 11.0)]),
+            },
+            today,
+        )
+        _insert_cs_signal(db, blocked_sym, prev)
+        _insert_cs_signal(db, normal_sym, s1)
+
+        seen: list[list[str]] = []
+        real_loader = cs_offboard.load_offboard_klines
+
+        def _spy(conn, adapter, symbols, *a, **kw):
+            seen.append(list(symbols))
+            return real_loader(conn, adapter, symbols, *a, **kw)
+
+        monkeypatch.setattr(cs_offboard, "load_offboard_klines", _spy)
+        assert cs.backfill_next_day(db, None) == 1  # 只有 normal_sym 产出
+
+        assert seen, "预筛后仍应有票去读缓存（正常票）"
+        passed = {s for chunk in seen for s in chunk}
+        assert blocked_sym not in passed, f"必然跳过的票不得进入取数入参：{passed}"
+        assert normal_sym in passed
+        pct = db.execute(
+            "SELECT next_day_pct FROM crosssection_signal WHERE symbol=?", (blocked_sym,)
+        ).fetchone()[0]
+        assert pct is None, "防呆③ 语义不得被预筛改动（仍不产出盘中价标签）"
 
 
 # -- 10. 雪球数据源（2026-11-16）--
