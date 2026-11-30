@@ -12,9 +12,6 @@ from typing import Any, Mapping
 from scanner.config import (
     CS_DISPLAY_MAX_PERCENT,
     CS_DISPLAY_MIN_MAIN_NET,
-    CS_EARLY_LOW_BEFORE,
-    CS_EARLY_LOW_ENABLED,
-    CS_EARLY_LOW_MAX_PCT,
     CS_PCT_BAND_MID,
     CS_PCT_BAND_TOP,
     CS_PERSIST_MIN,
@@ -294,39 +291,6 @@ def _display_group(s: Mapping[str, Any]) -> int:
         return _GROUP_NEW
     return _GROUP_MID
 
-def _is_early_low(first_seen: tuple[int, float | None] | None) -> bool:
-    """「早盘低位首进」加速位（2026-11-30）。
-
-    判据（两条同时满足，缺一不可）：
-      ① 首进时刻 < `CS_EARLY_LOW_BEFORE`（默认 100000 = 10:00 前）；
-      ② 首进涨幅 < `CS_EARLY_LOW_MAX_PCT`（默认 3%，严格小于）。
-
-    ## 为什么是「首进」而不是「当前」
-    用户体感（原话）：「进入展示的[涨幅低]的很少，尤其是早上。但是只要能进入的，
-    感觉后续走势都还不错」。关键在于**入场那一刻的位置** —— 一只票从 1% 涨到 8%
-    后，当前涨幅是 8%（追高），但它的首进是 1%（低位）。用当前涨幅判会把两者
-    混为一谈，而首进涨幅才是「当初值不值得看」的度量。
-
-    ## 实测（9 个交易日 / 7349 个首进快照）
-    早盘(09:30-10:00) × 首进 0-3% ⇒ hit≥7% 25.8% / 平均次日 +2.13%（全场最强）；
-    早盘 × 3-7% ⇒ 10.2% / -1.58%；午后 × 0-3% ⇒ 21.0% / +0.97%。
-    且该组合里 persist<5 的 hit（30.0%）反高于 persist≥5（25.1%）——
-    说明**首进位置比持续性更有预测力**，故加速位排在质量层之后、轮次之前。
-
-    ## 边界
-    - 缺值（首进涨幅 None / 无记录）⇒ False（fail-open 到原排序，不虚构加速）。
-    - 纯展示层：不增删票、不改落库、不改信号集合。`RTS_CS_EARLY_LOW=0` 回退。
-    - ⚠ 样本仅 9 个交易日且被 11-26 暴涨日放大；按「有依据的偏置」而非
-      「已验证结论」对待，20+ 交易日后须复核（见 config docstring）。
-    """
-    if not CS_EARLY_LOW_ENABLED or not first_seen:
-        return False
-    round_seq, pct = first_seen
-    if pct is None:
-        return False
-    return int(round_seq) < CS_EARLY_LOW_BEFORE and float(pct) < CS_EARLY_LOW_MAX_PCT
-
-
 def _display_pct_ok(s: Mapping[str, Any]) -> bool:
     """展示涨幅闸：只挡明确超过上限的票；缺值无法判 ⇒ fail-open 照常展示。
     与 `_display_flow_ok` 同纪律：只在两个展示出口调用，信号仍全部落库、排序键不变。
@@ -356,8 +320,7 @@ def signal_sort_key(s: Mapping[str, Any]) -> tuple[float, ...]:
 
     先分组（稳定锚点），再比质量/持续/强度：
       展示分组（持续 > 中间 > 新进）
-      → 质量层(全正·配合 > 全正·— > 其余) → **早盘低位加速** → 当日轮次
-      → 横截面分位 → 额涌 → 量比。
+      → 质量层(全正·配合 > 全正·— > 其余) → 当日轮次 → 横截面分位 → 额涌 → 量比。
     返回「越小越靠前」的元组（各键取负）。轮次/分位等缺值按 0 参与，
     与 `_zscore` 的缺值纪律一致：缺值是「未知」而非「很强」。
 
@@ -381,8 +344,6 @@ def signal_sort_key(s: Mapping[str, Any]) -> tuple[float, ...]:
         -float(_display_group(s)),
         -float(_quality_rank(s)),
         -float(_rank_tier(s)),
-        # 早盘低位加速（2026-11-30）：1 = 早盘 + 首进 <3%，0 = 其余。只提前不增删。
-        -float(1.0 if s.get("early_low") else 0.0),
         -float(s.get("persist") or 0),
         -float(s.get("pct_rank") or 0.0),
         -float(s.get("amount_surge") or 0.0),

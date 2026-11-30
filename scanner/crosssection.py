@@ -155,7 +155,6 @@ from scanner.config import (
     CS_XQ_RANK_WINDOW,
 )
 from scanner.crosssection_store import (  # noqa: F401 - 保留 crosssection 兼容导入面
-    _hydrate_first_seen,
     _hydrate_persist,
     _load_rows,
     _persist,
@@ -175,7 +174,6 @@ from scanner.crosssection_view import (  # noqa: F401 - 同上
     _flow_gate_note,
     _fmt_main_net,
     _fmt_num,
-    _is_early_low,
     _pct_band,
     _pct_gate_note,
     _section,
@@ -212,11 +210,6 @@ _state: dict[str, Any] = {
     "last_signals": [],
     # 当日各票「出现过信号」的轮次数（层内持续性，2026-11-16）。跨日清零。
     "persist": {},
-    # 当日各票**首次进入 p95+** 时的 (round_seq, percent)（2026-11-30「早盘低位加速」）。
-    # 首进即冻结、当日不再改写；跨日清零。排序键用它算 `early_low` 加速位。
-    # 为什么必须在**写侧**记：首进时刻一旦过去就无从还原 —— 后续轮次的
-    # `round_seq`/`percent` 都是「现在」的值，不是「当初」的值。
-    "first_seen": {},
     "health": {
         "enabled": CS_ENABLED,
         "state": "no_data",
@@ -728,10 +721,6 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
             _state["stale_rounds"] = 0
             _state["last_signals"] = []
             _state["persist"] = _hydrate_persist(conn, today)
-            # 首进时刻/涨幅从 DB 恢复（2026-11-30）：盘中午重启时，「早盘低位」这个
-            # 属性属于**当日早先发生的事实**，重启不该抹掉 —— 否则重启后所有票都
-            # 被当成「刚首进」，加速位整天失效（与 persist 恢复同因）。
-            _state["first_seen"] = _hydrate_first_seen(conn, today)
 
     board = _board_map(board_items)
     if board:
@@ -835,15 +824,9 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
         # 先累计本轮各票的持续性（在过滤前计数：只要本轮进了 p95+ 就算一次出现）。
         with _lock:
             persist_counts = _state["persist"]
-            first_seen = _state["first_seen"]
-        round_seq_now = int(now.strftime("%H%M%S"))
         for sym in cur_round:
             if pcts[sym] >= CS_P95:
                 persist_counts[sym] = persist_counts.get(sym, 0) + 1
-                # 首进即冻结（2026-11-30「早盘低位加速」）：只记**第一次**进 p95+ 的
-                # 时刻与涨幅，此后当日不再改写 —— 首进属性一旦过去就无从还原。
-                if sym not in first_seen:
-                    first_seen[sym] = (round_seq_now, cur_round[sym].get("percent"))
         for sym, row in cur_round.items():
             if pcts[sym] < CS_P95:
                 continue  # 只留当轮横截面 p95+
@@ -881,10 +864,6 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
                     "consistency": _consistency(speeds1.get(sym), speeds3.get(sym), speeds5.get(sym)),
                     "volume_price": _volume_price(surges.get(sym), speeds1.get(sym)),
                     "persist": persist_counts.get(sym, 1),
-                    # 早盘低位加速位（2026-11-30）：首进时刻 < 10:00 且首进涨幅 < 3%。
-                    # 只进**排序键**（`signal_sort_key` 第 3 位），不改信号集合/落库/展示闸。
-                    # 实测依据见 `config_crosssection.CS_EARLY_LOW_*`。
-                    "early_low": _is_early_low(first_seen.get(sym)),
                 }
             )
         signals.sort(key=signal_sort_key)

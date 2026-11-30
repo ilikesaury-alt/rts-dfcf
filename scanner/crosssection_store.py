@@ -201,36 +201,6 @@ def _hydrate_persist(conn: sqlite3.Connection, date: str) -> dict[str, int]:
     return {str(sym): int(n) for sym, n in rows}
 
 
-def _hydrate_first_seen(conn: sqlite3.Connection, date: str) -> dict[str, tuple[int, float | None]]:
-    """从当日的 `crosssection_signal` 行**恢复「首进时刻 + 首进涨幅」**（重启/跨日首轮）。
-
-    语义与写侧同源：写侧只在该票**当日第一次**进 p95+ 时记账、此后不再改写
-    ⇒ 恢复口径就是「该票当日最小的 `round_seq` 对应的 `percent`」。
-
-    不恢复的后果（与 `_hydrate_persist` 同因，2026-11-30）：「早盘低位」是**当日早先
-    发生的事实**。盘中午重启后若从空表开始，所有票都被当成「刚首进」，加速位对全部
-    票同时生效 ⇒ 等于没排序（且把真正早盘首进的票的优先级稀释掉）。
-
-    fail-open：表未建/查询失败 ⇒ `{}`（退化为旧行为，绝不阻断 observe）。
-    """
-    try:
-        rows = conn.execute(
-            "SELECT symbol, round_seq, percent FROM crosssection_signal s "
-            "WHERE date=? AND round_seq = ("
-            "  SELECT MIN(round_seq) FROM crosssection_signal s2 WHERE s2.date=s.date AND s2.symbol=s.symbol"
-            ")",
-            (date,),
-        ).fetchall()
-    except EXTERNAL_FAILURES as e:
-        logger.warning("横截面首进时刻恢复失败（退化为从零记账）: %s: %s", type(e).__name__, e)
-        return {}
-    out: dict[str, tuple[int, float | None]] = {}
-    for sym, rs, pct in rows:
-        pct_v = to_float(pct, None)
-        out[str(sym)] = (int(rs), pct_v if pct_v is not None else None)
-    return out
-
-
 def _load_rows(conn: sqlite3.Connection, date: str) -> list[sqlite3.Row]:
     conn.row_factory = sqlite3.Row
     return conn.execute(
