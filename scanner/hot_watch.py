@@ -506,8 +506,9 @@ def build_candidates(
             volume_ratio=vr_map.get(symbol, 0.0),
         )
         # 资金流出：**门在通用门里**（2026-09-16 由原先此处那段
-        # `ff_pct <= HOT_FUND_FLOW_FILTER_THRESHOLD` 独立判定并入，阈值仍派生自
-        # FUND_OUTFLOW_NET_PCT 单一来源）；**标记**则一律取数，不受开关影响。
+        # 「ff_pct ≤ 资金流出阈值」独立判定并入，阈值取 FUND_OUTFLOW_NET_PCT
+        # 单一来源，2026-12-02 起不再经 hot_watch 的派生别名）；**标记**则一律取数，
+        # 不受开关影响。
         # 关掉门（HOT_FUND_FLOW_FILTER_ENABLED=0）后，净流出的票仍在结果里、
         # 但行尾带 ▼ —— 门是策略，标记是告知，两者刻意分开。
         ff_pct = flow_pct_map.get(symbol)

@@ -26,15 +26,24 @@ from scanner.view.assemble import build_scan_view
 
 
 def test_threshold_is_single_source_minus_8():
-    """阈值单源 -8.0：hot_watch 派生展示门与主门同值。
+    """阈值单源 -8.0：hot_watch 展示门与主门同值。
 
     2026-09-16：原「回马枪扫描期前置门 -5.0」随 comeback.py 删除而消失
     （`COMEBACK_REENTRY_FUND_FLOW_LOW` 已从 config 移除），子集关系不复存在。
+
+    2026-12-02：原第二句断言的 `HOT_FUND_FLOW_FILTER_THRESHOLD` 派生别名已删
+    （生产零消费方，多一个「看起来能调的旋钮」）。改为**直接锁比较动作确实用
+    同一个单源** —— 这才是本测试的原意，比断言别名等值更贴题。
     """
-    from scanner.config import HOT_FUND_FLOW_FILTER_THRESHOLD
+    from scanner.config import HOT_FUND_FLOW_FILTER_ENABLED
+    from scanner.display_gates import fund_outflow_hit
 
     assert FUND_OUTFLOW_NET_PCT == -8.0
-    assert HOT_FUND_FLOW_FILTER_THRESHOLD == FUND_OUTFLOW_NET_PCT
+    # 全仓唯一的资金流出比较点必须直接以单源为阈值（不再经任何派生别名）
+    assert fund_outflow_hit(FUND_OUTFLOW_NET_PCT) is True
+    assert fund_outflow_hit(FUND_OUTFLOW_NET_PCT + 0.01) is False
+    # 展示门开关仍在（门的启停与阈值单源是两件事）
+    assert HOT_FUND_FLOW_FILTER_ENABLED in (0, 1)
 
 
 def test_is_fund_outflow_boundaries():

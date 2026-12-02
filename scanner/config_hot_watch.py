@@ -9,7 +9,7 @@ from scanner.config_scoring import (  # noqa: F401 (B 段两层涨幅带派生�
     MOMENTUM_LAUNCH_TODAY_MAX,
     MOMENTUM_LAUNCH_TODAY_MIN,
 )
-from scanner.config_sources import FUND_OUTFLOW_NET_PCT  # noqa: F401 (资金流出阈值单源)
+from scanner.config_sources import FUND_OUTFLOW_NET_PCT  # noqa: F401 (资金流出阈值单源·re-export：本模块不再派生别名，消费方直接引用它)
 
 HOT_WATCH_ENABLED = os.environ.get("RTS_HOT_WATCH", "1") != "0"
 
@@ -55,13 +55,12 @@ HOT_BEAUTY_GATE_ENABLED = int(os.environ.get("RTS_HOT_BEAUTY_GATE", "1"))
 # 资金流过滤（2026-09-14）：主力净流出占比 ≤ 阈值 → 过滤
 # 1=开启（默认，过滤资金流出的候选），0=关闭
 HOT_FUND_FLOW_FILTER_ENABLED = int(os.environ.get("RTS_HOT_FUND_FLOW_FILTER", "1"))
-# 资金流过滤阈值（主力净占比 %）：**派生**自单源 FUND_OUTFLOW_NET_PCT（-8.0%），
-# 不写字面量——2026-09-14 前此处手抄 -8.0，改一处漏一处的风险由派生消除。
-HOT_FUND_FLOW_FILTER_THRESHOLD = FUND_OUTFLOW_NET_PCT
+# ⚠ 阈值真源 = `config_sources.FUND_OUTFLOW_NET_PCT`（-8.0%），本模块**不再派生别名**：
+# 2026-12-02 清理——该别名生产零消费方，却让人多出一个「看起来能调的旋钮」，
+# 且真源一改这里就漂移。消费方直接用 FUND_OUTFLOW_NET_PCT。
 
 # 单轮工作量上限（保护主循环刷新节拍：主线 60s 一轮，本区不得显著拖长）
 HOT_ENRICH_LIMIT = 60  # 每轮最多补全行情的候选数（预筛后按 rank_change 取前 N）
-HOT_BATCH_SIZE = 50  # 批量行情单批 symbol 数（雪球 batch/quote 上限附近）
 HOT_DETAIL_TOP = 5  # 仅对最终前 N 名补拉 detail（拿量比/涨跌停价），0=关闭
 HOT_DISPLAY_TOP = 5  # 终端独立区展示行数
 
@@ -296,12 +295,12 @@ OFFBOARD_BOARD_FETCH = int(os.environ.get("RTS_OFFBOARD_BOARD_FETCH", "1"))
 # 几乎不可能命中 —— 做了是死代码。故 `allowed_tiers=(T1,)`，T2 分支不参与。
 # 口径一律**复用** B 段的门与分层单源（offboard_watch.offboard_gate / classify_tier），
 # 本模块不新造任何一条阈值（AGENTS 铁律：同名不同义是本仓最忌讳的）。
-# 唯一私有常量是「本段展示几行」与「K 线取多少根」——纯资源参数，非判定阈值。
+# 唯一私有常量是「本段展示几行」——纯资源参数，非判定阈值。
 ONBOARD_ANOMALY_ENABLED = os.environ.get("RTS_ONBOARD_ANOMALY", "1") != "0"
 ONBOARD_DISPLAY_TOP = 5  # 终端同区本段展示行数（与 A/B 段体量一致）
-# K 线来源是 `daily_kline`（榜内票本就在该表覆盖内 —— 它是「榜单衍生池」），
-# 故本段**不需要**榜外那套补取与独立缓存；这里只声明回看根数。
-ONBOARD_KLINE_BARS = 60
+# ⚠ 原 `ONBOARD_KLINE_BARS = 60` 已删（2026-12-02）：生产零消费方，且语义本身是错的
+# —— 本段回看的是 `get_cached_klines` 的「今天−60 **天**」时间窗，不是 60 **根** K 线。
+# 留着会让人误以为改这个数能调回看根数。
 
 __all__ = [
     "HOT_WATCH_ENABLED",
@@ -328,12 +327,10 @@ __all__ = [
     "HOT_HIGHLIGHT_STREAK",
     "HOT_STREAK_RESET_DAYS",
     "HOT_ENRICH_LIMIT",
-    "HOT_BATCH_SIZE",
     "HOT_DETAIL_TOP",
     "HOT_DISPLAY_TOP",
     "HOT_BEAUTY_GATE_ENABLED",
     "HOT_FUND_FLOW_FILTER_ENABLED",
-    "HOT_FUND_FLOW_FILTER_THRESHOLD",
     "OFFBOARD_WATCH_ENABLED",
     "OFFBOARD_MIN_AMOUNT",
     "OFFBOARD_MIN_FLOAT_CAP",
@@ -360,5 +357,4 @@ __all__ = [
     "OFFBOARD_BOARD_FETCH",
     "ONBOARD_ANOMALY_ENABLED",
     "ONBOARD_DISPLAY_TOP",
-    "ONBOARD_KLINE_BARS",
 ]

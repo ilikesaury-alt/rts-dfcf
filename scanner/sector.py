@@ -35,8 +35,9 @@ SECTOR_SINGLE_KEYWORDS: dict[str, list[str]] = {
     "传媒": ["影", "游"],
 }
 
-# 向后兼容：保留旧 dict 供参考（不再用于匹配）
-SECTOR_KEYWORDS = SECTOR_MULTI_KEYWORDS
+# ⚠ 原 `SECTOR_KEYWORDS = SECTOR_MULTI_KEYWORDS` 别名已删（2026-12-02）：全仓零消费方。
+# 它与 `SECTOR_MULTI_KEYWORDS` 是同一对象，只是个转发别名 —— 留着会让读者以为
+# 存在两套可分别维护的关键词表。
 
 # 预计算匹配对（模块加载时一次性构建，避免每次 classify_sector 重建）
 _SECTOR_PAIRS: list[tuple[str, str]] = []
