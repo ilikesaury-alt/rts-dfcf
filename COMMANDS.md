@@ -331,6 +331,7 @@ python scripts/ann_cache_sync.py                              # 当日最后一�
 
 | 脚本 | 用途 |
 |---|---|
+| `scripts/cs_daily_candidate_replay.py` | 横截面「今日候选」多因子回放（只读：特征 `v_cs_intraday` / 标签 `v_cs_labeled`，不改主链路；`--cutoff HHMMSS --date D --show-candidates`） |
 | `scripts/profit_ledger.py` | 收益账本：按某规则买入实际拿到多少（扣真实成本） |
 | `scripts/ann_event_backtest.py` | 公告事件的历史样本外检验（v1 主线 / 榜外段可切换 · 关键词表 2026-11-11 扩充 · 配对 bootstrap + 逐日符号检验 + jackknife） |
 | `scripts/ann_cache_sync.py` | 公告缓存同步（m025）：候选票批量多码 1 请求 / 全市场按日回填 / 旧 JSON 迁移；取数失败**不推进水位** |

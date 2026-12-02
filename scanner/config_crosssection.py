@@ -59,6 +59,21 @@ CS_PERSIST_MIN = 5
 CS_TOP_PERSIST = 8
 CS_TOP_NEW = CS_TOP_N - CS_TOP_PERSIST
 
+# 个股「重进持续组」标记（2026-12-02 用户决策）：离开展示持续组后又回来，
+# 每回来一次计 1。只进画像（终端/面板/AI 同源），不改信号、落库、排序。
+# 默认 1 次就标；调大只收紧标记出现频率，可由 RTS_CS_REENTRY_MARK_MIN 覆盖。
+CS_REENTRY_MARK_MIN = max(1, int(_env_float("RTS_CS_REENTRY_MARK_MIN", 1.0)))
+
+# 「今日候选」日级实验组（2026-12-02 用户决策）：逐轮 p95 会随板块轮动整屏换，
+# 故用当日累计盘中事实按 R4 规则提一个稳定组。只进展示，不进飞书/信号/排序/库。
+# R4 阈值来自 scripts/cs_daily_candidate_replay.py 的多因子回放；RTS_CS_DAILY=0 关闭。
+CS_DAILY_ENABLED = os.environ.get("RTS_CS_DAILY", "1") != "0"
+CS_DAILY_MIN_APPEARANCES = 8
+CS_DAILY_TOP_N = 5
+# 冻结时刻（HHMMSS）：回放里 R4 在 10:30/11:30 按日 hit 约 18~19%，到收盘掉到 6.7%。
+# 日级组若一路刷到收盘就又变成「随时换屏」，故默认 11:30 定格；RTS_CS_DAILY_CUTOFF 可覆盖。
+CS_DAILY_CUTOFF = int(_env_float("RTS_CS_DAILY_CUTOFF", 113000.0))
+
 # ── 持续 × 分位 双维度档位（2026-11-26 实测定稿）──
 # 离线 5370 个 (date,symbol) 对、5 个交易日（去最强日验证）：
 #   persist≥13 × pct≥0.99 ⇒ 次日 hit≥7% 7.97%（基准 1.85%）；
@@ -211,6 +226,11 @@ __all__ = [
     "CS_P95",
     "CS_TOP_N",
     "CS_PERSIST_MIN",
+    "CS_REENTRY_MARK_MIN",
+    "CS_DAILY_ENABLED",
+    "CS_DAILY_MIN_APPEARANCES",
+    "CS_DAILY_TOP_N",
+    "CS_DAILY_CUTOFF",
     "CS_STRONG_PERSIST",
     "CS_PCT_BAND_TOP",
     "CS_PCT_BAND_MID",

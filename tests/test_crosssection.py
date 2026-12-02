@@ -610,6 +610,39 @@ class TestPersistCounter:
         # 跨日先清空再累计本轮 ⇒ 不可能保留昨天的轮次数
         assert all(v <= 1 for v in after.values()), f"跨日未清零: {after}"
 
+    def test_signal_carries_reentries_field(self, monkeypatch, db):
+        """重进次数随信号下发（画像单源取它），缺轮次也不能 KeyError。"""
+        feed = _Feed()
+        _install_feed(monkeypatch, feed)
+        _run_rounds(monkeypatch, db, feed, 7)
+        assert cs._state["last_signals"], "预热后应有信号"
+        assert all("reentries" in s for s in cs._state["last_signals"])
+
+    def test_reentry_state_hydrates_from_rounds_with_gaps(self, db):
+        """离开持续组一轮后再回来 = 重进 1 次；首次进入不计。
+
+        按 round_seq 逐轮用「截至该轮的累计 persist」重建，不能拿全日总数当当时的持续性。
+        """
+        day = "2026-12-02"
+        # round_seq 是 HHMMSS，60s 一轮 ⇒ 100100 / 100200 / ...
+        rows = [
+            (day, 100000 + i * 100, "SZ300999", "回锅", 10.0, 1.0, 0.99, 8e6, "2026-12-02T10:00:00+08:00")
+            for i in range(1, 9)
+            if i != 6  # 第 6 轮缺位 ⇒ 第 7 轮是「重进」
+        ]
+        db.executemany(
+            "INSERT OR REPLACE INTO crosssection_signal"
+            "(date,round_seq,symbol,name,price,percent,pct_rank,main_net,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+        db.commit()
+
+        reentries, seen, prev = cs._hydrate_reentry_state(db, day)
+        assert seen == {"SZ300999"}
+        assert prev == {"SZ300999"}
+        assert reentries["SZ300999"] == 1
+
 
 class TestTerminalBlockShowsJudgement:
     """`≡` 段**直接展示**层内判据（用户要求：不用另跑命令）。"""

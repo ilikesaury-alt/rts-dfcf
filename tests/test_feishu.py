@@ -872,6 +872,14 @@ def test_crosssection_has_content_and_dedup_key():
     assert _crosssection_symbols(_cs_payload(persist=[_cs_row()], time="11:22:33")) == expected
 
 
+def test_crosssection_daily_group_never_enters_feishu():
+    """日级候选只进终端/面板；不能参与飞书判空或去重，否则卡片与节流键会漂移。"""
+    payload = _cs_payload()
+    payload["groups"]["daily"] = [_cs_row("SZ300003")]
+    assert crosssection_has_content(payload) is False
+    assert _crosssection_symbols(payload) == set()
+
+
 def test_push_feishu_crosssection_posts_even_when_view_is_none(monkeypatch):
     """无推荐时段（view=None）横截面照推；空 payload 则不推空卡。"""
     monkeypatch.setattr("scanner.feishu.FEISHU_WEBHOOK", "https://example.com/hook")

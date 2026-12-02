@@ -92,7 +92,7 @@ _CROSSSECTION_REGION_RE = re.compile(r"^\s*≡\s*横截面异动(?:\s|$)(.*)$")
 #: 数据行（2026-11-19 画像版）：`序号. 代码 名称 现价 涨幅% | 位置·持续N轮·动向·主力资金[·近K轮新增]`
 #: 画像串由 `crosssection.profile_text` 单源拼，这里只拆段不重拼。
 #: 缺值一律 `—`，所以取值用 `\S+?` 而不是数字类。
-#: 尾段「近K轮新增」是可选的（增量缺值时画像不追加），旧四段行仍须解析。
+#: 尾段「近K轮新增」「重进M次」均可选（缺值/低于阈值时画像不追加），旧四段行仍须解析。
 _CROSSSECTION_ROW_RE = re.compile(
     r"^\s{1,6}(?P<idx>\d{1,3})\.\s+"
     r"(?P<symbol>[A-Z]{2}\d{6})\s+"
@@ -100,7 +100,8 @@ _CROSSSECTION_ROW_RE = re.compile(
     r"(?P<price>[\d.]+)\s+"
     r"(?P<percent>[+-]?[\d.]+)%\s*\|\s*"
     r"(?P<pos>[^·|\s]+)·持续(?P<persist>\d+)轮·(?P<motion>[^·|\s]+)·(?P<flow>[^·|\s]+)"
-    r"(?:·近(?P<delta_rounds>\d+)轮(?P<delta>[^·|\s]+))?\s*$"
+    r"(?:·近(?P<delta_rounds>\d+)轮(?P<delta>[^·|\s]+))?"
+    r"(?:·重进(?P<reentries>\d+)次)?\s*$"
 )
 #: 持续组内的分档行：`  · 顶部分位（2 只）`（2026-11-26 起；`crosssection.PCT_BAND_ORDER`
 #: 单源出档，旧描述性分节 `  · 低位·资金强（2 只）` 同格式兼容）。
@@ -377,7 +378,8 @@ def parse_panel_text(text: str) -> PanelSnapshot | None:
                     "动向": g["motion"],
                     "资金": g["flow"],
                     "画像": f"{g['pos']}·持续{g['persist']}轮·{g['motion']}·{g['flow']}"
-                    + (f"·近{g['delta_rounds']}轮{g['delta']}" if g["delta"] else ""),
+                    + (f"·近{g['delta_rounds']}轮{g['delta']}" if g["delta"] else "")
+                    + (f"·重进{g['reentries']}次" if g["reentries"] and int(g["reentries"]) > 0 else ""),
                 }
             )
             continue

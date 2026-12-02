@@ -18,6 +18,7 @@ from scanner.config import (
     CS_POS_ACCEL,
     CS_POS_HIGH,
     CS_POS_LAUNCH,
+    CS_REENTRY_MARK_MIN,
     CS_STRONG_PERSIST,
 )
 
@@ -141,6 +142,19 @@ def _fmt_flow_threshold(value: float) -> str:
         return f"{value / 1e4:g}万"
     return f"{value:g}元"
 
+def _fmt_reentry(count: Any) -> str:
+    """个股「重进持续组」尾段：`重进N次`（N 为离开后再次进入的次数）。
+
+    只做展示：计数由 `crosssection.observe` 的进程内单源给出，缺值/低于阈值
+    （`CS_REENTRY_MARK_MIN`）返回空串 —— 不可判时不硬凑成 0 次。
+    """
+    if not isinstance(count, (int, float)) or not math.isfinite(count):
+        return ""
+    n = int(count)
+    if n < CS_REENTRY_MARK_MIN:
+        return ""
+    return f"·重进{n}次"
+
 def _flow_gate_note(hidden_flow: int) -> str:
     """展示资金闸的**人读说明**（终端 `≡` 块与网页版口径共用，前端不重拼）。
 
@@ -173,12 +187,12 @@ def _fmt_main_pct(main_net: Any, amount: Any) -> str:
 def profile_text(s: Mapping[str, Any]) -> str:
     """单条信号 → **中文画像串**（终端 `≡` 行、面板 `画像` 列、AI 素材三出口同源）。
 
-    格式：`位置·持续N轮·动向·主力资金(占额X%)·近K轮新增净额`，如
-    `启动·持续8轮·量价齐升·主力+4213万(占额6.8%)·近5轮+1800万`。
-    尾段是可选的（增量或实际轮距缺失时不追加），保留旧四段画像的兼容性。
+    格式：`位置·持续N轮·动向·主力资金(占额X%)·近K轮新增净额·重进M次`，如
+    `启动·持续8轮·量价齐升·主力+4213万(占额6.8%)·近5轮+1800万·重进2次`。
+    后两段可选（增量/轮距/重进次数缺失或低于阈值时不追加），保留旧四段画像的兼容性。
     全部由本层自算/快照自带字段派生（零新增请求、不读其它区域），改口径只改这里
-    与 `_pos_tier`/`_motion`/`_fmt_main_net`/`_fmt_main_pct`/`_fmt_main_delta`
-    —— 不在终端/前端/提示词里重拼。
+    与 `_pos_tier`/`_motion`/`_fmt_main_net`/`_fmt_main_pct`/`_fmt_main_delta`/
+    `_fmt_reentry` —— 不在终端/前端/提示词里重拼。
     """
     persist = int(s.get("persist") or 1)
     return (
@@ -187,6 +201,7 @@ def profile_text(s: Mapping[str, Any]) -> str:
         f"·{_fmt_main_net(s.get('main_net'))}"
         f"{_fmt_main_pct(s.get('main_net'), s.get('amount'))}"
         f"{_fmt_main_delta(s.get('main_delta'), s.get('main_delta_rounds'))}"
+        f"{_fmt_reentry(s.get('reentries'))}"
     )
 
 def _section(s: Mapping[str, Any]) -> str:
@@ -367,9 +382,9 @@ COLS_CS: tuple = (
     ("涨幅", 8, "r"),
     ("轮次", 6, "r"),
     ("分节", 12, "l"),
-    # 画像含可选「近K轮新增」尾段（2026-11-25）：实测最长 59ch（蓄势/持续12轮/亿级/
-    # 两位数轮距），旧 34ch 会挤掉尾段。前端按 `spec.width}ch` 设 minWidth，单位即可见宽度。
-    ("画像", 64, "l"),
+    # 画像含可选「近K轮新增」+「重进M次」尾段：实测旧最长 59ch，加尾段后需更宽。
+    # 前端按 `spec.width}ch` 设 minWidth，单位即可见宽度。
+    ("画像", 72, "l"),
 )
 
 def _signal_row(s: Mapping[str, Any]) -> dict[str, Any]:

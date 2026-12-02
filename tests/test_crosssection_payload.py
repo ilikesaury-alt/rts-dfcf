@@ -162,6 +162,58 @@ def test_snapshot_payload_applies_same_pct_gate_as_terminal(monkeypatch):
     assert f"{cap:g}%" in payload["display_pct_note"]
 
 
+def test_snapshot_payload_includes_daily_group_without_touching_current_groups(monkeypatch):
+    """日级候选是独立组：进面板载荷、带口径说明，但不改变持续/新进的展示行。"""
+    daily = {
+        "symbol": "SZ300999", "name": "日级", "price": 10.0,
+        "appearances": 9, "reentries": 2, "max_pct": 0.999,
+        "last_percent": 2.0, "last_main_net": 8e6,
+        "consistency": "全正", "volume_price": "配合",
+    }
+    monkeypatch.setitem(crosssection._state, "daily_features", {"SZ300999": daily})
+    monkeypatch.setitem(crosssection._state, "last_signals", [])
+    monkeypatch.setitem(
+        crosssection._state,
+        "health",
+        {**crosssection._state["health"], "enabled": True, "state": "ok"},
+    )
+    payload = crosssection.snapshot_payload()
+    assert payload["groups"]["daily"][0]["symbol"] == "SZ300999"
+    assert "重进2次" in payload["groups"]["daily"][0]["profile"]
+    assert payload["groups"]["persist"] == [] and payload["groups"]["new"] == []
+    assert "不进飞书" in payload["daily_note"]
+
+
+def test_terminal_block_prints_daily_group(monkeypatch):
+    """日级组在终端 `≡` 块里独立成段；面板解析器靠 `· 今日候选（N 只）` 认段。"""
+    daily = {
+        "symbol": "SZ300999", "name": "日级", "price": 10.0,
+        "appearances": 9, "reentries": 2, "max_pct": 0.999,
+        "last_percent": 2.0, "last_main_net": 8e6,
+        "consistency": "全正", "volume_price": "配合",
+    }
+    current = {
+        "symbol": "SZ300001", "name": "逐轮", "price": 10.0, "percent": 1.0,
+        "persist": 8, "pct_rank": 0.98, "main_net": 8e6,
+        "consistency": "全正", "volume_price": "配合",
+    }
+    fresh = {**current, "symbol": "SZ300002", "name": "新票", "persist": 1}
+    monkeypatch.setitem(crosssection._state, "daily_features", {"SZ300999": daily})
+    monkeypatch.setitem(crosssection._state, "last_signals", [current, fresh])
+    monkeypatch.setitem(
+        crosssection._state,
+        "health",
+        {**crosssection._state["health"], "enabled": True, "state": "ok"},
+    )
+    block = crosssection.format_terminal_block()
+    assert "今日候选（日级聚合" in block
+    assert "· 今日候选（1 只）" in block
+    assert "SZ300999 日级 10.00 +2.00%" in block
+    assert "重进2次" in block
+    # 顺序：持续 → 新进 → 今日候选（日级锚点放最后）。
+    assert block.index("持续（") < block.index("新进（") < block.index("今日候选（")
+
+
 def test_snapshot_payload_is_disabled_by_default():
     """进程内还没观测过（或本层被关）⇒ 只有 `enabled: False`，不带任何行。"""
     payload = crosssection.snapshot_payload()
@@ -187,15 +239,41 @@ def test_profile_flow_delta_is_optional_and_uses_actual_rounds() -> None:
     assert "·近" not in crosssection.profile_text({**base, "main_delta": float("nan")})
 
 
+def test_profile_reentry_marker_is_display_only() -> None:
+    """「重进N次」只追加画像尾段；缺值/低于阈值不硬凑，不改 profile 其余段。"""
+    base = {
+        "percent": 4.2, "consistency": "全正", "volume_price": "配合", "persist": 9,
+        "main_net": 4.213e7, "amount": 6.2e8,
+    }
+    assert "重进" not in crosssection.profile_text(base)
+    assert "重进" not in crosssection.profile_text({**base, "reentries": 0})
+    n = crosssection.CS_REENTRY_MARK_MIN
+    assert crosssection.profile_text({**base, "reentries": n}).endswith(f"·重进{n}次")
+    # 增量尾段与重进尾段可共存（顺序固定：增量在前，重进在后）。
+    with_both = crosssection.profile_text(
+        {**base, "main_delta": 1.8e7, "main_delta_rounds": 5, "reentries": n}
+    )
+    assert with_both.endswith(f"·近5轮+1800万·重进{n}次")
+
+
 def test_ai_panel_row_regex_accepts_flow_delta_and_old_four_segments() -> None:
     """面板素材解析：新五段行拆出增量，旧四段行仍可解析（不静默丢行）。"""
     from scanner.ai_digest.panel import _CROSSSECTION_ROW_RE
 
     new = "  1. SZ300001 火箭 10.55 +5.50% | 启动·持续9轮·量价齐升·主力+4213万(占额6.8%)·近5轮+1800万"
     old = "  2. SZ300002 稳A 10.00 +0.30% | 蓄势·持续6轮·稳步走强·资金—"
+    reentry = "  3. SZ300003 回锅 10.00 +0.30% | 蓄势·持续9轮·动向不明·资金—·重进2次"
+    both = (
+        "  4. SZ300004 双尾 10.00 +0.30% | 启动·持续9轮·量价齐升·主力+4213万(占额6.8%)"
+        "·近5轮+1800万·重进3次"
+    )
     m = _CROSSSECTION_ROW_RE.match(new)
     assert m is not None
     assert m.group("delta") == "+1800万" and m.group("delta_rounds") == "5"
     m2 = _CROSSSECTION_ROW_RE.match(old)
     assert m2 is not None
+    m3 = _CROSSSECTION_ROW_RE.match(reentry)
+    assert m3 is not None and m3.group("reentries") == "2"
+    m4 = _CROSSSECTION_ROW_RE.match(both)
+    assert m4 is not None and m4.group("delta") == "+1800万" and m4.group("reentries") == "3"
     assert m2.group("delta") is None

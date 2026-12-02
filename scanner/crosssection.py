@@ -118,7 +118,7 @@ import sqlite3
 import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, defaultdict, deque
 from datetime import datetime
 from statistics import median
 from typing import Any, Mapping
@@ -128,6 +128,8 @@ from scanner.config import (
     BEIJING_TZ,
     CS_AMOUNT_SURGE_WEIGHT,
     CS_BUFFER_ROUNDS,
+    CS_DAILY_CUTOFF,
+    CS_DAILY_ENABLED,
     CS_DISPLAY_MAX_PERCENT,
     CS_DISPLAY_MIN_MAIN_NET,
     CS_DIVERGENCE_TOL,
@@ -139,6 +141,7 @@ from scanner.config import (
     CS_NOMINAL_ROUND_SEC,
     CS_P95,
     CS_PERSIST_MIN,
+    CS_REENTRY_MARK_MIN,
     CS_SOURCE,
     CS_SPEED_1_WEIGHT,
     CS_SPEED_3_WEIGHT,
@@ -154,6 +157,7 @@ from scanner.config import (
     CS_XQ_PAGES,
     CS_XQ_RANK_WINDOW,
 )
+from scanner.crosssection_daily import daily_note, hydrate_features, select_r4, update_features
 from scanner.crosssection_store import (  # noqa: F401 - 保留 crosssection 兼容导入面
     _hydrate_persist,
     _load_rows,
@@ -185,7 +189,7 @@ from scanner.crosssection_view import (  # noqa: F401 - 同上
 from scanner.data_source import ak_to_xq
 from scanner.db.queries import get_market_extra_snapshot
 from scanner.trading_session import is_trading_time
-from scanner.utils import is_st, to_float
+from scanner.utils import EXTERNAL_FAILURES, is_st, to_float
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +214,13 @@ _state: dict[str, Any] = {
     "last_signals": [],
     # 当日各票「出现过信号」的轮次数（层内持续性，2026-11-16）。跨日清零。
     "persist": {},
+    # 个股「重进持续组」计数：离开展示持续组后再次进入 +1（2026-12-02）。
+    # seen=当日曾进过持续组，prev=上一轮持续组；两者只用于区分「首次进入」与「回锅」。
+    "reentries": {},
+    "seen_persist": set(),
+    "prev_persist": set(),
+    # 日级候选（实验 R4）：当日跨轮累计事实，不随单轮 p95 换屏；只进展示。
+    "daily_features": {},
     "health": {
         "enabled": CS_ENABLED,
         "state": "no_data",
@@ -251,6 +262,61 @@ def _now() -> datetime:
     `BEIJING_TZ` + `_clock()` 自己组装，与其等价。
     """
     return datetime.fromtimestamp(_clock(), tz=BEIJING_TZ)
+
+
+def _hydrate_reentry_state(conn: sqlite3.Connection, date: str) -> tuple[dict[str, int], set[str], set[str]]:
+    """从当日落库轮次恢复「重进持续组」计数（重启/跨日首轮）。
+
+    与写侧同源：只有**当轮进入展示持续组**（persist 累计≥CS_PERSIST_MIN 且过资金/涨幅闸）
+    才算一次在位；离开后再次进入 +1，首次进入不计。按 round_seq 逐轮推进，
+    persist 用「截至当前轮」的累计数，不用全日总数（后者会把未来轮次当已知）。
+
+    fail-open：表缺失/查询失败 ⇒ 三个空容器，绝不阻断 observe。
+    """
+    reentries: dict[str, int] = {}
+    seen: set[str] = set()
+    prev: set[str] = set()
+    try:
+        rows = conn.execute(
+            "SELECT round_seq, symbol, percent, main_net FROM crosssection_signal "
+            "WHERE date=? ORDER BY round_seq, symbol",
+            (date,),
+        ).fetchall()
+    except EXTERNAL_FAILURES as e:
+        logger.warning("横截面重进计数恢复失败（退化为从零计数）: %s: %s", type(e).__name__, e)
+        return reentries, seen, prev
+
+    grouped: dict[int, list[tuple[str, float | None, float | None]]] = defaultdict(list)
+    for round_seq, symbol, percent, main_net in rows:
+        grouped[int(round_seq)].append((str(symbol), percent, main_net))
+
+    def _seq_seconds(seq: int) -> int:
+        return (seq // 10000) * 3600 + (seq // 100 % 100) * 60 + seq % 100
+
+    cum: Counter[str] = Counter()
+    last_seq: int | None = None
+    for round_seq in sorted(grouped):
+        # 整轮无信号时表里没有那一行 ⇒ 不能让 prev 穿过空档，否则「离开后又回来」
+        # 会被误判成一直在位。跨过 >1.5 个名义轮距即视为断档。
+        if last_seq is not None and _seq_seconds(round_seq) - _seq_seconds(last_seq) > CS_NOMINAL_ROUND_SEC * 1.5:
+            prev = set()
+        last_seq = round_seq
+        shown: set[str] = set()
+        for symbol, percent, main_net in grouped[round_seq]:
+            cum[symbol] += 1
+            row = {"persist": cum[symbol], "percent": percent, "main_net": main_net}
+            if (
+                _display_group(row) == _GROUP_PERSIST
+                and _display_flow_ok(row)
+                and _display_pct_ok(row)
+            ):
+                shown.add(symbol)
+        for symbol in shown - prev:
+            if symbol in seen:
+                reentries[symbol] = reentries.get(symbol, 0) + 1
+            seen.add(symbol)
+        prev = shown
+    return reentries, seen, prev
 
 
 # ── 数据源：雪球 screener（2026-11-16 新增，默认源）──
@@ -721,6 +787,10 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
             _state["stale_rounds"] = 0
             _state["last_signals"] = []
             _state["persist"] = _hydrate_persist(conn, today)
+            _state["reentries"], _state["seen_persist"], _state["prev_persist"] = _hydrate_reentry_state(
+                conn, today
+            )
+            _state["daily_features"] = hydrate_features(conn, today) if CS_DAILY_ENABLED else {}
 
     board = _board_map(board_items)
     if board:
@@ -866,6 +936,28 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
                     "persist": persist_counts.get(sym, 1),
                 }
             )
+        # 「重进持续组」：离开展示持续组后再次进入才 +1，首次进入不计。
+        # 只写信号字段供画像使用 —— 不进 signal_sort_key、不落库、不改信号集合。
+        shown_persist = {
+            s["symbol"]
+            for s in signals
+            if _display_group(s) == _GROUP_PERSIST and _display_flow_ok(s) and _display_pct_ok(s)
+        }
+        with _lock:
+            reentries = _state["reentries"]
+            seen_persist = _state["seen_persist"]
+            prev_persist = _state["prev_persist"]
+            for symbol in shown_persist - prev_persist:
+                if symbol in seen_persist:
+                    reentries[symbol] = reentries.get(symbol, 0) + 1
+                seen_persist.add(symbol)
+            _state["prev_persist"] = set(shown_persist)
+            if CS_DAILY_ENABLED and int(now.strftime("%H%M%S")) <= CS_DAILY_CUTOFF:
+                for s in signals:
+                    update_features(_state["daily_features"], s, reentries.get(s["symbol"], 0))
+        for s in signals:
+            s["reentries"] = reentries.get(s["symbol"], 0)
+
         signals.sort(key=signal_sort_key)
 
     round_seq = int(now.strftime("%H%M%S"))
@@ -966,6 +1058,8 @@ def snapshot_payload() -> dict[str, Any]:
         return {"enabled": False}
     with _lock:
         signals = list(_state["last_signals"])
+        daily_features = {k: dict(v) for k, v in _state["daily_features"].items()} if CS_DAILY_ENABLED else {}
+    daily_rows = select_r4(daily_features) if CS_DAILY_ENABLED else []
     persist_rows = [
         s for s in signals
         if _display_group(s) == _GROUP_PERSIST and _display_flow_ok(s) and _display_pct_ok(s)
@@ -1008,9 +1102,13 @@ def snapshot_payload() -> dict[str, Any]:
         # 与终端 `≡` 块同一函数生成，网页版直接渲染（不在 TS 里重拼阈值/语义）。
         "display_flow_note": _flow_gate_note(hidden_flow),
         "display_pct_note": _pct_gate_note(hidden_pct),
+        "daily_note": daily_note() if CS_DAILY_ENABLED else "",
         "groups": {
             "persist": [_signal_row(s) for s in persist_rows],
             "new": [_signal_row(s) for s in new_rows],
+            # 日级候选只进终端/面板；飞书侧显式跳过（见 feishu._crosssection_symbols）。
+            # 放在末位，与终端 `≡` 块「持续 → 新进 → 今日候选」同序。
+            "daily": [_signal_row(s) for s in daily_rows],
         },
     }
 
@@ -1061,6 +1159,8 @@ def format_terminal_block() -> str:
 
     with _lock:
         signals = list(_state["last_signals"])
+        daily_features = {k: dict(v) for k, v in _state["daily_features"].items()} if CS_DAILY_ENABLED else {}
+    daily_rows = select_r4(daily_features) if CS_DAILY_ENABLED else []
     # 已按 `signal_sort_key` 排序（分组码在最前）⇒ 按组切片即保持组内顺序。
     persist_all = [s for s in signals if _display_group(s) == _GROUP_PERSIST]
     new_all = [s for s in signals if _display_group(s) == _GROUP_NEW]
@@ -1070,13 +1170,14 @@ def format_terminal_block() -> str:
     hidden_flow = sum(1 for s in persist_all + new_all if not _display_flow_ok(s))
     hidden_pct = sum(1 for s in persist_all + new_all if not _display_pct_ok(s))
     top = (persist_rows + new_rows)[:CS_TOP_N]
-    if top:
+    if top or daily_rows:
         # 图例（画像串是层内自算字段的中文压缩，单源 `profile_text`；
         # 档位是实测的组内质量分层，单源 `_pct_band`，顺序见 `PCT_BAND_ORDER`）：
         lines.append(
             "  画像：位置(蓄势<3/启动3~7/加速7~12/高位≥12%)·持续N轮·动向(量价齐升/稳步走强/"
             "反复放量/放量滞涨/一致回落/动向不明)·主力资金(净额万/亿+占额%，—=源未给)"
             "·资金持续性(近K轮新增净额，基准缺失按实际轮距标注，不可判则省略)"
+            f"·重进N次=离开持续组后再次进入(≥{CS_REENTRY_MARK_MIN}次才标)"
         )
         lines.append(
             "  排序：持续 > 新进；持续组内按分位档(" + "→".join(PCT_BAND_ORDER) + ")，"
@@ -1119,9 +1220,18 @@ def format_terminal_block() -> str:
         # 新进组压成**一行摘要**（单轮噪声高发，不逐行展开；仍按 signal_sort_key 序）。
         entries = " / ".join(f"{s['symbol']} {s['name']} {s['price']:.2f} {s['percent']:+.2f}%" for s in new_rows)
         lines.append(f"  新进（本轮首现 · {len(new_rows)} 只，单轮噪声高发，只看动静）：{entries}")
-    if h.get("warmup") and state not in ("stale", "no_data") and not top and not signals:
+
+    if daily_rows:
+        # 日级实验组放最后：逐轮组先看，日级锚点兜底；顺序与面板 segments 一致。
+        lines.append(f"  今日候选（日级聚合 · R4 全正配合 · {len(daily_rows)} 只）")
+        lines.append("  " + daily_note())
+        lines.append(f"  · 今日候选（{len(daily_rows)} 只）")
+        for i, d in enumerate(daily_rows, 1):
+            lines.append(_row(i, d))
+
+    if h.get("warmup") and state not in ("stale", "no_data") and not top and not signals and not daily_rows:
         lines.append("  （本轮无 p95+ 榜外异动）")
-    elif not top:
+    elif not top and not daily_rows:
         # 有信号但都不进两组：要么全在 2~5 轮中间带，要么被资金闸挡掉 ⇒ 如实说明，不能当成「没异动」。
         if persist_all or new_all:
             lines.append(

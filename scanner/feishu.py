@@ -546,8 +546,10 @@ def _crosssection_symbols(payload: Mapping[str, Any]) -> set[str]:
     """
     groups = payload.get("groups") or {}
     out: set[str] = set()
-    for rows in groups.values():
-        for row in rows or []:
+    # `daily` 是终端/面板的日级实验组，刻意不进飞书 ⇒ 也不能参与去重/节流键，
+    # 否则会让「下一张卡会推什么」与实际卡片不一致。
+    for key in ("persist", "new"):
+        for row in groups.get(key) or []:
             symbol = row.get("symbol")
             if symbol:
                 out.add(f"{symbol}:{row.get('persist')}:{row.get('section')}")
