@@ -160,7 +160,14 @@ from scanner.config import (
     CS_XQ_PAGES,
     CS_XQ_RANK_WINDOW,
 )
-from scanner.crosssection_daily import active_session, group_note, hydrate_features, select_r4, update_features
+from scanner.crosssection_daily import (
+    active_session,
+    group_note,
+    hydrate_features,
+    select_daily,
+    select_r4,
+    update_features,
+)
 from scanner.crosssection_store import (  # noqa: F401 - 保留 crosssection 兼容导入面
     _hydrate_persist,
     _load_rows,
@@ -1127,7 +1134,7 @@ def snapshot_payload() -> dict[str, Any]:
             session_features = (
                 {k: dict(v) for k, v in _state["daily_features"].items()} if CS_DAILY_ENABLED else {}
             )
-    session_rows = select_r4(session_features)
+    session_rows = select_daily(session_features) if session == "morning" else select_r4(session_features)
     daily_rows = session_rows if session == "morning" else []
     afternoon_rows = session_rows if session == "afternoon" else []
     persist_rows = [
@@ -1242,7 +1249,7 @@ def format_terminal_block() -> str:
             session_features = (
                 {k: dict(v) for k, v in _state["daily_features"].items()} if CS_DAILY_ENABLED else {}
             )
-    session_rows = select_r4(session_features)
+    session_rows = select_daily(session_features) if session == "morning" else select_r4(session_features)
     session_title = "下午候选" if session == "afternoon" else "今日候选"
     session_note = group_note(session)
     # 已按 `signal_sort_key` 排序（分组码在最前）⇒ 按组切片即保持组内顺序。

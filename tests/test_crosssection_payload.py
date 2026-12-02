@@ -165,9 +165,11 @@ def test_snapshot_payload_applies_same_pct_gate_as_terminal(monkeypatch):
 def test_snapshot_payload_includes_daily_group_without_touching_current_groups(monkeypatch):
     """日级候选是独立组：进面板载荷、带口径说明，但不改变持续/新进的展示行。"""
     daily = {
-        "symbol": "SZ300999", "name": "日级", "price": 10.0,
-        "appearances": 9, "reentries": 2, "max_pct": 0.999,
-        "last_percent": 2.0, "last_main_net": 8e6,
+        "symbol": "SZ300999", "name": "日级", "price": 10.0, "first_price": 10.0,
+        "appearances": 9, "reentries": 2, "first_seq": 100000,
+        "first_percent": 4.0, "first_pct_rank": 0.999, "first_main_net": 8e6,
+        "first_consistency": "全正", "first_volume_price": "配合",
+        "max_pct": 0.999, "last_percent": 2.0, "last_main_net": 8e6,
         "consistency": "全正", "volume_price": "配合",
     }
     monkeypatch.setitem(crosssection._state, "daily_features", {"SZ300999": daily})
@@ -215,9 +217,11 @@ def test_snapshot_payload_switches_to_afternoon_group(monkeypatch):
 def test_terminal_block_prints_daily_group(monkeypatch):
     """日级组在终端 `≡` 块里独立成段；面板解析器靠 `· 今日候选（N 只）` 认段。"""
     daily = {
-        "symbol": "SZ300999", "name": "日级", "price": 10.0,
-        "appearances": 9, "reentries": 2, "max_pct": 0.999,
-        "last_percent": 2.0, "last_main_net": 8e6,
+        "symbol": "SZ300999", "name": "日级", "price": 10.0, "first_price": 10.0,
+        "appearances": 9, "reentries": 2, "first_seq": 100000,
+        "first_percent": 4.0, "first_pct_rank": 0.999, "first_main_net": 8e6,
+        "first_consistency": "全正", "first_volume_price": "配合",
+        "max_pct": 0.999, "last_percent": 2.0, "last_main_net": 8e6,
         "consistency": "全正", "volume_price": "配合",
     }
     current = {
@@ -237,7 +241,7 @@ def test_terminal_block_prints_daily_group(monkeypatch):
     block = crosssection.format_terminal_block()
     assert "今日候选（日级聚合" in block
     assert "· 今日候选（1 只）" in block
-    assert "SZ300999 日级 10.00 +2.00%" in block
+    assert "SZ300999 日级 10.00 +4.00%" in block
     assert "重进2次" in block
     # 顺序：持续 → 新进 → 今日候选（日级锚点放最后）。
     assert block.index("持续（") < block.index("新进（") < block.index("今日候选（")

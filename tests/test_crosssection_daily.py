@@ -10,7 +10,14 @@ import sqlite3
 import pytest
 
 from scanner.config import CS_DAILY_CUTOFF, CS_DAILY_MIN_APPEARANCES, CS_DAILY_TOP_N
-from scanner.crosssection_daily import active_session, hydrate_features, is_r4, select_r4
+from scanner.crosssection_daily import (
+    active_session,
+    hydrate_features,
+    is_daily_r6,
+    is_r4,
+    select_daily,
+    select_r4,
+)
 from scanner.db.migrations import run_migrations
 
 
@@ -61,6 +68,22 @@ def test_hydrate_features_supports_pm_window(db):
 
     feats = hydrate_features(db, day, start=130000, cutoff=143000)
     assert feats["SZ300001"]["appearances"] == 2
+
+
+def test_daily_r6_filters_on_first_entry_snapshot(db):
+    day = "2026-12-02"
+    _insert(db, day, 95900, "SZ300001", pct=0.985, percent=4.0, net=5e6)
+    _insert(db, day, 100200, "SZ300002", pct=0.999, percent=8.0, net=6e6)  # 追高淘汰
+    _insert(db, day, 103000, "SZ300003", pct=0.999, percent=4.0, net=6e6)  # 非早盘首进
+    db.commit()
+
+    feats = hydrate_features(db, day)
+    assert is_daily_r6(feats["SZ300001"])
+    assert not is_daily_r6(feats["SZ300002"])
+    assert not is_daily_r6(feats["SZ300003"])
+    picked = select_daily(feats)
+    assert [r["symbol"] for r in picked] == ["SZ300001"]
+    assert picked[0]["percent"] == pytest.approx(4.0)  # 行内为首进快照
 
 
 def test_select_r4_uses_top_n_and_stable_order(db):

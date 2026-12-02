@@ -35,7 +35,13 @@ from scanner.config import (  # noqa: E402
     CS_DISPLAY_MAX_PERCENT,
     CS_DISPLAY_MIN_MAIN_NET,
 )
-from scanner.crosssection_daily import features_from_rows, is_r4, select_r4  # noqa: E402
+from scanner.crosssection_daily import (  # noqa: E402
+    features_from_rows,
+    is_daily_r6,
+    is_r4,
+    select_daily,
+    select_r4,
+)
 from scanner.db.schema import get_conn  # noqa: E402
 
 HIT_PCT = 7.0
@@ -135,15 +141,20 @@ def _r3(f: dict[str, Any]) -> bool:
     )
 
 
+
+
 RULES = {
     "R1_强档": _r1,
     "R2_强档净化": _r2,
     "R3_回锅": _r3,
     "R4_全正配合": is_r4,
+    "R6_早盘甜区": is_daily_r6,
 }
 
 
 def select(day_features: list[dict[str, Any]], rule: str, top: int) -> list[dict[str, Any]]:
+    if rule == "R6_早盘甜区Top5":
+        return select_daily({f["symbol"]: f for f in day_features}, top)
     if rule == "R4_全正配合":
         # 与生产展示组同排序/同上限（R4 回放必须按实际会展示的候选数评估）。
         return select_r4({f["symbol"]: f for f in day_features}, top)
@@ -164,7 +175,7 @@ def evaluate(conn: sqlite3.Connection, cutoff: int, top: int, start: int = 0) ->
         if key in labels:
             by_day[f["date"]].append(f)
 
-    all_rules = list(RULES) + ["R5_综合TopN"]
+    all_rules = list(RULES) + ["R5_综合TopN", "R6_早盘甜区Top5"]
     stats: dict[str, list[dict[str, Any]]] = {rule: [] for rule in all_rules}
     for day, rows in sorted(by_day.items()):
         for rule in all_rules:
@@ -200,7 +211,7 @@ def _print_stats(stats: dict[str, list[dict[str, Any]]]) -> None:
 def _print_candidates(conn: sqlite3.Connection, date: str, cutoff: int, top: int, start: int = 0) -> None:
     feats = load_candidates(conn, cutoff, date=date, start=start)
     print(f"\n{date} {start:06d}-{cutoff:06d} 的候选（每规则至多 {top} 条；特征仅盘中，不含次日标签）")
-    for rule in list(RULES) + ["R5_综合TopN"]:
+    for rule in list(RULES) + ["R5_综合TopN", "R6_早盘甜区Top5"]:
         picked = select(feats, rule, top)[:top]
         if not picked:
             print(f"  {rule}: 无")

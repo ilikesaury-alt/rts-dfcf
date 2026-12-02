@@ -20,6 +20,12 @@ from typing import Any, Iterable, Mapping
 from scanner.config import (
     CS_DAILY_CUTOFF,
     CS_DAILY_ENABLED,
+    CS_DAILY_ENTRY_END,
+    CS_DAILY_ENTRY_MAX_PCT,
+    CS_DAILY_ENTRY_MIN_MAIN_NET,
+    CS_DAILY_ENTRY_MIN_PCT,
+    CS_DAILY_ENTRY_MIN_RANK,
+    CS_DAILY_ENTRY_START,
     CS_DAILY_MIN_APPEARANCES,
     CS_DAILY_TOP_N,
     CS_DISPLAY_MAX_PERCENT,
@@ -67,6 +73,13 @@ def _new_feature(row: Mapping[str, Any], reentries: int) -> dict[str, Any]:
         "price": _num(row.get("price")),
         "appearances": 1,
         "reentries": reentries,
+        "first_seq": int(row.get("round_seq") or 0),
+        "first_percent": _num(row.get("percent")),
+        "first_pct_rank": pct,
+        "first_main_net": net,
+        "first_price": _num(row.get("price")),
+        "first_consistency": _consistency(row.get("speed_1"), row.get("speed_3"), row.get("speed_5")),
+        "first_volume_price": _volume_price(surge, _num(row.get("speed_1"))),
         "max_pct": pct,
         "last_pct": pct,
         "last_percent": _num(row.get("percent")),
@@ -146,6 +159,16 @@ def features_from_rows(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]
         f["date"] = day
         f["symbol"] = symbol
         f["appearances"] = cum
+        f["first_seq"] = int(rs[0].get("round_seq") or 0)
+        f["first_percent"] = _num(rs[0].get("percent"))
+        f["first_pct_rank"] = _num(rs[0].get("pct_rank"))
+        f["first_main_net"] = _num(rs[0].get("main_net"))
+        f["first_price"] = _num(rs[0].get("price"))
+        f["first_consistency"] = _consistency(
+            rs[0].get("speed_1"), rs[0].get("speed_3"), rs[0].get("speed_5")
+        )
+        first_surge = _num(rs[0].get("amount_surge"))
+        f["first_volume_price"] = _volume_price(first_surge, _num(rs[0].get("speed_1")))
         for r in rs[:-1]:
             # 累积最高分位 / 最大净额与增量口径一致（末轮已在 _new_feature 里）。
             pct = _num(r.get("pct_rank"))
@@ -225,6 +248,56 @@ def select_r4(features: Mapping[str, Mapping[str, Any]], top_n: int | None = Non
     return rows[: CS_DAILY_TOP_N if top_n is None else top_n]
 
 
+def is_daily_r6(f: Mapping[str, Any]) -> bool:
+    """上午 R6 早盘甜区：用首进快照筛，避免「收盘看着强、其实早追高」。"""
+    seq = int(f.get("first_seq") or 0)
+    entry = f.get("first_percent")
+    rank = f.get("first_pct_rank")
+    net = f.get("first_main_net")
+    return bool(
+        CS_DAILY_ENTRY_START <= seq <= CS_DAILY_ENTRY_END
+        and entry is not None
+        and CS_DAILY_ENTRY_MIN_PCT <= entry < CS_DAILY_ENTRY_MAX_PCT
+        and rank is not None
+        and rank >= CS_DAILY_ENTRY_MIN_RANK
+        and net is not None
+        and net > CS_DAILY_ENTRY_MIN_MAIN_NET
+    )
+
+
+def select_daily(features: Mapping[str, Mapping[str, Any]], top_n: int | None = None) -> list[dict[str, Any]]:
+    """上午组排序：首进分位 → 首进主力净额 → 首进时刻 → 代码。
+
+    行内展示首进快照（价/涨幅/资金/画像），与筛选字段同一时刻，不给「事后回看」错觉。
+    """
+    rows: list[dict[str, Any]] = []
+    for f in features.values():
+        if not is_daily_r6(f):
+            continue
+        rows.append(
+            {
+                "symbol": f.get("symbol"),
+                "name": f.get("name"),
+                "price": f.get("first_price") if f.get("first_price") is not None else f.get("price"),
+                "percent": f.get("first_percent"),
+                "persist": f.get("appearances") or 0,
+                "reentries": f.get("reentries") or 0,
+                "pct_rank": f.get("first_pct_rank"),
+                "main_net": f.get("first_main_net"),
+                "consistency": f.get("first_consistency") or f.get("consistency"),
+                "volume_price": f.get("first_volume_price") or f.get("volume_price"),
+            }
+        )
+    rows.sort(
+        key=lambda r: (
+            -(r["pct_rank"] or 0),
+            -(r["main_net"] or 0),
+            str(r["symbol"]),
+        )
+    )
+    return rows[: CS_DAILY_TOP_N if top_n is None else top_n]
+
+
 def _hhmm(seq: int) -> str:
     return f"{seq // 10000:02d}:{seq // 100 % 100:02d}"
 
@@ -240,15 +313,32 @@ def active_session(now_seq: int) -> str:
 def group_note(session: str) -> str:
     """人读口径单源（终端/面板共用，不在前端重拼）。"""
     if session == "afternoon":
-        label, window = "下午候选", f"{_hhmm(CS_PM_START)}~{_hhmm(CS_PM_CUTOFF)}"
+        label = "下午候选"
+        rule = (
+            f"{_hhmm(CS_PM_START)}~{_hhmm(CS_PM_CUTOFF)} 累计≥{CS_DAILY_MIN_APPEARANCES}轮 · "
+            f"最高分位≥{CS_PCT_BAND_MID:.2f} · 全正·配合 · "
+            f"涨幅≤{CS_DISPLAY_MAX_PERCENT:g}% · 主力净流入>{_fmt_flow_threshold(CS_DISPLAY_MIN_MAIN_NET)}"
+        )
         cutoff = CS_PM_CUTOFF
+    elif session == "morning":
+        label = "今日候选"
+        rule = (
+            f"{_hhmm(CS_DAILY_ENTRY_START)}~{_hhmm(CS_DAILY_ENTRY_END)} 首进 · "
+            f"入场 {CS_DAILY_ENTRY_MIN_PCT:g}%~{CS_DAILY_ENTRY_MAX_PCT:g}% · "
+            f"首进分位≥{CS_DAILY_ENTRY_MIN_RANK:.2f} · 首进主力净额>0"
+        )
+        cutoff = CS_DAILY_CUTOFF
     else:
-        label, window = "今日候选", f"开盘~{_hhmm(CS_DAILY_CUTOFF)}"
+        label = "今日候选"
+        rule = (
+            f"{_hhmm(CS_DAILY_ENTRY_START)}~{_hhmm(CS_DAILY_ENTRY_END)} 首进 · "
+            f"入场 {CS_DAILY_ENTRY_MIN_PCT:g}%~{CS_DAILY_ENTRY_MAX_PCT:g}% · "
+            f"首进分位≥{CS_DAILY_ENTRY_MIN_RANK:.2f} · 首进主力净额>0"
+        )
         cutoff = CS_DAILY_CUTOFF
     return (
-        f"{label} = {window} 累计≥{CS_DAILY_MIN_APPEARANCES}轮 · 最高分位≥{CS_PCT_BAND_MID:.2f} · "
-        f"全正·配合 · 涨幅≤{CS_DISPLAY_MAX_PERCENT:g}% · 主力净流入>{_fmt_flow_threshold(CS_DISPLAY_MIN_MAIN_NET)}；"
-        f"最多{CS_DAILY_TOP_N}只 · {_hhmm(cutoff)} 定格 · 日级聚合不随单轮换屏 · 不进飞书"
+        f"{label} = {rule}；最多{CS_DAILY_TOP_N}只 · {_hhmm(cutoff)} 定格 · "
+        f"行内为首进快照 · 日级聚合不随单轮换屏 · 不进飞书"
     )
 
 
@@ -264,7 +354,9 @@ __all__ = [
     "features_from_rows",
     "group_note",
     "hydrate_features",
+    "is_daily_r6",
     "is_r4",
+    "select_daily",
     "select_r4",
     "update_features",
 ]

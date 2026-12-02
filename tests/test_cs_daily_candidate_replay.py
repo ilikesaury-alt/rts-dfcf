@@ -50,6 +50,20 @@ def test_intraday_features_have_no_next_day_label(db):
     assert load_labels(db)[(day, "SZ300001")] == 20.0
 
 
+def test_features_keep_first_entry_fields_for_early_sweet_spot(db):
+    day = "2026-12-02"
+    _insert(db, day, 100100, "SZ300001", pct=0.98, percent=4.0, main_net=5e6)
+    _insert(db, day, 100200, "SZ300001", pct=0.999, percent=8.0, main_net=6e6)
+    db.commit()
+
+    f = load_candidates(db, date=day)[0]
+    assert f["first_seq"] == 100100
+    assert f["first_percent"] == pytest.approx(4.0)
+    assert f["first_pct_rank"] == pytest.approx(0.98)
+    assert f["first_main_net"] == pytest.approx(5e6)
+    assert f["last_percent"] == pytest.approx(8.0)
+
+
 def test_candidate_features_count_reentry_after_gap(db):
     day = "2026-12-02"
     # 60s 一轮：100000..100700；第 6 轮缺位 ⇒ 第 7 轮是重进。
