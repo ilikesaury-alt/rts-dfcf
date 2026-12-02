@@ -74,6 +74,12 @@ CS_DAILY_TOP_N = 5
 # 日级组若一路刷到收盘就又变成「随时换屏」，故默认 11:30 定格；RTS_CS_DAILY_CUTOFF 可覆盖。
 CS_DAILY_CUTOFF = int(_env_float("RTS_CS_DAILY_CUTOFF", 113000.0))
 
+# 「下午候选」独立组（2026-12-02 用户决策）：上午组 11:30 定格后不再刷新，
+# 下午只看 13:00~14:30 这段的盘中事实，两组互斥显示。RTS_CS_PM=0 关闭。
+CS_PM_ENABLED = os.environ.get("RTS_CS_PM", "1") != "0"
+CS_PM_START = 130000
+CS_PM_CUTOFF = 143000
+
 # ── 持续 × 分位 双维度档位（2026-11-26 实测定稿）──
 # 离线 5370 个 (date,symbol) 对、5 个交易日（去最强日验证）：
 #   persist≥13 × pct≥0.99 ⇒ 次日 hit≥7% 7.97%（基准 1.85%）；
@@ -231,6 +237,9 @@ __all__ = [
     "CS_DAILY_MIN_APPEARANCES",
     "CS_DAILY_TOP_N",
     "CS_DAILY_CUTOFF",
+    "CS_PM_ENABLED",
+    "CS_PM_START",
+    "CS_PM_CUTOFF",
     "CS_STRONG_PERSIST",
     "CS_PCT_BAND_TOP",
     "CS_PCT_BAND_MID",

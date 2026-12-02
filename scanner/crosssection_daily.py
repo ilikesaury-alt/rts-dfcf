@@ -27,6 +27,9 @@ from scanner.config import (
     CS_NOMINAL_ROUND_SEC,
     CS_PCT_BAND_MID,
     CS_PERSIST_MIN,
+    CS_PM_CUTOFF,
+    CS_PM_ENABLED,
+    CS_PM_START,
 )
 from scanner.crosssection_view import (
     _consistency,
@@ -158,12 +161,15 @@ def features_from_rows(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]
     return out
 
 
-def hydrate_features(conn: sqlite3.Connection, date: str, cutoff: int | None = None) -> dict[str, dict[str, Any]]:
-    """重启/跨日首轮从 `v_cs_intraday` 恢复日级特征（物理上无次日标签）。"""
+def hydrate_features(
+    conn: sqlite3.Connection, date: str, start: int = 0, cutoff: int | None = None
+) -> dict[str, dict[str, Any]]:
+    """重启/跨日首轮从 `v_cs_intraday` 恢复窗口特征（物理上无次日标签）。"""
     limit = CS_DAILY_CUTOFF if cutoff is None else cutoff
     rows = conn.execute(
-        f"SELECT {INTRADAY_COLS} FROM v_cs_intraday WHERE date=? AND round_seq<=? ORDER BY round_seq, symbol",  # noqa: S608 - 固定白名单列
-        (date, limit),
+        f"SELECT {INTRADAY_COLS} FROM v_cs_intraday "  # noqa: S608 - 固定白名单列
+        "WHERE date=? AND round_seq>=? AND round_seq<=? ORDER BY round_seq, symbol",
+        (date, start, limit),
     ).fetchall()
     cols = [c.strip() for c in INTRADAY_COLS.split(",")]
     parsed = [dict(zip(cols, row, strict=True)) for row in rows]
@@ -219,20 +225,44 @@ def select_r4(features: Mapping[str, Mapping[str, Any]], top_n: int | None = Non
     return rows[: CS_DAILY_TOP_N if top_n is None else top_n]
 
 
-def daily_note() -> str:
+def _hhmm(seq: int) -> str:
+    return f"{seq // 10000:02d}:{seq // 100 % 100:02d}"
+
+
+def active_session(now_seq: int) -> str:
+    """当前该显示哪个日级组：下午时段只显示下午组，其余显示上午组。
+
+    午休/非交易时段主链路本就不产出 ≡ 块，这里不需要第三态。
+    """
+    return "afternoon" if CS_PM_ENABLED and now_seq >= CS_PM_START else "morning"
+
+
+def group_note(session: str) -> str:
     """人读口径单源（终端/面板共用，不在前端重拼）。"""
+    if session == "afternoon":
+        label, window = "下午候选", f"{_hhmm(CS_PM_START)}~{_hhmm(CS_PM_CUTOFF)}"
+        cutoff = CS_PM_CUTOFF
+    else:
+        label, window = "今日候选", f"开盘~{_hhmm(CS_DAILY_CUTOFF)}"
+        cutoff = CS_DAILY_CUTOFF
     return (
-        f"今日候选 = 当日累计≥{CS_DAILY_MIN_APPEARANCES}轮 · 最高分位≥{CS_PCT_BAND_MID:.2f} · "
+        f"{label} = {window} 累计≥{CS_DAILY_MIN_APPEARANCES}轮 · 最高分位≥{CS_PCT_BAND_MID:.2f} · "
         f"全正·配合 · 涨幅≤{CS_DISPLAY_MAX_PERCENT:g}% · 主力净流入>{_fmt_flow_threshold(CS_DISPLAY_MIN_MAIN_NET)}；"
-        f"最多{CS_DAILY_TOP_N}只 · {CS_DAILY_CUTOFF // 10000:02d}:{CS_DAILY_CUTOFF // 100 % 100:02d} 定格 · "
-        f"日级聚合不随单轮换屏 · 不进飞书"
+        f"最多{CS_DAILY_TOP_N}只 · {_hhmm(cutoff)} 定格 · 日级聚合不随单轮换屏 · 不进飞书"
     )
+
+
+def daily_note() -> str:
+    return group_note("morning")
 
 
 __all__ = [
     "CS_DAILY_ENABLED",
+    "CS_PM_ENABLED",
+    "active_session",
     "daily_note",
     "features_from_rows",
+    "group_note",
     "hydrate_features",
     "is_r4",
     "select_r4",

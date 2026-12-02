@@ -172,16 +172,44 @@ def test_snapshot_payload_includes_daily_group_without_touching_current_groups(m
     }
     monkeypatch.setitem(crosssection._state, "daily_features", {"SZ300999": daily})
     monkeypatch.setitem(crosssection._state, "last_signals", [])
+    monkeypatch.setattr(crosssection, "active_session", lambda seq: "morning")
     monkeypatch.setitem(
         crosssection._state,
         "health",
         {**crosssection._state["health"], "enabled": True, "state": "ok"},
     )
     payload = crosssection.snapshot_payload()
+    assert payload["active_session"] == "morning"
     assert payload["groups"]["daily"][0]["symbol"] == "SZ300999"
+    assert payload["groups"]["afternoon"] == []
     assert "重进2次" in payload["groups"]["daily"][0]["profile"]
     assert payload["groups"]["persist"] == [] and payload["groups"]["new"] == []
     assert "不进飞书" in payload["daily_note"]
+
+
+def test_snapshot_payload_switches_to_afternoon_group(monkeypatch):
+    """下午只显示下午组：daily 组必须为空，且口径说明切到下午窗口。"""
+    pm = {
+        "symbol": "SZ300888", "name": "下午", "price": 20.0,
+        "appearances": 10, "reentries": 1, "max_pct": 0.999,
+        "last_percent": 3.0, "last_main_net": 9e6,
+        "consistency": "全正", "volume_price": "配合",
+    }
+    monkeypatch.setitem(crosssection._state, "pm_features", {"SZ300888": pm})
+    monkeypatch.setitem(crosssection._state, "daily_features", {})
+    monkeypatch.setitem(crosssection._state, "last_signals", [])
+    monkeypatch.setattr(crosssection, "active_session", lambda seq: "afternoon")
+    monkeypatch.setitem(
+        crosssection._state,
+        "health",
+        {**crosssection._state["health"], "enabled": True, "state": "ok"},
+    )
+    payload = crosssection.snapshot_payload()
+    assert payload["active_session"] == "afternoon"
+    assert payload["groups"]["afternoon"][0]["symbol"] == "SZ300888"
+    assert payload["groups"]["daily"] == []
+    assert "下午候选" in payload["active_note"]
+    assert "13:00~14:30" in payload["active_note"]
 
 
 def test_terminal_block_prints_daily_group(monkeypatch):
@@ -200,6 +228,7 @@ def test_terminal_block_prints_daily_group(monkeypatch):
     fresh = {**current, "symbol": "SZ300002", "name": "新票", "persist": 1}
     monkeypatch.setitem(crosssection._state, "daily_features", {"SZ300999": daily})
     monkeypatch.setitem(crosssection._state, "last_signals", [current, fresh])
+    monkeypatch.setattr(crosssection, "active_session", lambda seq: "morning")
     monkeypatch.setitem(
         crosssection._state,
         "health",
@@ -212,6 +241,28 @@ def test_terminal_block_prints_daily_group(monkeypatch):
     assert "重进2次" in block
     # 顺序：持续 → 新进 → 今日候选（日级锚点放最后）。
     assert block.index("持续（") < block.index("新进（") < block.index("今日候选（")
+
+
+def test_terminal_block_switches_to_afternoon_group(monkeypatch):
+    pm = {
+        "symbol": "SZ300888", "name": "下午", "price": 20.0,
+        "appearances": 10, "reentries": 1, "max_pct": 0.999,
+        "last_percent": 3.0, "last_main_net": 9e6,
+        "consistency": "全正", "volume_price": "配合",
+    }
+    monkeypatch.setitem(crosssection._state, "pm_features", {"SZ300888": pm})
+    monkeypatch.setitem(crosssection._state, "daily_features", {})
+    monkeypatch.setitem(crosssection._state, "last_signals", [])
+    monkeypatch.setattr(crosssection, "active_session", lambda seq: "afternoon")
+    monkeypatch.setitem(
+        crosssection._state,
+        "health",
+        {**crosssection._state["health"], "enabled": True, "state": "ok"},
+    )
+    block = crosssection.format_terminal_block()
+    assert "下午候选（日级聚合" in block
+    assert "今日候选（日级聚合" not in block
+    assert "SZ300888 下午 20.00 +3.00%" in block
 
 
 def test_snapshot_payload_is_disabled_by_default():

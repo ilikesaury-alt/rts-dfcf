@@ -105,7 +105,7 @@ function csMouth(cs: NonNullable<RegionsResponse["regions"]["crosssection"]>): s
     // 阈值/语义由 Python 单源拼好后下发，不在这个文件里重拼（重拼即第二份口径）。
     ...(cs.display_flow_note ? [cs.display_flow_note] : []),
     ...(cs.display_pct_note ? [cs.display_pct_note] : []),
-    ...(cs.daily_note ? [cs.daily_note] : []),
+    ...(cs.active_note ?? cs.daily_note ?? cs.afternoon_note ? [cs.active_note ?? cs.daily_note ?? cs.afternoon_note ?? ""] : []),
     "本层为并列观察层，与上升榜/主线/飞书口径解耦，不进任何回测口径",
   ].join(" · ");
 }
@@ -229,7 +229,10 @@ function RegionList({ snapshot, activeKey, collapsed, onToggle }: RegionListProp
           rows={[]}
           profile="crosssection"
           marks={marks}
-          count={(crosssection.groups?.daily?.length ?? 0) + (crosssection.groups?.persist?.length ?? 0) + (crosssection.groups?.new?.length ?? 0)}
+          count={(crosssection.active_session === "afternoon"
+            ? crosssection.groups?.afternoon?.length ?? 0
+            : crosssection.groups?.daily?.length ?? 0)
+            + (crosssection.groups?.persist?.length ?? 0) + (crosssection.groups?.new?.length ?? 0)}
           foldWhenEmpty
           segments={[
             {
@@ -242,15 +245,15 @@ function RegionList({ snapshot, activeKey, collapsed, onToggle }: RegionListProp
               rows: crosssection.groups?.new ?? [],
               profile: "crosssection",
             },
-            ...(crosssection.groups?.daily?.length
-              ? [
-                  {
-                    title: "— 今日候选（日级聚合 · R4 全正配合 · 不进飞书）",
-                    rows: crosssection.groups.daily,
-                    profile: "crosssection" as const,
-                  },
-                ]
-              : []),
+            {
+              title: crosssection.active_session === "afternoon"
+                ? "— 下午候选（日级聚合 · R4 全正配合 · 不进飞书）"
+                : "— 今日候选（日级聚合 · R4 全正配合 · 不进飞书）",
+              rows: crosssection.active_session === "afternoon"
+                ? crosssection.groups?.afternoon ?? []
+                : crosssection.groups?.daily ?? [],
+              profile: "crosssection",
+            },
           ]}
           active={activeKey === NAV_ITEMS[3].key}
           collapsed={Boolean(collapsed[NAV_ITEMS[3].key])}

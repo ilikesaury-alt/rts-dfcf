@@ -10,7 +10,7 @@ import sqlite3
 import pytest
 
 from scanner.config import CS_DAILY_CUTOFF, CS_DAILY_MIN_APPEARANCES, CS_DAILY_TOP_N
-from scanner.crosssection_daily import hydrate_features, is_r4, select_r4
+from scanner.crosssection_daily import active_session, hydrate_features, is_r4, select_r4
 from scanner.db.migrations import run_migrations
 
 
@@ -36,6 +36,12 @@ def _insert(conn, day, seq, symbol, *, pct=0.999, percent=1.0, net=8e6):
     )
 
 
+def test_active_session_switches_at_pm_start():
+    assert active_session(102959) == "morning"
+    assert active_session(130000) == "afternoon"
+    assert active_session(143500) == "afternoon"
+
+
 def test_hydrate_features_stops_at_daily_cutoff(db):
     day = "2026-12-02"
     _insert(db, day, 103000, "SZ300001")
@@ -45,6 +51,16 @@ def test_hydrate_features_stops_at_daily_cutoff(db):
     feats = hydrate_features(db, day)
     assert feats["SZ300001"]["appearances"] == 1
     assert CS_DAILY_CUTOFF >= 103000
+
+
+def test_hydrate_features_supports_pm_window(db):
+    day = "2026-12-02"
+    for seq in (103000, 133000, 143000, 150000):
+        _insert(db, day, seq, "SZ300001")
+    db.commit()
+
+    feats = hydrate_features(db, day, start=130000, cutoff=143000)
+    assert feats["SZ300001"]["appearances"] == 2
 
 
 def test_select_r4_uses_top_n_and_stable_order(db):

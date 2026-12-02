@@ -51,10 +51,12 @@ def _num(v: Any) -> float | None:
     return None
 
 
-def load_candidates(conn: sqlite3.Connection, cutoff: int = 150000, date: str | None = None) -> list[dict[str, Any]]:
+def load_candidates(
+    conn: sqlite3.Connection, cutoff: int = 150000, date: str | None = None, start: int = 0
+) -> list[dict[str, Any]]:
     """从盘中视图构造 (date,symbol) 级特征；不读标签，不做筛选。"""
-    sql = f"SELECT {INTRADAY_COLS} FROM v_cs_intraday WHERE round_seq <= ?"
-    args: list[Any] = [cutoff]
+    sql = f"SELECT {INTRADAY_COLS} FROM v_cs_intraday WHERE round_seq >= ? AND round_seq <= ?"
+    args: list[Any] = [start, cutoff]
     if date:
         sql += " AND date = ?"
         args.append(date)
@@ -153,8 +155,8 @@ def select(day_features: list[dict[str, Any]], rule: str, top: int) -> list[dict
     return [f for f in day_features if RULES[rule](f)]
 
 
-def evaluate(conn: sqlite3.Connection, cutoff: int, top: int) -> dict[str, list[dict[str, Any]]]:
-    feats = load_candidates(conn, cutoff)
+def evaluate(conn: sqlite3.Connection, cutoff: int, top: int, start: int = 0) -> dict[str, list[dict[str, Any]]]:
+    feats = load_candidates(conn, cutoff, start=start)
     labels = load_labels(conn)
     by_day: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for f in feats:
@@ -195,9 +197,9 @@ def _print_stats(stats: dict[str, list[dict[str, Any]]]) -> None:
         )
 
 
-def _print_candidates(conn: sqlite3.Connection, date: str, cutoff: int, top: int) -> None:
-    feats = load_candidates(conn, cutoff, date=date)
-    print(f"\n{date} 截止 {cutoff:06d} 的候选（每规则至多 {top} 条；特征仅盘中，不含次日标签）")
+def _print_candidates(conn: sqlite3.Connection, date: str, cutoff: int, top: int, start: int = 0) -> None:
+    feats = load_candidates(conn, cutoff, date=date, start=start)
+    print(f"\n{date} {start:06d}-{cutoff:06d} 的候选（每规则至多 {top} 条；特征仅盘中，不含次日标签）")
     for rule in list(RULES) + ["R5_综合TopN"]:
         picked = select(feats, rule, top)[:top]
         if not picked:
@@ -225,24 +227,28 @@ def _print_candidates(conn: sqlite3.Connection, date: str, cutoff: int, top: int
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="横截面今日候选的多因子离线回放（只读，不给结论）")
     p.add_argument("--cutoff", default="150000", help="当日特征截止时刻 HHMMSS（默认 150000）")
+    p.add_argument("--start", default="000000", help="当日特征起始时刻 HHMMSS（默认 000000；下午窗口用 130000）")
     p.add_argument("--top", type=int, default=5, help="R5_综合TopN 每日候选数（默认 5）")
     p.add_argument("--date", default=None, help="只看某天候选（YYYY-MM-DD），不影响统计表")
     p.add_argument("--show-candidates", action="store_true", help="带 --date 时打印各规则候选")
     p.add_argument("--json", action="store_true", help="以 JSON 输出统计表")
     args = p.parse_args(argv)
     cutoff = int(args.cutoff)
+    start = int(args.start)
     if len(args.cutoff) != 6 or not args.cutoff.isdigit():
         p.error("--cutoff 必须是 HHMMSS 六位数字")
+    if len(args.start) != 6 or not args.start.isdigit():
+        p.error("--start 必须是 HHMMSS 六位数字")
 
     conn = get_conn()
     try:
-        stats = evaluate(conn, cutoff, args.top)
+        stats = evaluate(conn, cutoff, args.top, start=start)
         if args.json:
             print(json.dumps(stats, ensure_ascii=False, indent=2))
         else:
             _print_stats(stats)
         if args.date and args.show_candidates:
-            _print_candidates(conn, args.date, cutoff, args.top)
+            _print_candidates(conn, args.date, cutoff, args.top, start=start)
     finally:
         conn.close()
     return 0

@@ -66,9 +66,12 @@ export type CrossSection = {
   display_flow_note?: string;
   /** Python `crosssection._pct_gate_note` 生成的人读说明；前端原样渲染，不重拼。 */
   display_pct_note?: string;
-  /** Python `crosssection_daily.daily_note` 单源生成；前端原样渲染。 */
+  /** Python `crosssection_daily.group_note` 单源生成；前端原样渲染。 */
   daily_note?: string;
-  groups?: { daily?: Row[]; persist: Row[]; new: Row[] };
+  afternoon_note?: string;
+  active_note?: string;
+  active_session?: "morning" | "afternoon";
+  groups?: { daily?: Row[]; afternoon?: Row[]; persist: Row[]; new: Row[] };
 };
 
 export type Regions = {
