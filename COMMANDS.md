@@ -379,9 +379,9 @@ python scripts/ann_cache_sync.py                              # 当日最后一�
 | `RTS_FEISHU_WEBHOOK` | 飞书 webhook 覆盖 |
 | `RTS_DB_PATH` | 指定 DB 路径（默认根目录 `scanner.db`） |
 | `RTS_DATA_SOURCE` | 数据源（雪球 / 同花顺 fallback） |
-| `RTS_ENABLE_POOL` / `RTS_ENABLE_FUND_FLOW` / `RTS_ENABLE_ZT_POOL` / `RTS_ENABLE_INTRADAY_TACTICS` / `RTS_ENABLE_FUND_RISK` | 各取数/策略模块开关 |
+| `RTS_ENABLE_FUND_FLOW` / `RTS_ENABLE_ZT_POOL` / `RTS_ENABLE_INTRADAY_TACTICS` / `RTS_ENABLE_FUND_RISK` | 各取数/策略模块开关 |
 | `RTS_HIST_WATCH` / `RTS_HOT_OFFBOARD` / `RTS_ONBOARD_ANOMALY` / `RTS_OFFBOARD_BOARD_FETCH` / `RTS_HOT_BEAUTY_GATE` / `RTS_HOT_FUND_FLOW_FILTER` | 榜外段/榜内异动/回捞等分项开关 |
-| `RTS_CLEAR` / `RTS_TREND_MARK` / `RTS_FINAL_PICK` / `RTS_DISPLAY_MAX_TODAY_PCT` | 终端展示相关 |
+| `RTS_CLEAR` / `RTS_TREND_MARK` / `RTS_DISPLAY_MAX_TODAY_PCT` | 终端展示相关 |
 | `RTS_ENV_FILE` | 指定 `.env` 路径 |
 | `MAGPIE_BASE_URL` / `MAGPIE_API_KEY` / `MAGPIE_MODEL` | AI 网关凭据（`.env`，勿提交） |
 

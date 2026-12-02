@@ -195,7 +195,7 @@ python -m scanner.hot_watch --offline-demo   # 12 条内置样本逐条核对，
   行尾标出（判定单源 `view.model.prior_flow_conflict`；终端/飞书/面板三出口同待遇）。
 - **AI 排序已下线**：CLI 入口勿恢复；`ai_digest/rerank.py` 只作 Phase 2 证据载体（数据见 HISTORY）。
 - **research 模式（ai_digest 默认）= 模型自己查真实市场数据再判断**：工具箱 `ai_digest/research.py`
-  共 11 个（K线/实时报价/资金流/概念/板块热力图/市场概览/飙升榜/系统历史/公告/分时/多日资金流趋势/龙虎榜），
+  共 12 个（K线/实时报价/资金流/概念/板块热力图/市场概览/飙升榜/系统历史/公告/龙虎榜/多日资金流趋势/分时），
   循环 `agent.py::run_research`（≤8 轮/≤20 次调用）；幻觉巡检基准 = 全部工具输出全文。
   四个踩坑：①**必须流式**（非流式被 CDN 掐断）；②**SSE 显式 UTF-8 解码**；③**工具输出给人读单位**
   （元→万/亿、量→万股），否则模型换算会被巡检判编造；④字段/列名**必须实测**（猜错 ⇒ 工具静默失效）。
@@ -230,7 +230,7 @@ scanner/
   database.py               # SQLite CRUD: recommendations, appearances, daily_kline
   config.py                 # ALL thresholds, weights re-exports, env flags (single source)
   config_core.py / config_scoring.py / config_categories.py / config_risk.py / config_tactics.py /
-  config_sources.py / config_historical.py / config_crosssection.py  # 各域真源，由 config.py re-export
+  config_sources.py / config_historical.py / config_crosssection.py / config_mainboard_launch.py  # 各域真源，由 config.py re-export
   config_push.py            # 飞书过滤门阈值（A/B 档边界、兜底、节流）
   config_hot_watch.py       # 飙升三段阈值（含改动依据 docstring）
   categories.py             # CATEGORY_REGISTRY: single truth for label/color/priority/suggest
@@ -250,6 +250,8 @@ scanner/
   crosssection.py           # 创业板全集横截面观察层（≡ 段；并列层，见上节）
   crosssection_view.py      # ≡ 段纯渲染/排序投影（画像/分节/列/两道展示闸，三出口共用）
   crosssection_store.py     # ≡ 段落库/次日标签/离线读（不持进程内状态）
+  crosssection_daily.py     # ≡ 段日级「今日候选」组（早盘/下午分组 + 重进标记）
+  mainboard_launch_watch.py # 主板连扳启动点观察区（◆ 段；纯展示、不写库、不进飞书）
   announcement_cache.py     # 公告缓存单源（m025）：读侧无前视 + 水位；替掉按票冻结的 12MB JSON
   announcement_prefetch.py  # 候选票公告预取（m025 写侧·主循环旁路）：daemon 线程 + 按票/整批节流
   onboard_anomaly.py        # 榜内异动段（标签回填同款三防呆）

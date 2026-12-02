@@ -1,5 +1,12 @@
 # AGENTS.md
 
+> ⚠ **历史快照，以现行 `AGENTS.md` 为准**：本文记录 2026-11 当时的口径与沿革，以下
+> 若干处已被后续决策覆盖，勿据此恢复旧设计：① ai_digest 默认模式已改为 `research`
+> （本文 L226/L234 的 `analyze` 默认已作废）；② research 工具箱实为 12 个（本文若写 11）；
+> ③ 架构树未含 `crosssection_daily` / `mainboard_launch_watch` 等后续新增模块；
+> ④ 文内 `python -m scanner.rule_validate` 等样本外门命令已归档 `legacy/`，勿再执行。
+> 保留这些段落仅作沿革留档，不代表现行行为。
+
 ## What this is
 
 A-share (创业板) stock scanner that watches the Xueqiu biaosheng (飙升) leaderboard, scores candidates across 5 strategy buckets (rebound, known_new_face, momentum, new_face, short_term), and surfaces them for a "next-day big-rise" (次日大涨) read. SQLite-backed, dual data source (Xueqiu primary + THS fallback).
