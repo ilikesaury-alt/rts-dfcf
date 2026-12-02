@@ -43,6 +43,8 @@ export type Regions = {
   offboard: Row[];
   /** 横截面观察层（v3）；`undefined` / `enabled:false` = 未启用/非交易时段。 */
   crosssection?: CrossSection;
+  /** 主板连扳启动点观察区；原样透传，云端不重算。 */
+  mainboard_launch?: MainboardLaunch;
   gate: Gate;
   cols?: Record<string, ColSpec[]>;
   /**
@@ -79,6 +81,14 @@ export type CrossSection = {
   display_flow_note?: string;
   display_pct_note?: string;
   groups?: { persist: Row[]; new: Row[] };
+};
+
+export type MainboardLaunch = {
+  enabled: boolean;
+  time?: string;
+  checked?: number;
+  note?: string;
+  rows?: Row[];
 };
 
 export type Ctx = {

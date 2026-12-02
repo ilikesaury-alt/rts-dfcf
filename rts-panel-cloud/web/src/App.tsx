@@ -47,6 +47,7 @@ const TITLES = {
   pool: { short: "v1 池选", full: "◆ v1 池选 — 新票优先·类别优先·排名升序·资金流降序" },
   hist: { short: "v1 回捞", full: "◆ v1 回捞" },
   hot: { short: "沪深飙升", full: "◆ 沪深飙升 · 极有可能大涨" },
+  mb: { short: "主板连扳启动点", full: "◆ 主板连扳启动点" },
 } as const;
 
 /** 段标题的括号正文：与 `scanner/view/model.py` 的 `hot_subtitle` / `offboard_subtitle` 逐字一致。 */
@@ -147,7 +148,7 @@ function RegionList({ snapshot, activeKey, collapsed, onToggle }: RegionListProp
   const marks = snapshot.regions.marks ?? EMPTY_MARKS;
   // ⚠ `onboard` / `crosssection` 是 v3 新键，**旧快照（schema=2）回放时缺省** ——
   // 缺省按空处理，绝不因此整页空白（重启回放正是这条路径）。
-  const { main, hist, hot, offboard, crosssection } = snapshot.regions;
+  const { main, hist, hot, offboard, crosssection, mainboard_launch } = snapshot.regions;
   const onboard = snapshot.regions.onboard ?? [];
   const flowFiltered = snapshot.ctx?.flowFiltered ?? 0;
   const warnings = snapshot.ctx?.warnings ?? [];
@@ -258,6 +259,32 @@ function RegionList({ snapshot, activeKey, collapsed, onToggle }: RegionListProp
           active={activeKey === NAV_ITEMS[3].key}
           collapsed={Boolean(collapsed[NAV_ITEMS[3].key])}
           onToggleCollapse={() => onToggle(NAV_ITEMS[3].key)}
+        />
+      ) : null}
+
+      {mainboard_launch?.enabled ? (
+        <RegionCard
+          anchorId={NAV_ITEMS[4].key}
+          title={TITLES.mb.full}
+          sub={`检查 ${mainboard_launch.checked ?? 0} 只主板榜票 · ${mainboard_launch.time ?? ""}`}
+          mouth={mainboard_launch.note ?? ""}
+          tag="观察段"
+          specs={colsOf(snapshot, "crosssection")}
+          rows={[]}
+          profile="crosssection"
+          marks={marks}
+          count={mainboard_launch.rows?.length ?? 0}
+          foldWhenEmpty
+          segments={[
+            {
+              title: "— 启动点（反包形态·未连扳）",
+              rows: mainboard_launch.rows ?? [],
+              profile: "crosssection",
+            },
+          ]}
+          active={activeKey === NAV_ITEMS[4].key}
+          collapsed={Boolean(collapsed[NAV_ITEMS[4].key])}
+          onToggleCollapse={() => onToggle(NAV_ITEMS[4].key)}
         />
       ) : null}
     </div>
@@ -427,6 +454,7 @@ export default function App() {
       hist: r?.hist.length ?? 0,
       hot: (r?.hot.length ?? 0) + (r?.onboard?.length ?? 0) + (r?.offboard.length ?? 0),
       cs: (r?.crosssection?.groups?.persist?.length ?? 0) + (r?.crosssection?.groups?.new?.length ?? 0),
+      mb: r?.mainboard_launch?.rows?.length ?? 0,
       gate: r?.gate.stats.passed ?? 0,
     };
   }, [snapshot]);

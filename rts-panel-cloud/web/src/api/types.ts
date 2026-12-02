@@ -74,6 +74,15 @@ export type CrossSection = {
   groups?: { daily?: Row[]; afternoon?: Row[]; persist: Row[]; new: Row[] };
 };
 
+/** 主板连扳启动点观察区（Python `mainboard_launch_watch.snapshot_payload` 原样下发）。 */
+export type MainboardLaunch = {
+  enabled: boolean;
+  time?: string;
+  checked?: number;
+  note?: string;
+  rows?: Row[];
+};
+
 export type Regions = {
   main: Row[];
   hist: Row[];
@@ -86,6 +95,7 @@ export type Regions = {
   offboard: Row[];
   /** 横截面观察层（v3）；`undefined` / `enabled:false` = 未启用或非交易时段。 */
   crosssection?: CrossSection;
+  mainboard_launch?: MainboardLaunch;
   gate: Gate;
   cols?: Record<string, ColSpec[]>;
   /**

@@ -205,6 +205,16 @@ def _crosssection() -> dict[str, Any]:
         return {"enabled": False}
 
 
+def _mainboard_launch() -> dict[str, Any]:
+    """主板连扳启动点观察区 → 面板载荷（终端块同源进程内状态）。"""
+    from scanner import mainboard_launch_watch
+
+    try:
+        return mainboard_launch_watch.snapshot_payload()
+    except EXTERNAL_FAILURES:
+        return {"enabled": False}
+
+
 def serialize_view(view: ScanView, *, extra: dict | None = None) -> dict:
     """`ScanView` → 上报载荷 dict。
 
@@ -229,6 +239,7 @@ def serialize_view(view: ScanView, *, extra: dict | None = None) -> dict:
             # 调用点有两个（云端上报 / 本地面板），让调用方传两份必然漂移一个。
             # 关闭/非交易时段 → `{"enabled": False}`（前端整块跳过，不画空壳）。
             "crosssection": _crosssection(),
+            "mainboard_launch": _mainboard_launch(),
             "gate": _gate(view),
             "cols": cols_payload(),
             "marks": {"breakout": _marks(view.breakout_mark), "beauty": _marks(view.beauty_mark)},

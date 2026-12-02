@@ -293,6 +293,7 @@ def test_payload_top_level_shape():
         "onboard",
         "offboard",
         "crosssection",
+        "mainboard_launch",
         "gate",
         "cols",
         "marks",

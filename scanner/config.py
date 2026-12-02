@@ -26,6 +26,7 @@ from scanner.config_core import *  # noqa: F401,F403
 from scanner.config_crosssection import *  # noqa: F401,F403
 from scanner.config_historical import *  # noqa: F401,F403
 from scanner.config_hot_watch import *  # noqa: F401,F403
+from scanner.config_mainboard_launch import *  # noqa: F401,F403
 from scanner.config_push import *  # noqa: F401,F403
 from scanner.config_risk import *  # noqa: F401,F403
 from scanner.config_scoring import *  # noqa: F401,F403

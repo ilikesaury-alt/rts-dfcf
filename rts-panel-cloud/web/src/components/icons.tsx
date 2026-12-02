@@ -48,6 +48,13 @@ export const NAV_ICONS: Record<string, (p: Props) => ReactElement> = {
       <path d="M5.2 5v8" stroke="currentColor" opacity=".45" />
     </svg>
   ),
+  mb: (p) => (
+    <svg viewBox="0 0 18 18" fill="none" aria-hidden="true" {...p}>
+      <path d="M2.6 14.8h12.8" stroke="currentColor" opacity=".6" />
+      <path d="M3.4 12.2l3.1-3.4 2.6 2 4.7-6.2" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" />
+      <path d="M14 4.6h2.4V7" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  ),
   gate: (p) => (
     <svg viewBox="0 0 18 18" fill="none" aria-hidden="true" {...p}>
       <path d="M3 15.4V3.2h12v12.2" stroke="currentColor" strokeLinejoin="round" />

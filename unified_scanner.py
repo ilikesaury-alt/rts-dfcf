@@ -30,7 +30,7 @@ if _ENV_FILE:
 else:
     load_dotenv()  # 从 .env 加载环境变量（飞书 webhook 等）
 
-from scanner import crosssection
+from scanner import crosssection, mainboard_launch_watch
 from scanner.announcement_prefetch import request_prefetch
 from scanner.backtest import backfill_outcomes
 from scanner.config import (
@@ -443,6 +443,16 @@ def _observe_crosssection(conn, adapter, board_items: list[dict] | None) -> None
         logger.warning("横截面观察跳过（不影响主循环）: %s: %s", type(e).__name__, e)
 
 
+def _observe_mainboard_launch(conn, adapter, board_items: list[dict] | None) -> None:
+    """主板连扳启动点观察区接线点：外部取数失败留空，不影响主循环。"""
+    if not mainboard_launch_watch.MBL_ENABLED:
+        return
+    try:
+        mainboard_launch_watch.observe(conn, adapter, board_items)
+    except EXTERNAL_FAILURES as e:
+        logger.warning("主板启动点观察跳过（不影响主循环）: %s: %s", type(e).__name__, e)
+
+
 def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
     """单进程扫描循环。"""
     conn = init_db()
@@ -557,6 +567,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                 # 榜空（`continue` 跳过整轮），东财创业板全集的快照与信号仍要记，
                 # 这样本层与飙升榜真正解耦。异常已在接线点内 fail-open。
                 _observe_crosssection(conn, adapter, xq_raw or [])
+                _observe_mainboard_launch(conn, adapter, xq_raw or [])
                 if not xq_raw:
                     print("\r  [!] 飙升榜数据为空，等待刷新...", end="", flush=True)
                     time.sleep(interval)
@@ -784,6 +795,11 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                             print(crosssection.format_terminal_block())
                         except EXTERNAL_FAILURES as e:
                             logger.warning("横截面块渲染跳过（不影响主循环）: %s: %s", type(e).__name__, e)
+                    if mainboard_launch_watch.MBL_ENABLED:
+                        try:
+                            print(mainboard_launch_watch.format_terminal_block())
+                        except EXTERNAL_FAILURES as e:
+                            logger.warning("主板启动点块渲染跳过（不影响主循环）: %s: %s", type(e).__name__, e)
                 # 快照本轮榜单排名供下一轮展示排名变化（上一轮为 None 时显示纯名次）。
                 last_ranks = dict(current_rank_map)
                 # 面板逐轮存档（<LOG_DIR>/panel_md/股票池.md；fail-open，纯展示层）：
