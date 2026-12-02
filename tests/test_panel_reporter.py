@@ -15,8 +15,15 @@ import time
 import pytest
 
 from scanner import panel_reporter
+from scanner.database import n_trading_days_ago
 from scanner.panel_reporter import _BACKOFF, _TIMEOUT, collect_stocks, report, reset_sent, sent_snapshot
 from scanner.view.model import MainRow, ScanView
+
+# K 线日期必须落在 get_cached_klines 的「今天−60 天」回溯窗内；
+# 硬编码 2026-09-28 会在 12 月被整窗过滤（时间炸弹，实测 6 个测试假红）。
+_KLINE_DATE = n_trading_days_ago(2)
+# 「K 线前进」的模拟 bar：必须**晚于** _KLINE_DATE（否则不算前进）
+_KLINE_DATE_NEXT = n_trading_days_ago(1)
 
 # ⚠ 在**模块导入时**抓住真正的 time.sleep：autouse 的 _clean fixture 会
 # monkeypatch `time.sleep`（那是全局同一个 time 模块对象），等到测试函数体内
@@ -322,33 +329,33 @@ def _db(sym_dates: dict[str, list[str]]) -> sqlite3.Connection:
 
 def test_collector_caps_at_20_stocks():
     """每轮 ≤20 票（FR-C2 规则 5）。"""
-    conn = _db({f"SZ{300000 + i}": ["2026-09-28"] for i in range(50)})
+    conn = _db({f"SZ{300000 + i}": [_KLINE_DATE] for i in range(50)})
     out = collect_stocks(_view([f"SZ{300000 + i}" for i in range(50)]), conn)
     assert len(out) == 20
 
 
 def test_collector_skips_symbols_without_kline():
     """无 K 线的票跳过且不阻塞（详情页走 404 文案）。"""
-    conn = _db({"SZ300000": ["2026-09-28"]})
+    conn = _db({"SZ300000": [_KLINE_DATE]})
     out = collect_stocks(_view(["SZ300000", "SZ399999"]), conn)
     assert set(out) == {"SZ300000"}
 
 
 def test_collector_resends_only_when_kline_advanced():
     """sent 命中且 K 线未前进 → 不重发（省带宽）；前进 → 重发。"""
-    conn = _db({"SZ300000": ["2026-09-28"]})
-    panel_reporter._mark_sent({"SZ300000": "2026-09-28"})
+    conn = _db({"SZ300000": [_KLINE_DATE]})
+    panel_reporter._mark_sent({"SZ300000": _KLINE_DATE})
     assert collect_stocks(_view(["SZ300000"]), conn) == {}
-    conn.execute("INSERT INTO daily_kline VALUES('SZ300000','2026-09-29',1,1,1,1,1,0,1)")
+    conn.execute("INSERT INTO daily_kline VALUES('SZ300000',?,1,1,1,1,1,0,1)", (_KLINE_DATE_NEXT,))
     out = collect_stocks(_view(["SZ300000"]), conn)
-    assert set(out) == {"SZ300000"} and out["SZ300000"]["klineDate"] == "2026-09-29"
+    assert set(out) == {"SZ300000"} and out["SZ300000"]["klineDate"] == _KLINE_DATE_NEXT
 
 
 def test_collector_converges_within_3_rounds_after_restart():
     """重启后 50 票 ÷ 20/轮 ≈ 3 轮收敛（design §3.1 第 4 条）。"""
     reset_sent()
     syms = [f"SZ{300000 + i}" for i in range(50)]
-    conn = _db({s: ["2026-09-28"] for s in syms})
+    conn = _db({s: [_KLINE_DATE] for s in syms})
     rounds = 0
     seen: set[str] = set()
     while True:
@@ -365,7 +372,7 @@ def test_collector_converges_within_3_rounds_after_restart():
 def test_collector_prefers_new_entries_under_quota():
     """配额紧张时新票优先（收集器第 2 条）。"""
     syms = [f"SZ{300000 + i}" for i in range(30)]
-    conn = _db({s: ["2026-09-28"] for s in syms})
+    conn = _db({s: [_KLINE_DATE] for s in syms})
     view = _view(syms)
     # 只让最后一票 is_new_entry=True
     for r in view.main_rows:
@@ -376,11 +383,11 @@ def test_collector_prefers_new_entries_under_quota():
 
 
 def test_collector_payload_shape_matches_contract():
-    conn = _db({"SZ300000": ["2026-09-28"]})
+    conn = _db({"SZ300000": [_KLINE_DATE]})
     out = collect_stocks(_view(["SZ300000"]), conn)
     s = out["SZ300000"]
     assert set(s) == {"klineDate", "kline", "appearances"}
-    assert s["klineDate"] == "2026-09-28"
+    assert s["klineDate"] == _KLINE_DATE
     assert isinstance(s["kline"], list) and isinstance(s["kline"][0], list)
     assert "_new" not in s, "内部排序标记不得进契约"
     json.dumps(out, ensure_ascii=False)

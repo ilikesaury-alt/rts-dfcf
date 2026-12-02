@@ -30,6 +30,7 @@ from scanner.config import (
     ONBOARD_ANOMALY_ENABLED,
     ONBOARD_DISPLAY_TOP,
 )
+from scanner.database import n_trading_days_ago
 from scanner.offboard_watch import (
     T1,
     T2,
@@ -360,14 +361,26 @@ def test_persist_empty_is_noop():
     conn.close()
 
 
-def _logdb_with_klines(symbol: str = "SZ300001", signal_day: str = "2026-09-30"):
-    """`onboard_anomaly_log` + `daily_kline`，K 线含信号日与其下一交易日。"""
+def _logdb_with_klines(
+    symbol: str = "SZ300001",
+    signal_day: str | None = None,
+    next_day: str | None = None,
+):
+    """`onboard_anomaly_log` + `daily_kline`，K 线含信号日与其下一交易日。
+
+    ⚠ 信号日必须动态取近两个交易日：`get_cached_klines` 有「今天−60 天」回溯窗，
+    硬编码 2026-09-30 会在 12 月被整窗过滤成空库（时间炸弹，实测 9 个测试假红）。
+    ⚠ 次日 bar 取**真实上一交易日**而非「signal+1 自然日」——后者在周一等场景
+    会造出周六这种非交易日 bar，让防呆①的判定随运行日漂移。
+    """
+    signal_day = signal_day or n_trading_days_ago(2)
+    next_day = next_day or n_trading_days_ago(1)
     conn = _logdb()
     conn.execute(
         "CREATE TABLE daily_kline (symbol TEXT, date TEXT, close REAL, high REAL,"
         " low REAL, open REAL, volume REAL, percent REAL, finalized INTEGER)"
     )
-    nxt = (date.fromisoformat(signal_day) + timedelta(days=1)).isoformat()
+    nxt = next_day
     conn.executemany(
         "INSERT INTO daily_kline(symbol, date, close, high, low, open, volume,"
         " percent, finalized) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -384,8 +397,9 @@ def test_backfill_next_day_pct():
     不再要求调用方传入 `{symbol: (次日前收, 当日收盘)}` —— 原实现没有任何生产调用方，
     且拿「今天」当 `WHERE date=?`，历史回放时命中 0 行却报成功。
     """
-    conn = _logdb_with_klines()
-    persist_round(conn, [_cand(symbol="SZ300001")], "2026-09-30")
+    signal_day = n_trading_days_ago(2)
+    conn = _logdb_with_klines(signal_day=signal_day)
+    persist_round(conn, [_cand(symbol="SZ300001")], signal_day)
     n = backfill_next_day_pct(conn)
     assert n == 1
     v = conn.execute("SELECT next_day_pct FROM onboard_anomaly_log").fetchone()[0]
@@ -395,9 +409,10 @@ def test_backfill_next_day_pct():
 
 def test_backfill_targets_signal_date_not_today():
     """回填按**信号日**定位行，不是「今天」—— 历史回放/隔日补数才对得上。"""
-    conn = _logdb_with_klines(signal_day="2026-09-30")
-    persist_round(conn, [_cand(symbol="SZ300001")], "2026-09-30")
-    assert backfill_next_day_pct(conn, "2026-09-30") == 1
+    signal_day = n_trading_days_ago(2)
+    conn = _logdb_with_klines(signal_day=signal_day)
+    persist_round(conn, [_cand(symbol="SZ300001")], signal_day)
+    assert backfill_next_day_pct(conn, signal_day) == 1
     v = conn.execute("SELECT next_day_pct FROM onboard_anomaly_log").fetchone()[0]
     assert v == 10.0
     conn.close()
@@ -408,11 +423,12 @@ def test_backfill_reports_actual_not_intended():
 
     回归守卫：原实现 `return len(rows)`，UPDATE 命中 0 行时仍返回 1（谎报）。
     """
-    conn = _logdb_with_klines()
+    signal_day = n_trading_days_ago(2)
+    conn = _logdb_with_klines(signal_day=signal_day)
     # 库里没有任何待回填行 ⇒ 必须返回 0
     assert backfill_next_day_pct(conn) == 0
     # 已有标签的行不应重复回填
-    persist_round(conn, [_cand(symbol="SZ300001")], "2026-09-30")
+    persist_round(conn, [_cand(symbol="SZ300001")], signal_day)
     assert backfill_next_day_pct(conn) == 1
     assert backfill_next_day_pct(conn) == 0  # 第二次没有待回填行了
     conn.close()
@@ -438,17 +454,19 @@ def test_backfill_skips_long_gap():
         "CREATE TABLE daily_kline (symbol TEXT, date TEXT, close REAL, high REAL,"
         " low REAL, open REAL, volume REAL, percent REAL, finalized INTEGER)"
     )
-    # 信号日 09-30，次一根 bar 在 10-20（隔 20 天）
+    # 次一根 bar 隔 6 个自然日（中间夹交易日）⇒ 不是「次日」；两日均在 60 天窗内
+    signal_day = n_trading_days_ago(10)
+    gap_bar = (date.fromisoformat(signal_day) + timedelta(days=6)).isoformat()
     conn.executemany(
         "INSERT INTO daily_kline(symbol, date, close, high, low, open, volume,"
         " percent, finalized) VALUES(?,?,?,?,?,?,?,?,?)",
         [
-            ("SZ300001", "2026-09-30", 10.0, 10.1, 9.9, 10.0, 1e6, 0.4, 1),
-            ("SZ300001", "2026-10-20", 11.0, 11.1, 10.9, 11.0, 1e6, 0.4, 1),
+            ("SZ300001", signal_day, 10.0, 10.1, 9.9, 10.0, 1e6, 0.4, 1),
+            ("SZ300001", gap_bar, 11.0, 11.1, 10.9, 11.0, 1e6, 0.4, 1),
         ],
     )
     conn.commit()
-    persist_round(conn, [_cand(symbol="SZ300001")], "2026-09-30")
+    persist_round(conn, [_cand(symbol="SZ300001")], signal_day)
     assert backfill_next_day_pct(conn) == 0
     conn.close()
 
@@ -460,16 +478,18 @@ def test_backfill_skips_nonpositive_close():
         "CREATE TABLE daily_kline (symbol TEXT, date TEXT, close REAL, high REAL,"
         " low REAL, open REAL, volume REAL, percent REAL, finalized INTEGER)"
     )
+    signal_day = n_trading_days_ago(2)
+    next_bar = n_trading_days_ago(1)
     conn.executemany(
         "INSERT INTO daily_kline(symbol, date, close, high, low, open, volume,"
         " percent, finalized) VALUES(?,?,?,?,?,?,?,?,?)",
         [
-            ("SZ300001", "2026-09-30", 0.0, 0.0, 0.0, 0.0, 1e6, 0.4, 1),
-            ("SZ300001", "2026-10-01", 11.0, 11.1, 10.9, 11.0, 1e6, 0.4, 1),
+            ("SZ300001", signal_day, 0.0, 0.0, 0.0, 0.0, 1e6, 0.4, 1),
+            ("SZ300001", next_bar, 11.0, 11.1, 10.9, 11.0, 1e6, 0.4, 1),
         ],
     )
     conn.commit()
-    persist_round(conn, [_cand(symbol="SZ300001")], "2026-09-30")
+    persist_round(conn, [_cand(symbol="SZ300001")], signal_day)
     assert backfill_next_day_pct(conn) == 0
     conn.close()
 
