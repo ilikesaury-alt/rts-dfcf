@@ -197,7 +197,9 @@ def observe(conn: Any, adapter: Any, board_items: list[dict] | None) -> None:
         if _is_mainboard(str(b.get("symbol") or ""), str(b.get("name") or ""))
     ]
     if not candidates:
-        _state["rows"] = []
+        # 本轮没有主板榜票：清空命中并归零检查数（否则会沿用上一轮的 checked，
+        # 让「本轮没取到样本」在终端长得像「检查了 N 只」）。
+        _state.update({"rows": [], "checked": 0, "time": now.strftime("%H:%M:%S")})
         return
 
     quotes = get_market_extra_snapshot(conn, "fund_flow", today)
@@ -232,8 +234,18 @@ def note() -> str:
 
 
 def format_terminal_block() -> str:
-    if not MBL_ENABLED or not _state["rows"]:
+    if not MBL_ENABLED:
         return ""
+    if not _state["rows"]:
+        # 命中 0 也要留痕：否则「本轮没跑」与「跑了没命中」在终端长得一模一样
+        #（用户为此问过一次「没显示是不是没数据」）。checked=0（非交易时段/
+        # 飙升榜无主板票）时不打印，避免空噪音。
+        if not _state["checked"]:
+            return ""
+        return (
+            f"◆ 主板连扳启动点 · {_state['time']} | "
+            f"检查 {_state['checked']} 只主板榜票 | 命中 0 只（无反包启动点）"
+        )
     lines = [
         f"◆ 主板连扳启动点 · {_state['time']} | 检查 {_state['checked']} 只主板榜票 | 命中 {len(_state['rows'])} 只",
         "  — 启动点（反包形态·未连扳）",

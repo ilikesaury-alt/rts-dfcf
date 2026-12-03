@@ -368,7 +368,7 @@ python scripts/ann_cache_sync.py                              # 当日最后一�
 | `RTS_PUSH_GATE=0` | 关掉飞书过滤门（回滚用） |
 | `RTS_HOT_WATCH=0` | 整体关掉沪深飙升独立区 |
 | `RTS_CROSSSECTION=0` | 关掉创业板全集横截面观察层（`≡` 段 + `crosssection_signal` 写库）；`RTS_CROSSSECTION_TTL_SEC` 调快照节流（默认 55s，东财 IP 限频时调大） |
-| `RTS_MB_LAUNCH=0` | 关掉「主板连扳启动点」观察区（`◆ 主板连扳启动点`：仅飙升榜主板票的反包启动形态，纯展示、不进飞书、不写库） |
+| `RTS_MB_LAUNCH=0` | 关掉「主板连扳启动点」观察区（`◆ 主板连扳启动点`：仅飙升榜主板票的反包启动形态，纯展示、不进飞书、不写库；**命中 0 也会打一行「检查 N 只 / 命中 0 只」**，`检查 0 只` 时不打印） |
 | `RTS_LOCAL_PANEL` / `RTS_LOCAL_PANEL_PORT` | 本地 Web 面板开关 / 端口（缺省 8899） |
 | `RTS_WEB_CONSOLE_PORT` | 网页版启动台端口（缺省 8901；脏值回退） |
 | `RTS_CONSOLE_SCANNER_ARGS` | 启动台拉起扫描器时的附加参数（空白分隔，联调常用 `--no-feishu`） |

@@ -102,3 +102,31 @@ def test_non_mainboard_and_st_are_excluded(db):
     ]
     mb.observe(db, _Adapter(_bars()), board)
     assert mb._state["rows"] == []
+
+
+def test_zero_hit_still_leaves_a_trace(db):
+    """命中 0 时必须留一行痕迹：否则「没跑」与「跑了没命中」在终端无法区分。"""
+    # 有主板榜票、K 线拿得到，但形态不成立（无强启动日）⇒ checked=1、rows=0。
+    flat = [
+        {"date": f"2026-11-{d:02d}", "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.0, "percent": 0.5, "volume": 1e6}
+        for d in (18, 19, 20, 21)
+    ]
+    board = [{"symbol": "SZ000158", "name": "常山北明", "percent": 1.0, "current": 10.1}]
+    mb.observe(db, _Adapter(flat), board)
+
+    assert mb._state["checked"] == 1
+    assert mb._state["rows"] == []
+    block = mb.format_terminal_block()
+    assert block.startswith("◆ 主板连扳启动点")
+    assert "检查 1 只主板榜票" in block
+    assert "命中 0 只" in block
+    # 不得出现段标题（空段会污染 `—` 段解析，且段标题后必须有行）。
+    assert "— 启动点" not in block
+
+
+def test_no_mainboard_candidates_prints_nothing(db):
+    """飙升榜没有主板票 ⇒ 检查数归零、整块不打印（避免空噪音）。"""
+    board = [{"symbol": "SZ300001", "name": "创业板", "percent": 10.0}]
+    mb.observe(db, _Adapter(_bars()), board)
+    assert mb._state["checked"] == 0
+    assert mb.format_terminal_block() == ""
