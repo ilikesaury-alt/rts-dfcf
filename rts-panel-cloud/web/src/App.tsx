@@ -26,7 +26,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Group as PanelGroup, Panel, Separator as PanelResizeHandle, useDefaultLayout } from "react-resizable-panels";
 
-import type { ColSpec, RegionsResponse } from "./api/types";
+import type { ColSpec, RegionsResponse, Row } from "./api/types";
 import GatePanel from "./components/GatePanel";
 import EmptyState from "./components/EmptyState";
 import RegionCard from "./components/RegionCard";
@@ -34,6 +34,7 @@ import Sidebar, { NAV_ITEMS, type NavCounts } from "./components/Sidebar";
 import StatusBar, { deriveStatus } from "./components/StatusBar";
 import { useSnapshot } from "./lib/useSnapshot";
 import { consumeOpener, goToList, useRoute } from "./lib/router";
+import type { Profile } from "./lib/cols";
 import { useUiState } from "./lib/uiState";
 import Stock from "./pages/Stock";
 import Tasks from "./pages/Tasks";
@@ -84,6 +85,12 @@ function csSummary(cs: NonNullable<RegionsResponse["regions"]["crosssection"]>):
   if (typeof cs.hidden_pct === "number" && cs.hidden_pct > 0) {
     parts.push(`涨幅闸未展示 ${cs.hidden_pct}`);
   }
+  if (typeof cs.hidden_noise === "number" && cs.hidden_noise > 0) {
+    parts.push(`噪音闸未展示 ${cs.hidden_noise}`);
+  }
+  if (typeof cs.mkt_breadth === "number") {
+    parts.push(`市场宽度 ${(cs.mkt_breadth * 100).toFixed(0)}%`);
+  }
   if (typeof cs.divergence === "number") {
     parts.push(`跨源价差 ${cs.divergence.toFixed(2)}%${cs.divergence_ok === false ? " ⚠超容忍" : ""}`);
   } else {
@@ -101,18 +108,53 @@ function csMouth(cs: NonNullable<RegionsResponse["regions"]["crosssection"]>): s
   const pm = cs.persist_min ?? 0;
   return [
     `持续 = 当日累计 ≥${pm} 轮（先看这组）· 新进 = 本轮首现（单轮噪声高发，只看动静）· 中间 2~${Math.max(pm - 1, 0)} 轮不展示`,
-    `判据：一致性（1m/3m/5m 是否同号）· 量价（放量是否伴随价格）· 轮次（当日出现过几轮）`,
-    "排序：组内质量（全正·配合 > 全正·— > 其余）→ 轮次 → 分位 → 额涌 → 量比",
+    `判据：一致性（1m/3m/5m 是否同号）· 量价（放量是否伴随价格）· 轮次（当日出现过几轮）· 相对强度（该票涨幅 − 当轮 p95+ 全体涨幅中位）`,
+    "排序：组内质量（全正·配合 > 全正·— > 其余）→ 分位档 → 轮次（升序：待得久反而更差）→ 分位 → 额涌 → 量比",
     // 阈值/语义由 Python 单源拼好后下发，不在这个文件里重拼（重拼即第二份口径）。
     ...(cs.display_flow_note ? [cs.display_flow_note] : []),
     ...(cs.display_pct_note ? [cs.display_pct_note] : []),
-    ...(cs.active_note ?? cs.daily_note ?? cs.afternoon_note ? [cs.active_note ?? cs.daily_note ?? cs.afternoon_note ?? ""] : []),
+    ...(cs.display_noise_note ? [cs.display_noise_note] : []),
+    ...(cs.pick_note ? [cs.pick_note] : []),
     "本层为并列观察层，与上升榜/主线/飞书口径解耦，不进任何回测口径",
   ].join(" · ");
 }
 
 function colsOf(snapshot: RegionsResponse, key: string): ColSpec[] {
   return snapshot.regions.cols?.[key] ?? [];
+}
+
+/**
+ * 横截面层的分段（终端 `≡` 块的同构投影；段序与终端一致）。
+ *
+ * ⚠ 单独抽成函数而不是内联在 JSX 里：内联的 `...(cond ? [{profile: "crosssection"}] : [])`
+ * 会把 `profile` 拓宽成 `string`（TS 报 TS2322），故此处显式标注 `Profile`。
+ */
+function csSegments(cs: NonNullable<RegionsResponse["regions"]["crosssection"]>): {
+  title: string;
+  note?: string;
+  rows: Row[];
+  profile: Profile;
+}[] {
+  const segs: { title: string; note?: string; rows: Row[]; profile: Profile }[] = [
+    {
+      title: `— 持续（当日 ≥${cs.persist_min ?? 0} 轮 · 先看这组）`,
+      rows: cs.groups?.persist ?? [],
+      profile: "crosssection",
+    },
+    {
+      title: "— 新进（本轮首现 · 单轮噪声高发，只看动静）",
+      rows: cs.groups?.new ?? [],
+      profile: "crosssection",
+    },
+  ];
+  if (cs.pick_enabled) {
+    segs.push({
+      title: "— 今日优选（在榜≥30轮·涨幅<8% · 按在榜降序 · 不足不硬凑）",
+      rows: cs.groups?.pick ?? [],
+      profile: "crosssection",
+    });
+  }
+  return segs;
 }
 
 /** 个股名称：从本轮快照的行集合里读展示名（纯展示读，不新增请求/不重算口径）。 */
@@ -230,32 +272,10 @@ function RegionList({ snapshot, activeKey, collapsed, onToggle }: RegionListProp
           rows={[]}
           profile="crosssection"
           marks={marks}
-          count={(crosssection.active_session === "afternoon"
-            ? crosssection.groups?.afternoon?.length ?? 0
-            : crosssection.groups?.daily?.length ?? 0)
-            + (crosssection.groups?.persist?.length ?? 0) + (crosssection.groups?.new?.length ?? 0)}
+          count={(crosssection.groups?.persist?.length ?? 0) + (crosssection.groups?.new?.length ?? 0)
+            + (crosssection.groups?.pick?.length ?? 0)}
           foldWhenEmpty
-          segments={[
-            {
-              title: `— 持续（当日 ≥${crosssection.persist_min ?? 0} 轮 · 先看这组）`,
-              rows: crosssection.groups?.persist ?? [],
-              profile: "crosssection",
-            },
-            {
-              title: "— 新进（本轮首现 · 单轮噪声高发，只看动静）",
-              rows: crosssection.groups?.new ?? [],
-              profile: "crosssection",
-            },
-            {
-              title: crosssection.active_session === "afternoon"
-                ? "— 下午候选（日级聚合 · R4 全正配合 · 不进飞书）"
-                : "— 今日候选（日级聚合 · R4 全正配合 · 不进飞书）",
-              rows: crosssection.active_session === "afternoon"
-                ? crosssection.groups?.afternoon ?? []
-                : crosssection.groups?.daily ?? [],
-              profile: "crosssection",
-            },
-          ]}
+          segments={csSegments(crosssection)}
           active={activeKey === NAV_ITEMS[3].key}
           collapsed={Boolean(collapsed[NAV_ITEMS[3].key])}
           onToggleCollapse={() => onToggle(NAV_ITEMS[3].key)}

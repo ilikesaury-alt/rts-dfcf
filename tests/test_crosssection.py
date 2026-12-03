@@ -750,10 +750,12 @@ class TestSignalRanking:
         assert cs.signal_sort_key(good) < cs.signal_sort_key(meh)
 
     def test_pct_band_beats_persist_and_quality_within_group(self):
-        """持续组内分位档优先于质量/轮次（2026-11-26 实测定稿）：
+        """持续组内分位档优先于质量/轮次（2026-11-26 实测定稿，2026-12-03 修正依据）：
 
-        实测 persist≥13×顶部 hit 7.97% > 强持续 6.14% > 顶部 3.55%（去最强日），
-        故 0.96 顶部的弱质量票也排在 0.95 边缘的全正·配合票之前。
+        ⚠️ 旧依据「persist≥13×顶部 hit 7.97% > 强持续 6.14%」**方向是反的**，
+        且用现口径复现不出（实测 8.8%，基准 9.6%）。2026-12-03 反向实测：
+        persist 越大命中越差（5-10 轮 15.9% → 50+ 轮 1.2%）⇒ 反复进榜却没涨
+        = 滞涨票。故分位档**只按档位本身**分层，不再让 persist 加分。
         """
         edge_strong_quality = {
             "symbol": "SZ300001",
@@ -768,13 +770,21 @@ class TestSignalRanking:
                             "consistency": "混合", "volume_price": "—"}
         assert cs.signal_sort_key(top_weak_quality) < cs.signal_sort_key(edge_strong_quality)
 
-    def test_double_strong_beats_strong_persist_beats_top(self):
-        """档内质量序：双强(persist≥13×顶部) > 强持续(persist≥13) > 顶部。"""
-        base = {"symbol": "SZ300001", "persist": 12, "pct_rank": 0.999}
-        double = {**base, "symbol": "SZ300002", "persist": 13}
-        strong = {**base, "symbol": "SZ300003", "persist": 13, "pct_rank": 0.98}
-        assert cs.signal_sort_key(double) < cs.signal_sort_key(strong)
-        assert cs.signal_sort_key(strong) < cs.signal_sort_key(base)
+    def test_persist_does_not_boost_quality_rank(self):
+        """**persist 不再给质量层加分，且排序改升序**（2026-12-03 反向实测修正）。
+
+        旧逻辑：`persist >= 13` 时 `_quality_rank` 升到 3/4（双强/强持续），
+        且排序键里 `-persist` 降序 —— 两处同向，都把「在榜上待得久」当优势。
+        实测方向相反：反复进 p95+ 却始终没涨 = 滞涨票（hit 5.9% vs 基准 14.7%）。
+        ⇒ persist 既不加质量分，也不再把久的顶到前面。
+        """
+        base = {"symbol": "SZ300001", "persist": 12, "pct_rank": 0.999,
+                "consistency": "全正", "volume_price": "配合"}
+        long_persist = {**base, "symbol": "SZ300002", "persist": 40}
+        # 同一档（顶部）⇒ 质量层相同 ⇒ persist 不再制造质量优势
+        assert cs_view._quality_rank(long_persist) == cs_view._quality_rank(base)
+        # 排序键 persist 改升序 ⇒ 轮次少的排前、久的排后
+        assert cs.signal_sort_key(base) < cs.signal_sort_key(long_persist)
 
     def test_within_same_tier_persist_then_pct(self):
         """同档内仍按 轮次 → pct → 额涌 → 量比 排（档位插在最前，档内旧序不变）。"""
@@ -1337,3 +1347,146 @@ class TestFlowDelta:
         # 只进画像：落库表没有这两个字段（不造新口径）
         cols = {r[1] for r in db.execute("PRAGMA table_info(crosssection_signal)").fetchall()}
         assert "main_delta" not in cols and "main_delta_rounds" not in cols
+
+
+class TestNoiseGate:
+    """**噪音排除闸**（2026-12-03 用户决策「每轮太多选择、无法排除干扰」）。
+
+    动因（实测 10 个交易日）：持续组一只票的**中位停留仅 1 轮**（60 秒），
+    97% 停留 ≤3 轮；相邻两轮 Jaccard 中位 0.15；一天流过 99~188 只不同的票。
+    ⇒ 三道**排除型**闸（逆势 / 一致性全负 / 过热）+ 展示条数减量。
+
+    纪律：闸只挡**明确**不达标的票，缺值 fail-open；只影响展示位，
+    不改信号集合 / 落库 / 排序键（与资金闸、涨幅闸同款）。
+    """
+
+    def test_reverse_lag_is_culled(self):
+        """① 逆势闸：相对市场落后超阈值即剔；缺 `mkt_median` ⇒ 放行。"""
+        behind = {"symbol": "SZ300001", "percent": 1.0, "mkt_median": 5.0,
+                  "consistency": "全正", "volume_price": "配合", "persist": 8}
+        ahead = {"symbol": "SZ300002", "percent": 5.0, "mkt_median": 3.0,
+                 "consistency": "全正", "volume_price": "配合", "persist": 8}
+        no_ref = {"symbol": "SZ300003", "percent": 1.0,
+                  "consistency": "全正", "volume_price": "配合", "persist": 8}
+        assert cs_view._display_noise_ok(behind) is False
+        assert cs_view._display_noise_ok(ahead) is True
+        assert cs_view._display_noise_ok(no_ref) is True  # fail-open：没数据 ≠ 不合格
+
+    def test_all_negative_consistency_is_culled(self):
+        """② 一致性闸：三窗口全负即剔（持续往下走，不是异动）。"""
+        down = {"symbol": "SZ300001", "percent": 1.0, "mkt_median": 1.0,
+                "consistency": "全负", "volume_price": "—", "persist": 8}
+        mixed = {"symbol": "SZ300002", "percent": 1.0, "mkt_median": 1.0,
+                 "consistency": "混合", "volume_price": "—", "persist": 8}
+        assert cs_view._display_noise_ok(down) is False
+        assert cs_view._display_noise_ok(mixed) is True
+
+    def test_overheated_persist_is_culled(self):
+        """③ 过热闸：persist 超上限即剔（persist 越大越差，见 config 反向实测）。"""
+        hot = {"symbol": "SZ300001", "percent": 1.0, "mkt_median": 1.0,
+               "consistency": "全正", "volume_price": "配合", "persist": 26}
+        warm = {"symbol": "SZ300002", "percent": 1.0, "mkt_median": 1.0,
+                "consistency": "全正", "volume_price": "配合", "persist": 25}
+        assert cs_view._display_noise_ok(hot) is False
+        assert cs_view._display_noise_ok(warm) is True
+
+    def test_gate_does_not_change_signal_set_or_db(self, monkeypatch, db):
+        """闸是**纯展示层**：信号集合与落库行为不受闸影响（只挡展示位）。
+
+        ⚠ 闸在 `crosssection.py` 里是 `from ... import _display_noise_ok` **绑定**的，
+        故要 patch `cs` 模块的属性（patch `cs_view` 不生效 —— 那是另一份引用）。
+        """
+        monkeypatch.setattr(cs_view, "CS_DISPLAY_MAX_PERCENT", 100.0)
+        feed = _Feed()
+        _install_feed(monkeypatch, feed)
+        _run_rounds(monkeypatch, db, feed, 12)
+        with cs._lock:
+            sigs_on = [s["symbol"] for s in cs._state["last_signals"]]
+        assert sigs_on, "应有信号"
+        rows_on = db.execute("SELECT COUNT(*) FROM crosssection_signal").fetchone()[0]
+        assert rows_on > 0
+
+        # 同样的输入，关掉闸再跑一遍 ⇒ 信号集合与落库行数**完全相同**
+        # （闸只影响「谁占展示位」，不改信号、不改落库）。
+        monkeypatch.setattr(cs, "_display_noise_ok", lambda s: True)
+        feed2 = _Feed()
+        _install_feed(monkeypatch, feed2)
+        _run_rounds(monkeypatch, db, feed2, 12)
+        with cs._lock:
+            sigs_off = [s["symbol"] for s in cs._state["last_signals"]]
+        rows_off = db.execute("SELECT COUNT(*) FROM crosssection_signal").fetchone()[0]
+        assert sigs_on == sigs_off
+        assert rows_on == rows_off
+
+    def test_header_reports_noise_gate_cut_count(self, monkeypatch, db):
+        """剔除必留痕：噪音闸剔掉的票数要进首行（不能静默少票）。"""
+        monkeypatch.setattr(cs_view, "CS_DISPLAY_MAX_PERCENT", 100.0)
+        feed = _Feed()
+        _install_feed(monkeypatch, feed)
+        _run_rounds(monkeypatch, db, feed, 12)
+        with cs._lock:
+            sigs = list(cs._state["last_signals"])
+        hidden = sum(
+            1 for s in sigs
+            if cs._display_group(s) in (cs._GROUP_PERSIST, cs._GROUP_NEW)
+            and not cs_view._display_noise_ok(s)
+        )
+        header = cs.format_terminal_block().splitlines()[0]
+        if hidden:
+            assert f"噪音闸{hidden}" in header
+
+    def test_display_caps_are_reduced(self):
+        """展示条数已减量（用户决策「每轮太多选择」）：持续 3 + 新进 2。"""
+        from scanner.config import CS_TOP_N, CS_TOP_NEW, CS_TOP_PERSIST
+        assert CS_TOP_PERSIST == 3
+        assert CS_TOP_NEW == 2
+        assert CS_TOP_N == CS_TOP_PERSIST + CS_TOP_NEW
+
+
+class TestRelativeStrength:
+    """**相对强度**（2026-12-03 新增）：该票涨幅 − 当轮 p95+ 全体涨幅中位。
+
+    动机：横截面 p95 是**相对**排名，普涨日全市场都在涨 ⇒ 绝对涨幅无意义。
+    实测「落后市场 >3%」子集 hit 仅 7.9%（基准 14.7%）⇒ 是最有效的排除判据。
+    """
+
+    def test_lag_pct_is_percent_minus_market_median(self):
+        s = {"percent": 2.0, "mkt_median": 3.5}
+        assert cs_view._lag_pct(s) == pytest.approx(-1.5)
+        assert cs_view._lag_pct({"percent": 2.0}) is None
+        assert cs_view._lag_pct({"mkt_median": 3.5}) is None
+
+    def test_profile_includes_relative_strength(self):
+        """画像串带相对强度段，且措辞只说相对强弱（不说涨跌方向）。"""
+        p = cs.profile_text({"percent": 2.0, "mkt_median": 5.0, "persist": 8,
+                             "consistency": "全正", "volume_price": "配合"})
+        assert "逆势-3.0%" in p
+        # 缺 mkt_median ⇒ 整段省略（不留空位/双分隔符）
+        p2 = cs.profile_text({"percent": 2.0, "persist": 8,
+                              "consistency": "全正", "volume_price": "配合"})
+        assert "逆势" not in p2 and "领涨" not in p2 and "同步" not in p2
+        assert "··" not in p2
+
+    def test_market_median_is_computed_from_eligible_set(self, monkeypatch, db):
+        """中位数分母 = 本轮**落库合格集**（与落库行同口径 ⇒ 离线可复算）。"""
+        feed = _Feed()
+        _install_feed(monkeypatch, feed)
+        _run_rounds(monkeypatch, db, feed, 12)
+        with cs._lock:
+            sigs = list(cs._state["last_signals"])
+        assert sigs
+        medians = {s["mkt_median"] for s in sigs}
+        assert len(medians) == 1, "同一轮所有信号共用同一个中位数"
+        med = sigs[0]["mkt_median"]
+        pcts = sorted(s["percent"] for s in sigs if s.get("percent") is not None)
+        if pcts:
+            assert med == pytest.approx(pcts[len(pcts) // 2], abs=1e-6) or len(pcts) % 2 == 0
+
+    def test_relative_strength_does_not_leak_into_db(self, monkeypatch, db):
+        """相对强度只进展示，不落库（离线可由落库行按 (date,round_seq) 分组复算）。"""
+        feed = _Feed()
+        _install_feed(monkeypatch, feed)
+        _run_rounds(monkeypatch, db, feed, 12)
+        cols = {r[1] for r in db.execute("PRAGMA table_info(crosssection_signal)").fetchall()}
+        assert "mkt_median" not in cols
+        assert "mkt_breadth" not in cols

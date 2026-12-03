@@ -331,7 +331,7 @@ python scripts/ann_cache_sync.py                              # 当日最后一�
 
 | 脚本 | 用途 |
 |---|---|
-| `scripts/cs_daily_candidate_replay.py` | 横截面「今日候选 / 下午候选」多因子回放（只读：特征 `v_cs_intraday` / 标签 `v_cs_labeled`，不改主链路；`--start 130000 --cutoff 143000 --date D --show-candidates`） |
+| `scripts/cs_pick_replay.py` | 横截面「今日优选池」准入判据回放（只读，同款语义隔离；`--date D` 看单日池成员 · `--min-rel` `--max-vol` 换阈值试算） |
 | `scripts/profit_ledger.py` | 收益账本：按某规则买入实际拿到多少（扣真实成本） |
 | `scripts/ann_event_backtest.py` | 公告事件的历史样本外检验（v1 主线 / 榜外段可切换 · 关键词表 2026-11-11 扩充 · 配对 bootstrap + 逐日符号检验 + jackknife） |
 | `scripts/ann_cache_sync.py` | 公告缓存同步（m025）：候选票批量多码 1 请求 / 全市场按日回填 / 旧 JSON 迁移；取数失败**不推进水位** |
@@ -368,6 +368,7 @@ python scripts/ann_cache_sync.py                              # 当日最后一�
 | `RTS_PUSH_GATE=0` | 关掉飞书过滤门（回滚用） |
 | `RTS_HOT_WATCH=0` | 整体关掉沪深飙升独立区 |
 | `RTS_CROSSSECTION=0` | 关掉创业板全集横截面观察层（`≡` 段 + `crosssection_signal` 写库）；`RTS_CROSSSECTION_TTL_SEC` 调快照节流（默认 55s，东财 IP 限频时调大） |
+| `RTS_CS_PICK=0` | 关掉「今日优选」池（`≡` 段的 `· 今日优选` 段；只影响展示，不影响其它组与落库） |
 | `RTS_MB_LAUNCH=0` | 关掉「主板连扳启动点」观察区（`◆ 主板连扳启动点`：仅飙升榜主板票的反包启动形态，纯展示、不进飞书、不写库；**命中 0 也会打一行「检查 N 只 / 命中 0 只」**，`检查 0 只` 时不打印） |
 | `RTS_LOCAL_PANEL` / `RTS_LOCAL_PANEL_PORT` | 本地 Web 面板开关 / 端口（缺省 8899） |
 | `RTS_WEB_CONSOLE_PORT` | 网页版启动台端口（缺省 8901；脏值回退） |

@@ -62,16 +62,30 @@ export type CrossSection = {
   hidden_mid?: number;
   hidden_flow?: number;
   hidden_pct?: number;
+  /** 噪音排除闸（逆势/全负/过热）剔掉的票数；剔除必留痕。 */
+  hidden_noise?: number;
+  /** 当轮 p95+ 榜外票涨幅中位（相对强度基准）；普涨日相对信号失效。 */
+  mkt_median?: number;
+  /** 当轮 p95+ 榜外票上涨家数占比（0~1）。 */
+  mkt_breadth?: number;
   /** Python `crosssection._flow_gate_note` 生成的人读说明；前端原样渲染，不重拼。 */
   display_flow_note?: string;
   /** Python `crosssection._pct_gate_note` 生成的人读说明；前端原样渲染，不重拼。 */
   display_pct_note?: string;
-  /** Python `crosssection_daily.group_note` 单源生成；前端原样渲染。 */
-  daily_note?: string;
-  afternoon_note?: string;
-  active_note?: string;
-  active_session?: "morning" | "afternoon";
-  groups?: { daily?: Row[]; afternoon?: Row[]; persist: Row[]; new: Row[] };
+  /** Python `crosssection._noise_gate_note` 生成的人读说明；前端原样渲染，不重拼。 */
+  display_noise_note?: string;
+  /** 今日优选池是否启用（`RTS_CS_PICK=0` 关闭）。 */
+  pick_enabled?: boolean;
+  /** 今日优选池成员数。 */
+  pick_count?: number;
+  /** Python `crosssection_daily.pick_note` 单源生成；前端原样渲染，不重拼。 */
+  pick_note?: string;
+  groups?: {
+    persist: Row[];
+    new: Row[];
+    /** 今日优选池（每轮实时重算；行内是**当轮**值，非历史快照）。 */
+    pick?: Row[];
+  };
 };
 
 /** 主板连扳启动点观察区（Python `mainboard_launch_watch.snapshot_payload` 原样下发）。 */

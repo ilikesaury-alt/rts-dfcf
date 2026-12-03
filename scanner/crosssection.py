@@ -128,10 +128,6 @@ from scanner.config import (
     BEIJING_TZ,
     CS_AMOUNT_SURGE_WEIGHT,
     CS_BUFFER_ROUNDS,
-    CS_DAILY_CUTOFF,
-    CS_DAILY_ENABLED,
-    CS_DAILY_ENTRY_END,
-    CS_DAILY_ENTRY_START,
     CS_DISPLAY_MAX_PERCENT,
     CS_DISPLAY_MIN_MAIN_NET,
     CS_DIVERGENCE_TOL,
@@ -143,9 +139,9 @@ from scanner.config import (
     CS_NOMINAL_ROUND_SEC,
     CS_P95,
     CS_PERSIST_MIN,
-    CS_PM_CUTOFF,
-    CS_PM_ENABLED,
-    CS_PM_START,
+    CS_PICK_ENABLED,
+    CS_PICK_MAX_PCT,
+    CS_PICK_MIN_SEEN,
     CS_SOURCE,
     CS_SPEED_1_WEIGHT,
     CS_SPEED_3_WEIGHT,
@@ -162,13 +158,8 @@ from scanner.config import (
     CS_XQ_RANK_WINDOW,
 )
 from scanner.crosssection_daily import (
-    _hhmm,  # 进票窗口的 HH:MM 展示与 crosssection_daily 单源（时间串格式不重写第二份）
-    active_session,
-    group_note,
-    hydrate_features,
-    select_daily,
-    select_r4,
-    update_features,
+    pick_note,
+    select_pick,
 )
 from scanner.crosssection_store import (  # noqa: F401 - 保留 crosssection 兼容导入面
     _hydrate_persist,
@@ -186,15 +177,18 @@ from scanner.crosssection_view import (  # noqa: F401 - 同上
     _consistency,
     _display_flow_ok,
     _display_group,
+    _display_noise_ok,
     _display_pct_ok,
     _flow_gate_note,
     _fmt_main_net,
     _fmt_num,
+    _noise_gate_note,
     _pct_band,
     _pct_gate_note,
     _section,
     _signal_row,
     _volume_price,
+    pick_display_row,
     profile_text,
     signal_sort_key,
 )
@@ -231,18 +225,6 @@ _state: dict[str, Any] = {
     "reentries": {},
     "seen_persist": set(),
     "prev_persist": set(),
-    # 日级候选（实验 R4）：上午/下午各自跨轮累计，互斥显示；只进展示。
-    "daily_features": {},
-    # 上午组上一轮的成员（symbol 序列）与「本轮是否变化」：渲染侧据此在
-    # 10:00 后把逐行 5 条压成一行名单（R6 的进票窗口己关闭 ⇒ 不交仅占屏）。
-    # 不比对价格/画像：否则每轮涨跌都判「有变化」，压缩形同失效。
-    "daily_members": (),
-    "daily_changed": True,
-    "pm_features": {},
-    "pm_persist": {},
-    "pm_reentries": {},
-    "pm_seen_persist": set(),
-    "pm_prev_persist": set(),
     "health": {
         "enabled": CS_ENABLED,
         "state": "no_data",
@@ -329,11 +311,7 @@ def _hydrate_reentry_state(
         for symbol, percent, main_net in grouped[round_seq]:
             cum[symbol] += 1
             row = {"persist": cum[symbol], "percent": percent, "main_net": main_net}
-            if (
-                _display_group(row) == _GROUP_PERSIST
-                and _display_flow_ok(row)
-                and _display_pct_ok(row)
-            ):
+            if _display_group(row) == _GROUP_PERSIST and _display_flow_ok(row) and _display_pct_ok(row):
                 shown.add(symbol)
         for symbol in shown - prev:
             if symbol in seen:
@@ -343,9 +321,7 @@ def _hydrate_reentry_state(
     return reentries, seen, prev
 
 
-def _advance_reentry_counts(
-    reentries: dict[str, int], seen: set[str], prev: set[str], shown: set[str]
-) -> None:
+def _advance_reentry_counts(reentries: dict[str, int], seen: set[str], prev: set[str], shown: set[str]) -> None:
     """离开展示持续组后再次进入 +1；首次进入不计。调用方持 `_lock`。"""
     for symbol in shown - prev:
         if symbol in seen:
@@ -823,31 +799,9 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
             _state["stale_rounds"] = 0
             _state["last_signals"] = []
             _state["persist"] = _hydrate_persist(conn, today)
-            _state["reentries"], _state["seen_persist"], _state["prev_persist"] = _hydrate_reentry_state(
-                conn, today, cutoff=CS_DAILY_CUTOFF
-            )
-            _state["daily_features"] = (
-                hydrate_features(conn, today, cutoff=CS_DAILY_CUTOFF) if CS_DAILY_ENABLED else {}
-            )
-            # 跨日重置变化锚：否则昨日名单会被当「本轮无变化」而首轮就压缩。
-            _state["daily_members"] = ()
-            _state["daily_changed"] = True
-            if CS_PM_ENABLED:
-                _state["pm_features"] = hydrate_features(
-                    conn, today, start=CS_PM_START, cutoff=CS_PM_CUTOFF
-                )
-                _state["pm_persist"] = {k: int(v.get("appearances") or 0) for k, v in _state["pm_features"].items()}
-                (
-                    _state["pm_reentries"],
-                    _state["pm_seen_persist"],
-                    _state["pm_prev_persist"],
-                ) = _hydrate_reentry_state(conn, today, start=CS_PM_START, cutoff=CS_PM_CUTOFF)
-            else:
-                _state["pm_features"] = {}
-                _state["pm_persist"] = {}
-                _state["pm_reentries"] = {}
-                _state["pm_seen_persist"] = set()
-                _state["pm_prev_persist"] = set()
+            _state["reentries"], _state["seen_persist"], _state["prev_persist"] = _hydrate_reentry_state(conn, today)
+            # 优选池**无需恢复**：它每轮由当轮 signals 现算（判据只用 persist/percent，
+            # 两者已由 `_hydrate_persist` 从库回填）⇒ 重启不丢口径，也不再持内存状态。
 
     board = _board_map(board_items)
     if board:
@@ -910,8 +864,7 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
     signals: list[dict[str, Any]] = []
     sealed_skipped = 0
     now_seq = int(now.strftime("%H%M%S"))
-    morning_active = now_seq <= CS_DAILY_CUTOFF
-    pm_active = bool(CS_PM_ENABLED and CS_PM_START <= now_seq <= CS_PM_CUTOFF)
+    round_seq = now_seq
     cur_native = _native_speed(rounds[-1]["symbols"]) if rounds else {}
     has_native = any(v is not None for v in cur_native.values())
     # 雪球源给原生 percent5m ⇒ **不需要预热**（东财路径仍需 CS_WARMUP_ROUNDS 轮攒差分）。
@@ -957,9 +910,11 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
         for sym in cur_round:
             if pcts[sym] >= CS_P95:
                 persist_counts[sym] = persist_counts.get(sym, 0) + 1
-                if pm_active:
-                    pm_counts = _state["pm_persist"]
-                    pm_counts[sym] = pm_counts.get(sym, 0) + 1
+        # 本轮**落库合格集**（p95+ 榜外 + 过成交额门 + 未封板）—— 相对强度的分母。
+        # ⚠ 分母口径必须与落库行完全一致（同一集合），否则实盘算的「相对强度」
+        # 与离线按 `crosssection_signal` 复算的不一致 ⇒ 两套口径。
+        # 先定集合再算中位 ⇒ 两趟：集合由过滤条件决定，不依赖中位（无循环依赖）。
+        eligible: list[tuple[str, dict[str, Any]]] = []
         for sym, row in cur_round.items():
             if pcts[sym] < CS_P95:
                 continue  # 只留当轮横截面 p95+
@@ -972,6 +927,13 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
                 # 复合分仍能顶到 p95 以上 ⇒ 纯噪音）。剔除以计数留痕，不静默。
                 sealed_skipped += 1
                 continue
+            eligible.append((sym, row))
+        # 当轮 p95+ 榜外票的涨幅中位 = 相对强度的基准（普涨日绝对涨幅无意义）。
+        # 缺值（无有效 percent）⇒ None，画像「相对强度」整段省略、闸 fail-open。
+        _pcts = [r["percent"] for _, r in eligible if r.get("percent") is not None]
+        mkt_median = median(_pcts) if _pcts else None
+        mkt_breadth = (sum(1 for p in _pcts if p > 0) / len(_pcts)) if _pcts else None
+        for sym, row in eligible:
             d_pair = deltas.get(sym)
             signals.append(
                 {
@@ -997,8 +959,15 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
                     "consistency": _consistency(speeds1.get(sym), speeds3.get(sym), speeds5.get(sym)),
                     "volume_price": _volume_price(surges.get(sym), speeds1.get(sym)),
                     "persist": persist_counts.get(sym, 1),
+                    # 当轮 p95+ 榜外票涨幅中位（相对强度基准）+ 上涨家数占比。
+                    # 只进展示/闸，不落库（离线可由落库行按 (date,round_seq) 分组复算）。
+                    "mkt_median": mkt_median,
+                    "mkt_breadth": mkt_breadth,
+                    # 本轮时刻（HHMMSS）：优选池用它给「首次满足」定位入场时刻。
+                    "round_seq": round_seq,
                 }
             )
+
         # 「重进持续组」：离开展示持续组后再次进入才 +1，首次进入不计。
         # 只写信号字段供画像使用 —— 不进 signal_sort_key、不落库、不改信号集合。
         def _shown(group_counts: dict[str, int]) -> set[str]:
@@ -1011,39 +980,16 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
             }
 
         shown_persist = _shown(persist_counts)
-        pm_shown_persist = _shown(_state["pm_persist"]) if pm_active else set()
         with _lock:
             reentries = _state["reentries"]
-            pm_reentries = _state["pm_reentries"]
-            if morning_active:
-                _advance_reentry_counts(
-                    reentries, _state["seen_persist"], _state["prev_persist"], shown_persist
-                )
-                if CS_DAILY_ENABLED:
-                    for s in signals:
-                        update_features(_state["daily_features"], s, reentries.get(s["symbol"], 0))
-                    # 上午组「本轮是否变化」：判定锤 = `select_daily()` 的 symbol 序列
-                    # （排序稳定）。进票窗口 `09:30~10:00` 关闭后该序列一般恒等，
-                    # 终端据此从「逐行 5 条」压成「一行名单」。
-                    members = tuple(r["symbol"] for r in select_daily(_state["daily_features"]))
-                    _state["daily_changed"] = members != _state["daily_members"]
-                    _state["daily_members"] = members
-            if pm_active:
-                _advance_reentry_counts(
-                    pm_reentries,
-                    _state["pm_seen_persist"],
-                    _state["pm_prev_persist"],
-                    pm_shown_persist,
-                )
-                for s in signals:
-                    update_features(_state["pm_features"], s, pm_reentries.get(s["symbol"], 0))
-        active_reentries = pm_reentries if active_session(now_seq) == "afternoon" else reentries
+            _advance_reentry_counts(reentries, _state["seen_persist"], _state["prev_persist"], shown_persist)
+            # 今日优选池：**无需累加**——`select_pick` 每轮从当轮 signals 现算，
+            # 判据（在榜轮数/涨幅）已在 signals 与 `_state["persist"]` 里。
         for s in signals:
-            s["reentries"] = active_reentries.get(s["symbol"], 0)
+            s["reentries"] = reentries.get(s["symbol"], 0)
 
         signals.sort(key=signal_sort_key)
 
-    round_seq = int(now.strftime("%H%M%S"))
     if signals:
         _persist(conn, today, round_seq, signals, now)
 
@@ -1072,58 +1018,10 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
     )
 
 
-
-
-
-
-
-
 def health() -> dict:
     """最近一轮健康摘要（进程内；无观测记录时返回初始态）。"""
     with _lock:
         return dict(_state["health"])
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def snapshot_payload() -> dict[str, Any]:
@@ -1139,37 +1037,30 @@ def snapshot_payload() -> dict[str, Any]:
     h = health()
     if not h.get("enabled", True) or h.get("state") in ("disabled", "non_trading"):
         return {"enabled": False}
-    session = active_session(int(_now().strftime("%H%M%S")))
     with _lock:
         signals = list(_state["last_signals"])
-        if session == "afternoon":
-            session_features = (
-                {k: dict(v) for k, v in _state["pm_features"].items()} if CS_PM_ENABLED else {}
-            )
-        else:
-            session_features = (
-                {k: dict(v) for k, v in _state["daily_features"].items()} if CS_DAILY_ENABLED else {}
-            )
-    session_rows = select_daily(session_features) if session == "morning" else select_r4(session_features)
-    daily_rows = session_rows if session == "morning" else []
-    afternoon_rows = session_rows if session == "afternoon" else []
+    pick_rows = select_pick(signals) if CS_PICK_ENABLED else []
     persist_rows = [
-        s for s in signals
-        if _display_group(s) == _GROUP_PERSIST and _display_flow_ok(s) and _display_pct_ok(s)
+        s
+        for s in signals
+        if _display_group(s) == _GROUP_PERSIST and _display_flow_ok(s) and _display_pct_ok(s) and _display_noise_ok(s)
     ][:CS_TOP_PERSIST]
     new_rows = [
-        s for s in signals
-        if _display_group(s) == _GROUP_NEW and _display_flow_ok(s) and _display_pct_ok(s)
+        s
+        for s in signals
+        if _display_group(s) == _GROUP_NEW and _display_flow_ok(s) and _display_pct_ok(s) and _display_noise_ok(s)
     ][:CS_TOP_NEW]
     shown = {id(s) for s in persist_rows + new_rows}
     hidden_mid = sum(1 for s in signals if id(s) not in shown)
     shown_groups = (s for s in signals if _display_group(s) in (_GROUP_PERSIST, _GROUP_NEW))
-    gate_stats = [
-        (not _display_flow_ok(s), not _display_pct_ok(s))
-        for s in shown_groups
-    ]
-    hidden_flow = sum(1 for f, _ in gate_stats if f)
-    hidden_pct = sum(1 for _, p in gate_stats if p)
+    gate_stats = [(not _display_flow_ok(s), not _display_pct_ok(s), not _display_noise_ok(s)) for s in shown_groups]
+    hidden_flow = sum(1 for f, _, _ in gate_stats if f)
+    hidden_pct = sum(1 for _, p, _ in gate_stats if p)
+    hidden_noise = sum(1 for _, _, n in gate_stats if n)
+    # 当轮环境（相对强度的基准）：p95+ 榜外票的涨幅中位 + 上涨家数占比。
+    # 普涨日（宽度高）本层相对信号失效 ⇒ 面板/终端据此提示「今天该不该信这块」。
+    _mm = [s.get("mkt_median") for s in signals if s.get("mkt_median") is not None]
+    _br = [s.get("mkt_breadth") for s in signals if s.get("mkt_breadth") is not None]
     return {
         "enabled": True,
         "state": h.get("state"),
@@ -1191,21 +1082,25 @@ def snapshot_payload() -> dict[str, Any]:
         "hidden_mid": hidden_mid,
         "hidden_flow": hidden_flow,
         "hidden_pct": hidden_pct,
+        "hidden_noise": hidden_noise,
         "display_pct_max": CS_DISPLAY_MAX_PERCENT,
+        # 当轮环境（相对强度基准）：普涨日相对信号失效，面板据此提示。
+        "mkt_median": _mm[0] if _mm else None,
+        "mkt_breadth": _br[0] if _br else None,
         # 与终端 `≡` 块同一函数生成，网页版直接渲染（不在 TS 里重拼阈值/语义）。
         "display_flow_note": _flow_gate_note(hidden_flow),
         "display_pct_note": _pct_gate_note(hidden_pct),
-        "active_session": session,
-        "active_note": group_note(session) if (CS_DAILY_ENABLED if session == "morning" else CS_PM_ENABLED) else "",
-        "daily_note": group_note("morning") if CS_DAILY_ENABLED else "",
-        "afternoon_note": group_note("afternoon") if CS_PM_ENABLED else "",
+        "display_noise_note": _noise_gate_note(hidden_noise),
+        # 今日优选池：口径说明 + 成员数（前端不重拼口径，只渲染这两项）。
+        "pick_enabled": CS_PICK_ENABLED,
+        "pick_count": len(pick_rows),
+        "pick_note": pick_note() if CS_PICK_ENABLED else "",
         "groups": {
             "persist": [_signal_row(s) for s in persist_rows],
             "new": [_signal_row(s) for s in new_rows],
-            # 日级候选只进终端/面板；飞书侧显式跳过（见 feishu._crosssection_symbols）。
-            # 两组互斥：上午只填 daily，下午只填 afternoon，均放末位。
-            "daily": [_signal_row(s) for s in daily_rows],
-            "afternoon": [_signal_row(s) for s in afternoon_rows],
+            # 今日优选池：每轮从当轮 signals 现算（行内是**当轮**值，不是冻结快照）。
+            # 只进终端/面板；飞书侧显式跳过（见 feishu._crosssection_symbols）。
+            "pick": [pick_display_row(s) for s in pick_rows],
         },
     }
 
@@ -1236,35 +1131,28 @@ def format_terminal_block() -> str:
             left = max(CS_WARMUP_ROUNDS - depth, 0)
             lines.append(f"  预热中 {depth}/{CS_WARMUP_ROUNDS}（60s 一轮，约 {left} 分钟后产出）")
 
-    session = active_session(int(_now().strftime("%H%M%S")))
     with _lock:
         signals = list(_state["last_signals"])
-        if session == "afternoon":
-            session_features = (
-                {k: dict(v) for k, v in _state["pm_features"].items()} if CS_PM_ENABLED else {}
-            )
-        else:
-            session_features = (
-                {k: dict(v) for k, v in _state["daily_features"].items()} if CS_DAILY_ENABLED else {}
-            )
-    session_rows = select_daily(session_features) if session == "morning" else select_r4(session_features)
-    session_title = "下午候选" if session == "afternoon" else "今日候选"
-    # `session_note`（R6/R4 口径正文）不进终端：它是常量说明，每 60s 重印一次纯噪音，
-    # 真源仍在 `snapshot_payload()["active_note"]`（面板「口径 ▾」）与
-    # docs/CROSSSECTION-TERMINAL-BLOCK.md。
     # 已按 `signal_sort_key` 排序（分组码在最前）⇒ 按组切片即保持组内顺序。
     persist_all = [s for s in signals if _display_group(s) == _GROUP_PERSIST]
     new_all = [s for s in signals if _display_group(s) == _GROUP_NEW]
-    # 展示层资金闸 + 涨幅闸：只挡明确不达标的票；信号仍全部落库、排序键不变。
-    persist_rows = [s for s in persist_all if _display_flow_ok(s) and _display_pct_ok(s)][:CS_TOP_PERSIST]
-    new_rows = [s for s in new_all if _display_flow_ok(s) and _display_pct_ok(s)][:CS_TOP_NEW]
+
+    # 展示层资金闸 + 涨幅闸 + **噪音排除闸**：只挡明确不达标的票；信号仍全部落库、
+    # 排序键不变。三闸都是「剔掉不看的」，不给方向 —— 不制造第二结论源。
+    def _keep(s: Mapping[str, Any]) -> bool:
+        return _display_flow_ok(s) and _display_pct_ok(s) and _display_noise_ok(s)
+
+    persist_rows = [s for s in persist_all if _keep(s)][:CS_TOP_PERSIST]
+    new_rows = [s for s in new_all if _keep(s)][:CS_TOP_NEW]
     hidden_flow = sum(1 for s in persist_all + new_all if not _display_flow_ok(s))
     hidden_pct = sum(1 for s in persist_all + new_all if not _display_pct_ok(s))
+    hidden_noise = sum(1 for s in persist_all + new_all if not _display_noise_ok(s))
     top = (persist_rows + new_rows)[:CS_TOP_N]
 
     def _row(i: int, s: Mapping[str, Any]) -> str:
         # 行 = 代码 名称 现价 涨幅 | 画像串（数字列已撤出终端，仍落库供回看）。
         # 画像由 `profile_text` 单源拼 —— 前端/素材不重拼。
+        # 优选池的行是**首次满足时**的冻结快照 ⇒ 现价/涨幅是入场时刻的值，不是最新值。
         return f"  {i}. {s['symbol']} {s['name']} {s['price']:.2f} {s['percent']:+.2f}% | {profile_text(s)}"
 
     # 组标题/档位行是**普通续行**：不以 `◆`/`—` 起头（那会污染 `ai_digest/panel.py` 切块），
@@ -1301,34 +1189,22 @@ def format_terminal_block() -> str:
         entries = " / ".join(f"{s['symbol']} {s['name']} {s['price']:.2f} {s['percent']:+.2f}%" for s in new_rows)
         lines.append(f"  新进（本轮首现 · {len(new_rows)} 只）：{entries}")
 
-    # 日级实验组放最后：逐轮组先看，日级锚点兜底；上午/下午互斥显示。
-    # 段头保留 `· 名（N 只）` 形式：`ai_digest/panel.py::_CROSSSECTION_SECTION_RE`
-    # 靠它给日级行打「分节」字段（去掉即静默丢字段）。口径正文（R6/R4）不进终端，
-    # 见 docs/CROSSSECTION-TERMINAL-BLOCK.md。
-    lines.append(f"  · {session_title}（{len(session_rows)} 只）")
-    now_seq = int(_now().strftime("%H%M%S"))
-    # 上午 R6 的**进票窗口** = 09:30~10:00（`is_daily_r6`）；窗口关闭后组不可能再变，
-    # 逐行重印 5 条恒等清单只是占屏（用户 2026-12-03：「不怎么变化」）。
-    # 故定语：窗口已关 **且** 本轮成员与上轮相同 ⇒ 压成一行名单（画像只能舍）。
-    frozen = (
-        session == "morning"
-        and session_rows
-        and now_seq > CS_DAILY_ENTRY_END
-        and not _state.get("daily_changed", True)
-    )
-    if frozen:
-        names = " / ".join(str(r.get("name") or r["symbol"]) for r in session_rows)
-        lines.append(
-            f"  {_hhmm(CS_DAILY_ENTRY_START)}~{_hhmm(CS_DAILY_ENTRY_END)} 首进 · "
-            f"{_hhmm(CS_DAILY_ENTRY_END)} 后定格 · 本轮无变化：{names}"
-        )
-    else:
-        for i, d in enumerate(session_rows, 1):
-            lines.append(_row(i, d))
+    # 今日优选（2026-12-04 重定义）：**每轮**从当轮在榜信号现算「此刻最值得买」的 Top3。
+    # 放在逐轮组之后 —— 它是**回答用户提问**的那一组
+    # （逐轮组给「此刻在动什么」，优选池给「此刻可以买哪只」）。
+    # 段头保持 `· 名（N 只）` 形式（`ai_digest/panel.py::_CROSSSECTION_SECTION_RE` 靠它打字段）。
+    pick_rows = select_pick(signals) if CS_PICK_ENABLED else []
+    if CS_PICK_ENABLED:
+        if pick_rows:
+            lines.append(f"  · 今日优选（{len(pick_rows)} 只）")
+            for i, p in enumerate(pick_rows, 1):
+                lines.append(_row(i, p))
+        else:
+            lines.append(f"  · 今日优选（0 只 · 本轮无「在榜≥{CS_PICK_MIN_SEEN}轮 ∧ 涨幅<{CS_PICK_MAX_PCT:g}%」的票）")
 
-    if h.get("warmup") and state not in ("stale", "no_data") and not top and not signals and not session_rows:
+    if h.get("warmup") and state not in ("stale", "no_data") and not top and not signals:
         lines.append("  （本轮无 p95+ 榜外异动）")
-    elif not top and not session_rows:
+    elif not top:
         # 有信号但都不进两组：要么全在 2~5 轮中间带，要么被资金闸挡掉 ⇒ 如实说明，不能当成「没异动」。
         if persist_all or new_all:
             lines.append(
@@ -1354,6 +1230,8 @@ def format_terminal_block() -> str:
         cuts.append(f"资金闸{hidden_flow}")
     if hidden_pct:
         cuts.append(f"涨幅闸{hidden_pct}")
+    if hidden_noise:
+        cuts.append(f"噪音闸{hidden_noise}")
     header = (
         f"≡ 横截面异动 · {stamp} | 有效 {h.get('valid_rows', 0)} 只 | "
         f"缓冲 {depth}/{CS_BUFFER_ROUNDS} | 信号 {h.get('signals', 0)} | {div_txt}"
@@ -1364,10 +1242,6 @@ def format_terminal_block() -> str:
 
 
 # ── CLI（离线只读）──
-
-
-
-
 
 
 def main(argv: list[str] | None = None) -> int:

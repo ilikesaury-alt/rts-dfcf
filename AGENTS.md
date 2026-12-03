@@ -218,6 +218,11 @@ python -m scanner.hot_watch --offline-demo   # 12 条内置样本逐条核对，
 ### 横截面异动观察层（`scanner/crosssection.py`，m027）
 并列观察层，与飙升榜解耦（榜空轮照记），只写 `crosssection_signal`、**不进 B 段冻结表/回测口径**。`RTS_CROSSSECTION=0` 一键关，`python -m scanner.crosssection --health` 离线核对；60s/轮·预热 6 轮·`≡` 段·限频注意等细节见 COMMANDS.md。⚠ 画像「主力资金」单源=东财 f62（`market_extra_cache`），**勿用**雪球 screener 的 `main_net_inflows`（非 f62 口径，42% 符号相反）。
 - 🔴 **`crosssection_signal` 一表两义，分析必须走视图**（m029）：`percent`/`speed_*`/`vol_ratio`/`main_net` 是**盘中快照**（入场那一刻的事实），`next_day_pct` 是**隔夜标签**（T+2 才回填的绩效）。混用会得出**相反结论**——2026-11-30 实测：按 `next_day_pct` 判「涨起来不能下手」，而盘中口径是「入场后 61.6% 继续涨、中位 +0.25pp」。**实时分析只用 `v_cs_intraday`（物理上无标签列，取即报错）；回测/IC 只用 `v_cs_labeled`（仅已回填行）**。守卫 `test_crosssection_intraday_view_hides_next_day_label`。
+- 🔴 **persist 方向取决于口径，两侧不得互推**（`persist`=当日累计出现轮数）：对**次日 hit**，越大越差（15.9%→1.2%，滞涨票）⇒ 逐轮组排序 **升序**、`>25` 剔除；对**日内「买入→收盘」**，越大越好（剩余 +0.40%→+1.64%，回落 40%→33%，已非脉冲）⇒ 今日优选按 **降序**。改任一侧先确认是哪套口径（守卫 `test_crosssection_pick.py::TestOrdering`）。
+- ⚠ **≡ 段展示层有 5 道闸**（资金/涨幅/噪音-逆势/噪音-全负/噪音-过热），全**只挡展示位**，不改信号/落库/排序键；缺值一律 fail-open。**剔除数必须留在首行**（`剔 资金闸n/涨幅闸n/噪音闸n`），不许静默少票。
+- 🔴 **「池内排序无效」只对次日标签成立**：次日口径 24 特征 IC 全 |IC|≤0.10、符号翻转，排序打不过随机 ⇒ 逐轮组不排名；但**日内口径排序有效**（在榜轮数降序 +1.64% vs 随机 +0.48%）⇒ 今日优选按它排。**两套口径阈值不得互引**（日内要低涨幅，次日要高涨幅）。
+- 今日优选（`CS_PICK_*`）是**每轮实时重算**、不冻结、只出稳档（在榜≥30轮 ∧ 涨幅<8%）、**不足不硬凑**（回退档均值 -0.22%）；早盘 0 只是正当结果。
+- 🔴 **日级方差压倒票级方差**：同日候选数几乎不变（960~1178/天），当日命中率却从 **0.3% 到 75.7%**（IC=0.491）⇒ 「今天该不该出手」的信息量远大于「挑哪只」。别把跨日差异误读成选股能力。
 ## Architecture
 
 ```
@@ -250,7 +255,7 @@ scanner/
   crosssection.py           # 创业板全集横截面观察层（≡ 段；并列层，见上节）
   crosssection_view.py      # ≡ 段纯渲染/排序投影（画像/分节/列/两道展示闸，三出口共用）
   crosssection_store.py     # ≡ 段落库/次日标签/离线读（不持进程内状态）
-  crosssection_daily.py     # ≡ 段日级「今日候选」组（早盘/下午分组 + 重进标记）
+  crosssection_daily.py     # ≡ 段日级组：「今日优选池」（首次满足冻结·准入不排名）
   mainboard_launch_watch.py # 主板连扳启动点观察区（◆ 段；纯展示、不写库、不进飞书）
   announcement_cache.py     # 公告缓存单源（m025）：读侧无前视 + 水位；替掉按票冻结的 12MB JSON
   announcement_prefetch.py  # 候选票公告预取（m025 写侧·主循环旁路）：daemon 线程 + 按票/整批节流

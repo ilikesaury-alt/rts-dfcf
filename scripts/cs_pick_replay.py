@@ -1,0 +1,288 @@
+"""横截面「今日优选」离线回放（只读，不进主链路）。
+
+用户 2026-12-04 重定义：「横切面异动每轮数据刷新，它有脉冲特点，我担心买入后回落，
+所以很多时候就犹豫不决。今日优选：每轮扫描今日进入横切面的所有数据，
+找出其中最值得**此时**买入的票。」
+
+⇒ 本脚本评估的是「**此刻买入 → 当日收盘**」的日内收益与回落率，**不是**次日 hit。
+
+口径：
+  · 特征只读 `v_cs_intraday` —— 物理上没有 `next_day_pct`，不可能前视；
+  · 收益 = 收盘价 / 该轮 price − 1；收盘价优先 `daily_kline.close`，
+    缺则退回该票当日最后一行 price（会低估跌幅 ⇒ 结果偏乐观，已在输出中标注缺失数）；
+  · 在榜轮数（persist）由落库行逐轮累加 —— 与实盘 `_state["persist"]` 近似同口径
+    （实盘按「当轮 p95+」计数，回放按「落库合格集」计数，后者多过成交额门/未封板过滤
+    ⇒ 极少数票的计数会略小；这是已知偏差，不影响排序方向）。
+
+用法：
+  python scripts/cs_pick_replay.py                     # 全量回放（逐日 + 合计）
+  python scripts/cs_pick_replay.py --date 2026-12-03   # 只看某天逐轮建议
+  python scripts/cs_pick_replay.py --min-seen 45 --max-pct 6   # 换阈值试算
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import random
+import sqlite3
+import statistics
+import sys
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scanner.config import (  # noqa: E402
+    CS_PICK_MAX_N,
+    CS_PICK_MAX_PCT,
+    CS_PICK_MIN_SEEN,
+)
+from scanner.db.schema import get_conn  # noqa: E402
+
+INTRADAY_COLS = (
+    "date, round_seq, symbol, name, price, percent, speed_1, speed_3, speed_5, "
+    "amount_surge, vol_ratio, pct_rank, main_net"
+)
+# 预热轮数：与实盘 `CS_WARMUP_ROUNDS` 对齐（前 8 轮不算，避免开盘竞价噪音）。
+WARMUP = 8
+
+
+def _num(v: Any) -> float | None:
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+        return float(v)
+    return None
+
+
+def _hhmm(seq: int) -> str:
+    return f"{seq // 10000:02d}:{seq // 100 % 100:02d}"
+
+
+def load_close(conn: sqlite3.Connection) -> dict[tuple[str, str], float]:
+    """(date, symbol) → 当日收盘价；仅用于**评估**。"""
+    rows = conn.execute("SELECT symbol, date, close FROM daily_kline WHERE close IS NOT NULL").fetchall()
+    return {(str(r[1]), str(r[0])): float(r[2]) for r in rows}
+
+
+def build_rounds(conn: sqlite3.Connection, date: str | None = None) -> list[tuple[str, int, list[dict[str, Any]]]]:
+    """→ [(date, round_seq, [候选...])]，每个候选带 `persist` 与 `ret`（日内剩余收益）。"""
+    sql = f"SELECT {INTRADAY_COLS} FROM v_cs_intraday"  # noqa: S608 - 固定白名单列
+    params: list[Any] = []
+    if date:
+        sql += " WHERE date=?"
+        params.append(date)
+    sql += " ORDER BY date, round_seq, symbol"
+    cols = [c.strip() for c in INTRADAY_COLS.split(",")]
+    rows = [dict(zip(cols, r, strict=True)) for r in conn.execute(sql, params).fetchall()]
+
+    byday: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        if _num(r.get("price")) and _num(r.get("percent")) is not None:
+            byday[str(r["date"])].append(r)
+    close = load_close(conn)
+
+    out: list[tuple[str, int, list[dict[str, Any]]]] = []
+    for day, rs in byday.items():
+        rounds: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for r in rs:
+            rounds[int(r["round_seq"])].append(r)
+        seqs = sorted(rounds)
+        if len(seqs) < WARMUP + 2:
+            continue
+        last_px: dict[str, float] = {}
+        for s in seqs:
+            for r in rounds[s]:
+                last_px[str(r["symbol"])] = float(r["price"])
+        persist: dict[str, int] = defaultdict(int)
+        for i, s in enumerate(seqs):
+            for r in rounds[s]:
+                persist[str(r["symbol"])] += 1
+            if i < WARMUP:
+                continue
+            cand = []
+            for r in rounds[s]:
+                sym = str(r["symbol"])
+                px = float(r["price"])
+                cp = close.get((day, sym)) or last_px.get(sym)
+                if not cp:
+                    continue
+                cand.append(
+                    {
+                        "symbol": sym,
+                        "name": r.get("name") or sym,
+                        "price": px,
+                        "percent": float(r["percent"]),
+                        "persist": persist[sym],
+                        "speed_1": _num(r.get("speed_1")),
+                        "vol_ratio": _num(r.get("vol_ratio")),
+                        "main_net": _num(r.get("main_net")),
+                        "round_seq": s,
+                        "ret": (cp / px - 1) * 100,
+                    }
+                )
+            if cand:
+                out.append((day, s, cand))
+    return out
+
+
+def pick(cand: list[dict[str, Any]], min_seen: int, max_pct: float, n: int) -> list[dict]:
+    """生产同款分层：稳 → 次 → 弱（与 `crosssection_daily.select_pick` 同逻辑）。"""
+    # 只出稳档（不硬凑），不足时如实少给
+    out: list[dict] = []
+    used: set[str] = set()
+    for tier, lo, hi in (("稳", min_seen, max_pct),):
+        if len(out) >= n:
+            break
+        pool = [
+            c
+            for c in cand
+            if c["symbol"] not in used and (lo is None or c["persist"] >= lo) and (hi is None or c["percent"] < hi)
+        ]
+        pool.sort(key=lambda c: (-c["persist"], c["symbol"]))
+        for c in pool[: n - len(out)]:
+            c = dict(c, tier=tier)
+            out.append(c)
+            used.add(c["symbol"])
+    return out
+
+
+def _stat(vals: list[float], downs: int) -> str:
+    if not vals:
+        return "—"
+    q = statistics.quantiles(vals, n=10)[0] if len(vals) >= 10 else min(vals)
+    return f"{statistics.mean(vals):+7.2f}% {statistics.median(vals):+7.2f}% {downs / len(vals):6.1%} {q:+7.2f}%"
+
+
+def evaluate(
+    conn: sqlite3.Connection, min_seen: int, max_pct: float, n: int, *, verbose: bool = True
+) -> dict[str, Any]:
+    """逐日 + 合计统计（日内剩余收益）。返回 dict；`verbose=True` 时同时打印。"""
+    rounds = build_rounds(conn)
+    if not rounds:
+        return {"rounds": 0, "days": [], "n": 0, "mean": None, "down": None, "p10": None}
+    days = sorted({d for d, _, _ in rounds})
+    per_day: dict[str, list[dict]] = defaultdict(list)
+    tier_vals: dict[str, list[float]] = defaultdict(list)
+    tier_downs: dict[str, int] = defaultdict(int)
+    for day, _seq, cand in rounds:
+        for c in pick(cand, min_seen, max_pct, n):
+            per_day[day].append(c)
+            tier_vals[c["tier"]].append(c["ret"])
+            tier_downs[c["tier"]] += c["ret"] < 0
+
+    allv: list[float] = []
+    day_rows = []
+    for day in days:
+        v = [c["ret"] for c in per_day.get(day, [])]
+        if not v:
+            continue
+        allv += v
+        day_rows.append({"date": day, "n": len(v), "ret": v})
+
+    # 随机基线
+    rnd = random.Random(20261204)  # noqa: S311 - 蒙特卡洛基线，非加密用途
+    hits, downs, q10 = [], [], []
+    for _ in range(400):
+        picks: list[dict] = []
+        for _day, _seq, cand in rounds:
+            picks.extend(rnd.sample(cand, min(n, len(cand))))
+        v2 = [c["ret"] for c in picks]
+        hits.append(statistics.mean(v2))
+        downs.append(sum(1 for x in v2 if x < 0) / len(v2))
+        q10.append(statistics.quantiles(v2, n=10)[0] if len(v2) >= 10 else min(v2))
+
+    out = {
+        "rounds": len(rounds),
+        "days": day_rows,
+        "n": len(allv),
+        "mean": statistics.mean(allv) if allv else None,
+        "median": statistics.median(allv) if allv else None,
+        "down": (sum(1 for x in allv if x < 0) / len(allv)) if allv else None,
+        "p10": (statistics.quantiles(allv, n=10)[0] if len(allv) >= 10 else None),
+        "tiers": {
+            t: {"n": len(v), "mean": statistics.mean(v), "down": tier_downs[t] / len(v)}
+            for t, v in tier_vals.items()
+            if v
+        },
+        "rand_mean": statistics.mean(hits),
+        "rand_down": statistics.mean(downs),
+        "rand_p10": statistics.mean(q10),
+    }
+    if out["mean"] is not None:
+        out["excess"] = out["mean"] - out["rand_mean"]
+        out["p_value"] = sum(1 for h in hits if h >= out["mean"]) / len(hits)
+
+    if verbose:
+        print(
+            f"优选判据：在榜≥{min_seen}轮 ∧ 涨幅<{max_pct:g}% · 取前{n}只 · 只出稳档\n"
+            f"评估目标：此刻买入 → 当日收盘（剩余收益）  |  {len(rounds)} 轮 / {len(days)} 天\n"
+        )
+        print(f"  {'日期':12s}{'n':>6}{'剩余均':>9}{'中位':>9}{'回落率':>8}{'10分位':>9}")
+        for row in day_rows:
+            v = row["ret"]
+            print(f"  {row['date']:12s}{row['n']:>6}{_stat(v, sum(1 for x in v if x < 0))}")
+        if out["n"]:
+            print(f"\n  合计 {out['n']} 只：{_stat(allv, sum(1 for x in allv if x < 0))}")
+        print("\n  分层票质：")
+        for t, st in out["tiers"].items():
+            print(f"    {t}档 n={st['n']:<6}剩余均 {st['mean']:+.2f}%  回落率 {st['down']:.1%}")
+        print(
+            f"\n  随机{n}只基线：剩余均 {out['rand_mean']:+.2f}%  "
+            f"回落率 {out['rand_down']:.1%}  10分位 {out['rand_p10']:+.2f}%"
+        )
+        if out["mean"] is not None:
+            print(
+                f"  优选规则  ：剩余均 {out['mean']:+.2f}%  "
+                f"回落率 {out['down']:.1%}  "
+                f"→ 超额 {out['excess']:+.2f}pp（单边 p={out['p_value']:.1%}）"
+            )
+        print(
+            "\n注：收盘价缺失时退回该票当日最后一行价格 ⇒ 会低估跌幅（结果偏乐观）。\n"
+            "    本脚本只给历史统计，不构成操作建议。"
+        )
+    return out
+
+
+def print_day(conn: sqlite3.Connection, day: str, min_seen: int, max_pct: float, n: int) -> int:
+    rounds = build_rounds(conn, date=day)
+    if not rounds:
+        print(f"{day} 无可评估轮次")
+        return 1
+    print(f"=== {day} 逐轮建议（在榜≥{min_seen}轮 ∧ 涨幅<{max_pct:g}% · 前{n}只）===\n")
+    seen_seq = -1
+    for _day, seq, cand in rounds:
+        got = pick(cand, min_seen, max_pct, n)
+        txt = " / ".join(f"{c['name']}({c['percent']:+.2f}% 在榜{c['persist']}轮 {c['tier']})" for c in got)
+        # 只在建议发生变化时打印，避免 200 行噪音
+        key = tuple(c["symbol"] for c in got)
+        if key == getattr(print_day, "_prev", None):
+            continue
+        print_day._prev = key  # type: ignore[attr-defined]
+        seen_seq = seq
+        print(f"  {_hhmm(seq)}  →  {txt or '（本轮无候选）'}")
+    print(f"\n  末轮 {_hhmm(seen_seq)}；变化即打印。")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="横截面「今日优选」离线回放（只读）")
+    p.add_argument("--date", default=None, help="只看某天 YYYY-MM-DD（逐轮输出）")
+    p.add_argument("--min-seen", type=int, default=CS_PICK_MIN_SEEN, help="稳档在榜轮数下限")
+    p.add_argument("--max-pct", type=float, default=CS_PICK_MAX_PCT, help="稳档涨幅上限")
+    p.add_argument("--top-n", type=int, default=CS_PICK_MAX_N, help="展示只数")
+    args = p.parse_args(argv)
+    conn = get_conn()
+    try:
+        if args.date:
+            return print_day(conn, args.date, args.min_seen, args.max_pct, args.top_n)
+        evaluate(conn, args.min_seen, args.max_pct, args.top_n)
+        return 0
+    finally:
+        conn.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -11,22 +11,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-
 import pytest
 
 from scanner import crosssection
-from scanner.config import BEIJING_TZ
-
-
-@pytest.fixture(autouse=True)
-def _reset_daily_change_anchor(monkeypatch):
-    """`daily_changed` 是 observe 侧写的锚（本文件不跑 observe）。
-
-    不复位就会被前一个测试写成 False，把日级组误压成一行 ⇒ 断言随测试顺序漂移。
-    """
-    monkeypatch.setitem(crosssection._state, "daily_members", ())
-    monkeypatch.setitem(crosssection._state, "daily_changed", True)
 
 
 def test_cols_cs_is_web_only_projection_of_terminal_fields():
@@ -175,67 +162,39 @@ def test_snapshot_payload_applies_same_pct_gate_as_terminal(monkeypatch):
     assert f"{cap:g}%" in payload["display_pct_note"]
 
 
-def test_snapshot_payload_includes_daily_group_without_touching_current_groups(monkeypatch):
-    """日级候选是独立组：进面板载荷、带口径说明，但不改变持续/新进的展示行。"""
-    daily = {
-        "symbol": "SZ300999", "name": "日级", "price": 10.0, "first_price": 10.0,
-        "appearances": 9, "reentries": 2, "first_seq": 100000,
-        "first_percent": 4.0, "first_pct_rank": 0.999, "first_main_net": 8e6,
-        "first_consistency": "全正", "first_volume_price": "配合",
-        "max_pct": 0.999, "last_percent": 2.0, "last_main_net": 8e6,
-        "consistency": "全正", "volume_price": "配合",
+def test_snapshot_payload_includes_pick_group_without_touching_current_groups(monkeypatch):
+    """今日优选是独立组：进面板载荷、带口径说明，但不改变持续/新进的展示行。"""
+    pick = {
+        "symbol": "SZ300999", "name": "优选", "price": 10.0, "percent": 4.0,
+        "vol_ratio": 1.0, "pct_rank": 0.99, "main_net": 8e6, "amount": 1e8,
+        "mkt_median": 2.0, "consistency": "全正", "volume_price": "配合",
+        "persist": 40, "first_seq": 100000,
     }
-    monkeypatch.setitem(crosssection._state, "daily_features", {"SZ300999": daily})
-    monkeypatch.setitem(crosssection._state, "last_signals", [])
-    monkeypatch.setattr(crosssection, "active_session", lambda seq: "morning")
+    # 新口径：优选组每轮从当轮 signals 现算（不再有 pick_features 状态）
+    monkeypatch.setitem(crosssection._state, "last_signals", [pick])
     monkeypatch.setitem(
         crosssection._state,
         "health",
         {**crosssection._state["health"], "enabled": True, "state": "ok"},
     )
     payload = crosssection.snapshot_payload()
-    assert payload["active_session"] == "morning"
-    assert payload["groups"]["daily"][0]["symbol"] == "SZ300999"
-    assert payload["groups"]["afternoon"] == []
-    assert "重进2次" in payload["groups"]["daily"][0]["profile"]
+    assert payload["groups"]["pick"][0]["symbol"] == "SZ300999"
     assert payload["groups"]["persist"] == [] and payload["groups"]["new"] == []
-    assert "不进飞书" in payload["daily_note"]
+    assert "不进飞书" in payload["pick_note"]
+    # 日级候选组（R6/R4）已下线：载荷里不再有 daily/afternoon 键。
+    assert "daily" not in payload["groups"]
+    assert "afternoon" not in payload["groups"]
+    assert "daily_note" not in payload
+    assert "active_session" not in payload
 
 
-def test_snapshot_payload_switches_to_afternoon_group(monkeypatch):
-    """下午只显示下午组：daily 组必须为空，且口径说明切到下午窗口。"""
-    pm = {
-        "symbol": "SZ300888", "name": "下午", "price": 20.0,
-        "appearances": 10, "reentries": 1, "max_pct": 0.999,
-        "last_percent": 3.0, "last_main_net": 9e6,
-        "consistency": "全正", "volume_price": "配合",
-    }
-    monkeypatch.setitem(crosssection._state, "pm_features", {"SZ300888": pm})
-    monkeypatch.setitem(crosssection._state, "daily_features", {})
-    monkeypatch.setitem(crosssection._state, "last_signals", [])
-    monkeypatch.setattr(crosssection, "active_session", lambda seq: "afternoon")
-    monkeypatch.setitem(
-        crosssection._state,
-        "health",
-        {**crosssection._state["health"], "enabled": True, "state": "ok"},
-    )
-    payload = crosssection.snapshot_payload()
-    assert payload["active_session"] == "afternoon"
-    assert payload["groups"]["afternoon"][0]["symbol"] == "SZ300888"
-    assert payload["groups"]["daily"] == []
-    assert "下午候选" in payload["active_note"]
-    assert "13:00~14:30" in payload["active_note"]
-
-
-def test_terminal_block_prints_daily_group(monkeypatch):
-    """日级组在终端 `≡` 块里独立成段；面板解析器靠 `· 今日候选（N 只）` 认段。"""
-    daily = {
-        "symbol": "SZ300999", "name": "日级", "price": 10.0, "first_price": 10.0,
-        "appearances": 9, "reentries": 2, "first_seq": 100000,
-        "first_percent": 4.0, "first_pct_rank": 0.999, "first_main_net": 8e6,
-        "first_consistency": "全正", "first_volume_price": "配合",
-        "max_pct": 0.999, "last_percent": 2.0, "last_main_net": 8e6,
-        "consistency": "全正", "volume_price": "配合",
+def test_terminal_block_prints_pick_group(monkeypatch):
+    """优选组在终端 `≡` 块里独立成段；面板解析器靠 `· 今日优选（N 只）` 认段。"""
+    pick = {
+        "symbol": "SZ300999", "name": "优选", "price": 10.0, "percent": 4.0,
+        "vol_ratio": 1.0, "pct_rank": 0.99, "main_net": 8e6, "amount": 1e8,
+        "mkt_median": 2.0, "consistency": "全正", "volume_price": "配合",
+        "persist": 40, "first_seq": 100000,
     }
     current = {
         "symbol": "SZ300001", "name": "逐轮", "price": 10.0, "percent": 1.0,
@@ -243,44 +202,23 @@ def test_terminal_block_prints_daily_group(monkeypatch):
         "consistency": "全正", "volume_price": "配合",
     }
     fresh = {**current, "symbol": "SZ300002", "name": "新票", "persist": 1}
-    monkeypatch.setitem(crosssection._state, "daily_features", {"SZ300999": daily})
-    monkeypatch.setitem(crosssection._state, "last_signals", [current, fresh])
-    monkeypatch.setattr(crosssection, "active_session", lambda seq: "morning")
+    # 新口径：优选组每轮从当轮 signals 现算（不再有 pick_features 状态）
+    monkeypatch.setitem(crosssection._state, "last_signals", [current, fresh, pick])
     monkeypatch.setitem(
         crosssection._state,
         "health",
         {**crosssection._state["health"], "enabled": True, "state": "ok"},
     )
     block = crosssection.format_terminal_block()
-    assert "· 今日候选（1 只）" in block
-    assert "SZ300999 日级 10.00 +4.00%" in block
-    assert "重进2次" in block
+    assert "· 今日优选（1 只）" in block
+    assert "SZ300999 优选 10.00 +4.00%" in block
     # 口径正文不进终端（已移 docs / 面板 note）；段头仍为可解析的 `· 名（N 只）`。
     assert "日级聚合" not in block
-    # 顺序：持续 → 新进 → 今日候选（日级锚点放最后）。
-    assert block.index("持续 ") < block.index("新进（") < block.index("· 今日候选（")
-
-
-def test_terminal_block_switches_to_afternoon_group(monkeypatch):
-    pm = {
-        "symbol": "SZ300888", "name": "下午", "price": 20.0,
-        "appearances": 10, "reentries": 1, "max_pct": 0.999,
-        "last_percent": 3.0, "last_main_net": 9e6,
-        "consistency": "全正", "volume_price": "配合",
-    }
-    monkeypatch.setitem(crosssection._state, "pm_features", {"SZ300888": pm})
-    monkeypatch.setitem(crosssection._state, "daily_features", {})
-    monkeypatch.setitem(crosssection._state, "last_signals", [])
-    monkeypatch.setattr(crosssection, "active_session", lambda seq: "afternoon")
-    monkeypatch.setitem(
-        crosssection._state,
-        "health",
-        {**crosssection._state["health"], "enabled": True, "state": "ok"},
-    )
-    block = crosssection.format_terminal_block()
-    assert "· 下午候选（1 只）" in block
+    # 顺序：持续 → 新进 → 今日优选（日级稳定组放最后）。
+    assert block.index("持续 ") < block.index("新进（") < block.index("· 今日优选（")
+    # 日级候选组（R6/R4）已下线 ⇒ 终端不再出现这两段。
     assert "今日候选" not in block
-    assert "SZ300888 下午 20.00 +3.00%" in block
+    assert "下午候选" not in block
 
 
 def test_snapshot_payload_is_disabled_by_default():
@@ -350,42 +288,6 @@ def test_ai_panel_row_regex_accepts_flow_delta_and_old_four_segments() -> None:
     assert m2.group("delta") is None
 
 
-def test_daily_group_compresses_when_frozen(monkeypatch):
-    """10:00 后且成员未变 ⇒ 日级组压成一行名单 + 定格标注（2026-12-03 用户诉求）。
-
-    R6 的进票窗口是 09:30~10:00（`is_daily_r6`），窗口关闭后组在数学上不可能变 ——
-    逐行重印 5 条恒等清单只是占屏。压缩只影响**展示**：名单、只数、落库都不变。
-    """
-    daily = {
-        "symbol": "SZ300999", "name": "日级", "price": 10.0, "first_price": 10.0,
-        "appearances": 9, "reentries": 0, "first_seq": 100000,
-        "first_percent": 4.0, "first_pct_rank": 0.999, "first_main_net": 8e6,
-        "first_consistency": "全正", "first_volume_price": "配合",
-        "max_pct": 0.999, "last_percent": 2.0, "last_main_net": 8e6,
-        "consistency": "全正", "volume_price": "配合",
-    }
-    monkeypatch.setitem(crosssection._state, "daily_features", {"SZ300999": daily})
-    monkeypatch.setitem(crosssection._state, "last_signals", [])
-    monkeypatch.setitem(crosssection._state, "daily_changed", False)
-    monkeypatch.setattr(crosssection, "active_session", lambda seq: "morning")
-    # 固定时钟：冻结判据含 `now_seq > CS_DAILY_ENTRY_END`，用真时钟会变成时间炸弹
-    # （09:xx 跑测试时窗口未关 ⇒ 不压缩 ⇒ 假红）。
-    monkeypatch.setattr(
-        crosssection, "_now", lambda: datetime(2026, 12, 3, 10, 30, 0, tzinfo=BEIJING_TZ)
-    )
-    monkeypatch.setitem(
-        crosssection._state,
-        "health",
-        {**crosssection._state["health"], "enabled": True, "state": "ok"},
-    )
-    block = crosssection.format_terminal_block()
-    # 段头仍在（`panel._CROSSSECTION_SECTION_RE` 的唯一数据源）。
-    assert "· 今日候选（1 只）" in block
-    assert "后定格" in block and "本轮无变化" in block and "日级" in block
-    # 逐行画像行不再出现（那是 5 行的来源）。
-    assert "SZ300999 日级 10.00" not in block
-
-
 def test_terminal_block_survives_panel_parse(monkeypatch):
     """终端块 → `ai_digest/panel.py` 解析：三段行型必须都被认。
 
@@ -396,13 +298,11 @@ def test_terminal_block_survives_panel_parse(monkeypatch):
     """
     from scanner.ai_digest.panel import parse_panel_text
 
-    daily = {
-        "symbol": "SZ300999", "name": "日级", "price": 10.0, "first_price": 10.0,
-        "appearances": 9, "reentries": 0, "first_seq": 100000,
-        "first_percent": 4.0, "first_pct_rank": 0.999, "first_main_net": 8e6,
-        "first_consistency": "全正", "first_volume_price": "配合",
-        "max_pct": 0.999, "last_percent": 2.0, "last_main_net": 8e6,
-        "consistency": "全正", "volume_price": "配合",
+    pick = {
+        "symbol": "SZ300999", "name": "优选", "price": 10.0, "percent": 4.0,
+        "vol_ratio": 1.0, "pct_rank": 0.99, "main_net": 8e6, "amount": 1e8,
+        "mkt_median": 2.0, "consistency": "全正", "volume_price": "配合",
+        "persist": 40, "first_seq": 100000,
     }
     steady = {
         "symbol": "SZ300001", "name": "逐轮", "price": 10.0, "percent": 1.0,
@@ -410,9 +310,8 @@ def test_terminal_block_survives_panel_parse(monkeypatch):
         "consistency": "全正", "volume_price": "配合",
     }
     fresh = {**steady, "symbol": "SZ300002", "name": "新票", "persist": 1}
-    monkeypatch.setitem(crosssection._state, "daily_features", {"SZ300999": daily})
-    monkeypatch.setitem(crosssection._state, "last_signals", [steady, fresh])
-    monkeypatch.setattr(crosssection, "active_session", lambda seq: "morning")
+    # 新口径：优选组每轮从当轮 signals 现算（不再有 pick_features 状态）
+    monkeypatch.setitem(crosssection._state, "last_signals", [steady, fresh, pick])
     monkeypatch.setitem(
         crosssection._state,
         "health",
@@ -426,4 +325,4 @@ def test_terminal_block_survives_panel_parse(monkeypatch):
     assert set(got) == {"SZ300001", "SZ300002", "SZ300999"}
     assert got["SZ300001"]["分节"] == "中部分位" or got["SZ300001"]["分节"] == "边缘分位"
     assert got["SZ300002"]["分节"] == "新进"
-    assert got["SZ300999"]["分节"] == "今日候选"
+    assert got["SZ300999"]["分节"] == "今日优选"
