@@ -239,12 +239,13 @@ def test_terminal_block_prints_daily_group(monkeypatch):
         {**crosssection._state["health"], "enabled": True, "state": "ok"},
     )
     block = crosssection.format_terminal_block()
-    assert "今日候选（日级聚合" in block
     assert "· 今日候选（1 只）" in block
     assert "SZ300999 日级 10.00 +4.00%" in block
     assert "重进2次" in block
+    # 口径正文不进终端（已移 docs / 面板 note）；段头仍为可解析的 `· 名（N 只）`。
+    assert "日级聚合" not in block
     # 顺序：持续 → 新进 → 今日候选（日级锚点放最后）。
-    assert block.index("持续（") < block.index("新进（") < block.index("今日候选（")
+    assert block.index("持续 ") < block.index("新进（") < block.index("· 今日候选（")
 
 
 def test_terminal_block_switches_to_afternoon_group(monkeypatch):
@@ -264,8 +265,8 @@ def test_terminal_block_switches_to_afternoon_group(monkeypatch):
         {**crosssection._state["health"], "enabled": True, "state": "ok"},
     )
     block = crosssection.format_terminal_block()
-    assert "下午候选（日级聚合" in block
-    assert "今日候选（日级聚合" not in block
+    assert "· 下午候选（1 只）" in block
+    assert "今日候选" not in block
     assert "SZ300888 下午 20.00 +3.00%" in block
 
 
@@ -302,7 +303,9 @@ def test_profile_reentry_marker_is_display_only() -> None:
     }
     assert "重进" not in crosssection.profile_text(base)
     assert "重进" not in crosssection.profile_text({**base, "reentries": 0})
-    n = crosssection.CS_REENTRY_MARK_MIN
+    from scanner.config import CS_REENTRY_MARK_MIN
+
+    n = CS_REENTRY_MARK_MIN
     assert crosssection.profile_text({**base, "reentries": n}).endswith(f"·重进{n}次")
     # 增量尾段与重进尾段可共存（顺序固定：增量在前，重进在后）。
     with_both = crosssection.profile_text(
@@ -332,3 +335,46 @@ def test_ai_panel_row_regex_accepts_flow_delta_and_old_four_segments() -> None:
     m4 = _CROSSSECTION_ROW_RE.match(both)
     assert m4 is not None and m4.group("delta") == "+1800万" and m4.group("reentries") == "3"
     assert m2.group("delta") is None
+
+
+def test_terminal_block_survives_panel_parse(monkeypatch):
+    """终端块 → `ai_digest/panel.py` 解析：三段行型必须都被认。
+
+    守卫点（2026-12-03 差点踩到）：新进组标题若写成「新进 N 只（…）」，
+    `_CROSSSECTION_NEW_RE` 逐字要求 `新进（`，整行摘要会**静默消失**（素材少票、
+    无告警）。同理日级组头必须保留 `· 名（N 只）`（`_CROSSSECTION_SECTION_RE`
+    的数据来源，去掉即丢「分节」字段）。
+    """
+    from scanner.ai_digest.panel import parse_panel_text
+
+    daily = {
+        "symbol": "SZ300999", "name": "日级", "price": 10.0, "first_price": 10.0,
+        "appearances": 9, "reentries": 0, "first_seq": 100000,
+        "first_percent": 4.0, "first_pct_rank": 0.999, "first_main_net": 8e6,
+        "first_consistency": "全正", "first_volume_price": "配合",
+        "max_pct": 0.999, "last_percent": 2.0, "last_main_net": 8e6,
+        "consistency": "全正", "volume_price": "配合",
+    }
+    steady = {
+        "symbol": "SZ300001", "name": "逐轮", "price": 10.0, "percent": 1.0,
+        "persist": 8, "pct_rank": 0.98, "main_net": 8e6,
+        "consistency": "全正", "volume_price": "配合",
+    }
+    fresh = {**steady, "symbol": "SZ300002", "name": "新票", "persist": 1}
+    monkeypatch.setitem(crosssection._state, "daily_features", {"SZ300999": daily})
+    monkeypatch.setitem(crosssection._state, "last_signals", [steady, fresh])
+    monkeypatch.setattr(crosssection, "active_session", lambda seq: "morning")
+    monkeypatch.setitem(
+        crosssection._state,
+        "health",
+        {**crosssection._state["health"], "enabled": True, "state": "ok"},
+    )
+    block = crosssection.format_terminal_block()
+    snap = parse_panel_text("```text\n" + block + "\n```")
+    assert snap is not None
+    cs_region = next(r for r in snap.regions if "横截面" in r.title)
+    got = {row["symbol"]: row for row in cs_region.rows}
+    assert set(got) == {"SZ300001", "SZ300002", "SZ300999"}
+    assert got["SZ300001"]["分节"] == "中部分位" or got["SZ300001"]["分节"] == "边缘分位"
+    assert got["SZ300002"]["分节"] == "新进"
+    assert got["SZ300999"]["分节"] == "今日候选"

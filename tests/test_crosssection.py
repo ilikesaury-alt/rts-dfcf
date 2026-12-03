@@ -396,7 +396,7 @@ class TestPersistence:
         # 轮数控在 ROCKET 封板（≈第 18 轮 +19.5%）之前，否则会被封板剔除。
         _run_rounds(monkeypatch, db, feed, 6, start=10)
         block = cs.format_terminal_block()
-        assert "持续（" in block, f"重启后持续组该直接出现（persist 已从 DB 恢复）：\n{block}"
+        assert "持续 " in block, f"重启后持续组该直接出现（persist 已从 DB 恢复）：\n{block}"
         assert f"SZ{ROCKET}" in block
         # 不恢复则本轮 persist=1（中间带不展示）；恢复后串联为 5+1=6
         assert "持续6轮" in block, "恢复值与新一轮累计应串联（5+1=6）"
@@ -645,7 +645,12 @@ class TestPersistCounter:
 
 
 class TestTerminalBlockShowsJudgement:
-    """`≡` 段**直接展示**层内判据（用户要求：不用另跑命令）。"""
+    """`≡` 段直接展示层内判据，但**不再重印常量图例**（2026-12-03 精简）。
+
+    旧版每 60s 重印 3 行图例（画像格式/排序/两道闸门）——1 条信号配 9 行说明，
+    用户反馈「信息太多、太乱」。图例改由 docs/CROSSSECTION-TERMINAL-BLOCK.md 承载，
+    面板靠 `snapshot_payload()` 的 note 字段展示；终端只留行内画像 + 首行剔除数。
+    """
 
     def test_block_contains_judgement_columns(self, monkeypatch, db):
         monkeypatch.setattr(cs_view, "CS_DISPLAY_MAX_PERCENT", 100.0)  # 展示闸已拆到 view 模块
@@ -655,11 +660,30 @@ class TestTerminalBlockShowsJudgement:
         _run_rounds(monkeypatch, db, feed, 12)
         block = cs.format_terminal_block()
         assert block.startswith("≡")
-        # 图例（画像/分节）+ 每条信号尾部都有画像串
-        assert "画像：位置" in block
-        assert "排序：持续 > 新进" in block
-        # 至少一条信号带画像串（位置档·持续N轮·动向·资金）
-        assert "·持续" in block and "·" in block
+        # 摘要文字不得常驻：图例/排序/闸注一律不出现在终端块里。
+        for legend in ("画像：位置", "排序：持续 > 新进", "展示资金闸：", "展示涨幅闸："):
+            assert legend not in block, f"图例已移出终端（应只在 docs / 面板 note）：{legend}"
+        # 判据仍在：每条信号带画像串（位置档·持续N轮·动向·资金）。
+        assert "·持续" in block
+
+    def test_header_carries_gate_cut_counts(self, monkeypatch, db):
+        """闸剔除数必须留在首行：精简文字不能变成「静默少票」。"""
+        monkeypatch.setattr(cs_view, "CS_DISPLAY_MAX_PERCENT", 100.0)
+        feed = _Feed()
+        _install_feed(monkeypatch, feed)
+        _run_rounds(monkeypatch, db, feed, 12)
+        block = cs.format_terminal_block()
+        header = block.splitlines()[0]
+        assert header.startswith("≡ 横截面异动")
+        # p95 是常量，已移出终端（面板 csSummary 仍显示）。
+        assert "p95" not in header
+        with cs._lock:
+            sigs = list(cs._state["last_signals"])
+        hidden_flow = sum(
+            1 for s in sigs if cs._display_group(s) in (cs._GROUP_PERSIST, cs._GROUP_NEW) and not cs_view._display_flow_ok(s)
+        )
+        if hidden_flow:
+            assert f"资金闸{hidden_flow}" in header
 
     def test_block_still_avoids_panel_delimiters(self, monkeypatch, db):
         """`≡` 块的续行不得以 `◆` / `—` 起头（否则污染 ai_digest/panel.py 解析）。"""
@@ -771,14 +795,14 @@ class TestSignalRanking:
 
 
     def test_block_shows_sort_legend_and_observe_sorts(self, monkeypatch, db):
+        """排序口径不打印，但排序本身仍按 `signal_sort_key` 执行（口径不靠图例保证）。"""
         monkeypatch.setattr(cs_view, "CS_DISPLAY_MAX_PERCENT", 100.0)  # 展示闸已拆到 view 模块
         feed = _Feed()
         _install_feed(monkeypatch, feed)
         _run_rounds(monkeypatch, db, feed, 12)
         block = cs.format_terminal_block()
-        assert "排序：持续 > 新进" in block
-        assert "分位档" in block
-        assert "双强>强持续>质量" in block
+        assert "排序：持续 > 新进" not in block
+        assert "分位档" not in block
         with cs._lock:
             sigs = list(cs._state["last_signals"])
         assert sigs == sorted(sigs, key=cs.signal_sort_key)
@@ -830,7 +854,7 @@ class TestDisplayGrouping:
                 self._sig("SZ300002", persist=7, rank=0.960),  # 持续（分位更低）
             ]
         )
-        i_persist = block.index("持续（")
+        i_persist = block.index("持续 ")
         i_new = block.index("新进（")
         assert i_persist < i_new
         # 持续组逐行带序号（面板解析器靠「序号.」取行）；新进组是摘要行，无逐行序号
@@ -904,13 +928,18 @@ class TestDisplayGrouping:
         assert "SZ300103" in self._render([self._sig("SZ300103", persist=7)])
 
     def test_terminal_gate_line_uses_shared_note(self):
-        """终端文案与面板 `display_flow_note` 同一函数生成，防止两端各写一份漂移。"""
+        """终端不重印闸注正文，但剔除数仍进首行；正文与面板 `display_flow_note` 同源。
+
+        守卫意义：精简不能演化成「两边各写一份口径」——终端只留数字，
+        语义文本单源仍是 `_flow_gate_note`（面板 note / docs 共用）。
+        """
         sigs = [
             {**self._sig("SZ300105", persist=7), "main_net": 8e6},
             {**self._sig("SZ300106", persist=7), "main_net": -1e6},
         ]
         block = self._render(sigs)
-        assert f"  {cs._flow_gate_note(1)}" in block
+        assert cs._flow_gate_note(1) not in block
+        assert "资金闸1" in block.splitlines()[0]
 
     def test_group_headers_keep_panel_parsable(self):
         """组标题行不得被 `panel._CROSSSECTION_ROW_RE` 当数据行匹配。"""

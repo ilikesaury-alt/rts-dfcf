@@ -144,7 +144,6 @@ from scanner.config import (
     CS_PM_CUTOFF,
     CS_PM_ENABLED,
     CS_PM_START,
-    CS_REENTRY_MARK_MIN,
     CS_SOURCE,
     CS_SPEED_1_WEIGHT,
     CS_SPEED_3_WEIGHT,
@@ -1206,25 +1205,7 @@ def format_terminal_block() -> str:
     state = h.get("state")
     stamp = h.get("time") or _now().strftime("%H:%M:%S")
     depth = int(h.get("buffer_depth") or 0)
-    div = h.get("divergence")
-    div_txt = "跨源价差 未校验" if div is None else f"跨源价差 {div:.2f}%"
-    if h.get("divergence_ok") is False:
-        div_txt += f" ⚠超容忍{CS_DIVERGENCE_TOL:.1f}%"
-    if h.get("max_divergence") is not None:
-        div_txt += f" 最大{h['max_divergence']:.2f}%"
-
-    # 单行标题 + 多行正文：时刻 / 有效行数 / 预热·陈旧状态 / p95 阈值 / 前 N 条信号。
-    # 首字符必须是 `≡`，且块内任何一行都不得以 `◆` / `—` 起头。
-    header = (
-        f"≡ 横截面异动 · {stamp} | 有效 {h.get('valid_rows', 0)} 只 | "
-        f"缓冲 {depth}/{CS_BUFFER_ROUNDS} | p95 {CS_P95:.3f} | "
-        f"信号 {h.get('signals', 0)} | {div_txt}"
-    )
-    sealed = int(h.get("sealed_skipped") or 0)
-    if sealed:
-        # 剔除必留痕：不允许静默少票（与 push_gate 的 gate_note 同一纪律）。
-        header += f" | 已剔封板 {sealed}"
-    lines = [header]
+    lines: list[str] = []
     if state == "throttled":
         lines.append("  本轮快照节流（沿用上一轮结果，未重新取数）")
     elif state == "no_data":
@@ -1251,7 +1232,9 @@ def format_terminal_block() -> str:
             )
     session_rows = select_daily(session_features) if session == "morning" else select_r4(session_features)
     session_title = "下午候选" if session == "afternoon" else "今日候选"
-    session_note = group_note(session)
+    # `session_note`（R6/R4 口径正文）不进终端：它是常量说明，每 60s 重印一次纯噪音，
+    # 真源仍在 `snapshot_payload()["active_note"]`（面板「口径 ▾」）与
+    # docs/CROSSSECTION-TERMINAL-BLOCK.md。
     # 已按 `signal_sort_key` 排序（分组码在最前）⇒ 按组切片即保持组内顺序。
     persist_all = [s for s in signals if _display_group(s) == _GROUP_PERSIST]
     new_all = [s for s in signals if _display_group(s) == _GROUP_NEW]
@@ -1261,21 +1244,6 @@ def format_terminal_block() -> str:
     hidden_flow = sum(1 for s in persist_all + new_all if not _display_flow_ok(s))
     hidden_pct = sum(1 for s in persist_all + new_all if not _display_pct_ok(s))
     top = (persist_rows + new_rows)[:CS_TOP_N]
-    if top or session_rows:
-        # 图例（画像串是层内自算字段的中文压缩，单源 `profile_text`；
-        # 档位是实测的组内质量分层，单源 `_pct_band`，顺序见 `PCT_BAND_ORDER`）：
-        lines.append(
-            "  画像：位置(蓄势<3/启动3~7/加速7~12/高位≥12%)·持续N轮·动向(量价齐升/稳步走强/"
-            "反复放量/放量滞涨/一致回落/动向不明)·主力资金(净额万/亿+占额%，—=源未给)"
-            "·资金持续性(近K轮新增净额，基准缺失按实际轮距标注，不可判则省略)"
-            f"·重进N次=离开持续组后再次进入(≥{CS_REENTRY_MARK_MIN}次才标)"
-        )
-        lines.append(
-            "  排序：持续 > 新进；持续组内按分位档(" + "→".join(PCT_BAND_ORDER) + ")，"
-            "档内 双强>强持续>质量 → 轮次 → 额涌 → 量比"
-        )
-        lines.append("  " + _flow_gate_note(hidden_flow))
-        lines.append("  " + _pct_gate_note(hidden_pct))
 
     def _row(i: int, s: Mapping[str, Any]) -> str:
         # 行 = 代码 名称 现价 涨幅 | 画像串（数字列已撤出终端，仍落库供回看）。
@@ -1287,7 +1255,7 @@ def format_terminal_block() -> str:
     # 但 `_CROSSSECTION_SECTION_RE` / `_CROSSSECTION_NEW_RE` 会读它们。
     idx = 0
     if persist_rows:
-        lines.append(f"  持续（当日 ≥{CS_PERSIST_MIN} 轮 · {len(persist_rows)} 只，先看这组）")
+        lines.append(f"  持续 {len(persist_rows)} 只（当日 ≥{CS_PERSIST_MIN} 轮，先看这组）")
         # 持续组内按 pct 档位归堆（2026-11-26 实测定稿）：persist 做准入、
         # pct 档做组内质量分层。档位单源 `crosssection_view._pct_band`，
         # 与面板/AI 素材同函数；档内顺序仍由 signal_sort_key 给出。
@@ -1309,12 +1277,17 @@ def format_terminal_block() -> str:
             lines.append(f"  （本轮无 ≥{CS_PERSIST_MIN} 轮持续票）")
     if new_rows:
         # 新进组压成**一行摘要**（单轮噪声高发，不逐行展开；仍按 signal_sort_key 序）。
+        # 条目格式（`SZxxxxxx 名 价 涨幅%`）与 `ai_digest/panel.py::_CROSSSECTION_ENTRY_RE`
+        # 逐字绑定：改格式必须同改解析器，否则 AI 素材静默少票。
+        # 组标题必须保持 `新进（…）：` 形态：`ai_digest/panel.py::_CROSSSECTION_NEW_RE`
+        # 逐字匹配括号前缀，改成「新进 N 只」就静默断掉 AI 素材（行全丢）。
         entries = " / ".join(f"{s['symbol']} {s['name']} {s['price']:.2f} {s['percent']:+.2f}%" for s in new_rows)
-        lines.append(f"  新进（本轮首现 · {len(new_rows)} 只，单轮噪声高发，只看动静）：{entries}")
+        lines.append(f"  新进（本轮首现 · {len(new_rows)} 只）：{entries}")
 
     # 日级实验组放最后：逐轮组先看，日级锚点兜底；上午/下午互斥显示。
-    lines.append(f"  {session_title}（日级聚合 · R4 全正配合 · {len(session_rows)} 只）")
-    lines.append("  " + session_note)
+    # 段头保留 `· 名（N 只）` 形式：`ai_digest/panel.py::_CROSSSECTION_SECTION_RE`
+    # 靠它给日级行打「分节」字段（去掉即静默丢字段）。口径正文（R6/R4）不进终端，
+    # 见 docs/CROSSSECTION-TERMINAL-BLOCK.md。
     lines.append(f"  · {session_title}（{len(session_rows)} 只）")
     for i, d in enumerate(session_rows, 1):
         lines.append(_row(i, d))
@@ -1331,6 +1304,28 @@ def format_terminal_block() -> str:
             lines.append(
                 f"  （本轮 {len(signals)} 只 p95+ 信号均不足 {CS_PERSIST_MIN} 轮，尚未证明持续性，本轮不展示）"
             )
+
+    # 首行最后拼：闸剔除数要等两组切完才算得出（剔除必留痕，不允许静默少票）。
+    # p95 是常量、画像/排序格式说明是固定文案 —— 每 60s 重印一次纯噪音，
+    # 已移入 docs/CROSSSECTION-TERMINAL-BLOCK.md（面板另走 snapshot_payload 的 note 字段）。
+    div = h.get("divergence")
+    div_txt = "跨源价差 未校验" if div is None else f"跨源价差 {div:.2f}%"
+    if h.get("divergence_ok") is False:
+        div_txt += f" ⚠超容忍{CS_DIVERGENCE_TOL:.1f}%"
+    cuts: list[str] = []
+    sealed = int(h.get("sealed_skipped") or 0)
+    if sealed:
+        cuts.append(f"封板{sealed}")
+    if hidden_flow:
+        cuts.append(f"资金闸{hidden_flow}")
+    if hidden_pct:
+        cuts.append(f"涨幅闸{hidden_pct}")
+    header = (
+        f"≡ 横截面异动 · {stamp} | 有效 {h.get('valid_rows', 0)} 只 | "
+        f"缓冲 {depth}/{CS_BUFFER_ROUNDS} | 信号 {h.get('signals', 0)} | {div_txt}"
+        + (f" | 剔 {'/'.join(cuts)}" if cuts else "")
+    )
+    lines.insert(0, header)
     return "\n".join(lines)
 
 
