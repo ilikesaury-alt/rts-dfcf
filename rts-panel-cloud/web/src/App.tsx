@@ -297,8 +297,13 @@ function RegionList({ snapshot, activeKey, collapsed, onToggle }: RegionListProp
           foldWhenEmpty
           segments={[
             {
-              title: "— 启动点（反包形态·未连扳）",
-              rows: mainboard_launch.rows ?? [],
+              title: "— 待启动（结构成立·今日未拉升）",
+              rows: mainboard_launch.pending ?? [],
+              profile: "crosssection",
+            },
+            {
+              title: "— 已启动（今日已拉升·确认）",
+              rows: mainboard_launch.started ?? [],
               profile: "crosssection",
             },
           ]}

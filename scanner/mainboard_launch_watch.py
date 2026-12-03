@@ -40,6 +40,9 @@ from scanner.config import (
     MBL_HOLD_RATIO,
     MBL_KLINE_DAYS,
     MBL_SHAKEOUT_MAX_PCT,
+    MBL_STAGE_PENDING,
+    MBL_STAGE_STARTED,
+    MBL_STARTED_MIN_PCT,
     MBL_STRONG_MIN_PCT,
     MBL_TOP_N,
     MBL_WASH_LOOKBACK,
@@ -305,6 +308,12 @@ def _row_from(board: Mapping[str, Any], quote: Mapping[str, Any], evidence: Mapp
     pct = _num(quote.get("percent"))
     main_net = _num(quote.get("main_net"))
 
+    # 阶段：今日已拉升 ⇒ 「已启动」（确认）；否则 ⇒ 「待启动」（进场时机）。
+    # ⚠ 判据①（洗盘后企稳）不看当日涨幅 ⇒ 今日拉升前就能命中，属「待启动」；
+    #   判据②（反包启动）本身就要求当日大涨 ⇒ 必属「已启动」。
+    started = pct is not None and pct >= MBL_STARTED_MIN_PCT
+    stage = MBL_STAGE_STARTED if started else MBL_STAGE_PENDING
+
     if evidence.get("kind") == "wash":
         profile = (
             f"洗盘后企稳·{evidence['wash_date']} {evidence['wash_pct']:+.2f}% → "
@@ -327,6 +336,7 @@ def _row_from(board: Mapping[str, Any], quote: Mapping[str, Any], evidence: Mapp
         "persist": 0,
         "profile": profile,
         "section": section,
+        "stage": stage,
         "form": form,
         "form_note": form_note,
         "main_net": main_net,
@@ -393,9 +403,10 @@ def observe(conn: Any, adapter: Any, board_items: list[dict] | None) -> None:
 
 def note() -> str:
     return (
-        "启动点 = ①洗盘后企稳（T-2跌幅≥7%且T-1未连续杀跌）②反包启动"
-        "（强日≥9.5%→分歧≤-5%→假破位不破强日收盘×0.95→当日≥5%站回、主力>0）；"
-        "形态标签7类仅展示；仅飙升榜主板票，5 只上限，观察段"
+        "待启动 = 洗盘后企稳（T-2跌幅≥7%且T-1未连续杀跌，不看当日涨幅）；"
+        "已启动 = 反包启动（强日≥9.5%→分歧≤-5%→假破位不破强日收盘×0.95→"
+        "当日≥5%站回、主力>0）；形态标签7类仅展示；"
+        "仅飙升榜主板票，5 只上限，观察段"
     )
 
 
@@ -421,9 +432,11 @@ def _form_histogram() -> str:
 def format_terminal_block() -> str:
     if not MBL_ENABLED:
         return ""
+    pending = [r for r in _state["rows"] if r.get("stage") == MBL_STAGE_PENDING]
+    started = [r for r in _state["rows"] if r.get("stage") == MBL_STAGE_STARTED]
     if not _state["rows"]:
         # 命中 0 也要留痕：否则「本轮没跑」与「跑了没命中」在终端长得一模一样
-        #（用户为此问过一次「没显示是不是没数据」）。checked=0（非交易时段/
+        # （用户为此问过一次「没显示是不是没数据」）。checked=0（非交易时段/
         # 飙升榜无主板票）时不打印，避免空噪音。
         if not _state["checked"]:
             return ""
@@ -435,32 +448,45 @@ def format_terminal_block() -> str:
         if hist:
             lines.append(f"  {hist}")
         return "\n".join(lines)
+
     lines = [
         f"◆ 主板连扳启动点 · {_state['time']} | 检查 {_state['checked']} 只主板榜票 | 命中 {len(_state['rows'])} 只",
-        "  — 启动点（未连扳）",
-        f"  {note()}",
     ]
+    if pending:
+        lines.append("  — 待启动（结构成立·今日未拉升）")
+        for i, r in enumerate(pending, 1):
+            lines.append(f"    {i}. {_row_line(r)}")
+    if started:
+        lines.append("  — 已启动（今日已拉升·确认）")
+        for i, r in enumerate(started, 1):
+            lines.append(f"    {i}. {_row_line(r)}")
+    lines.append(f"  {note()}")
     hist = _form_histogram()
     if hist:
         lines.append(f"  {hist}")
-    for i, r in enumerate(_state["rows"], 1):
-        price = f"{r['price']:.2f}" if r["price"] is not None else "—"
-        pct = f"{r['percent']:+.2f}%" if r["percent"] is not None else "—%"
-        lines.append(f"  {i}. {r['symbol']} {r['name']} {price} {pct} | "
-                     f"[{r.get('form') or '?'}] {r['profile']}")
     return "\n".join(lines)
+
+
+def _row_line(r: Mapping[str, Any]) -> str:
+    price = f"{r['price']:.2f}" if r.get("price") is not None else "—"
+    pct = f"{r['percent']:+.2f}%" if r.get("percent") is not None else "—%"
+    return (f"{r['symbol']} {r['name']} {price} {pct} | "
+            f"[{r.get('form') or '?'}] {r['profile']}")
 
 
 def snapshot_payload() -> dict[str, Any]:
     if not MBL_ENABLED:
         return {"enabled": False}
+    rows = _state["rows"]
     return {
         "enabled": True,
         "time": _state["time"],
         "checked": int(_state["checked"]),
         "note": note(),
         "form_histogram": _form_histogram(),
-        "rows": [_signal_row(r) for r in _state["rows"]],
+        "pending": [r for r in rows if r.get("stage") == MBL_STAGE_PENDING],
+        "started": [r for r in rows if r.get("stage") == MBL_STAGE_STARTED],
+        "rows": [_signal_row(r) for r in rows],
     }
 
 
@@ -474,6 +500,7 @@ def _signal_row(r: Mapping[str, Any]) -> dict[str, Any]:
         "persist": r.get("persist") or 0,
         "profile": r.get("profile"),
         "section": r.get("section"),
+        "stage": r.get("stage"),
         "form": r.get("form"),
     }
 

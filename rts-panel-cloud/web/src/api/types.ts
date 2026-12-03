@@ -94,6 +94,12 @@ export type MainboardLaunch = {
   time?: string;
   checked?: number;
   note?: string;
+  /** 形态分布（A~G 共 7 类，纯展示不过滤）。 */
+  form_histogram?: string;
+  /** 待启动：结构成立·今日未拉升（洗盘后企稳，不看当日涨幅）。 */
+  pending?: Row[];
+  /** 已启动：今日已拉升·确认（反包启动）。 */
+  started?: Row[];
   rows?: Row[];
 };
 

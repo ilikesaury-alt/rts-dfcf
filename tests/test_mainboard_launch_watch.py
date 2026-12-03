@@ -106,12 +106,17 @@ def test_observe_emits_start_point_from_board_mainboard(db):
 
     block = mb.format_terminal_block()
     assert "◆ 主板连扳启动点" in block
-    assert "— 启动点（未连扳）" in block
+    # 当日 +9.98% ⇒ 属「已启动」（今日已拉升·确认）
+    assert "— 已启动（今日已拉升·确认）" in block
+    assert "— 待启动" not in block
     assert "SZ000158" in block
 
     payload = mb.snapshot_payload()
     assert payload["enabled"] is True
     assert payload["rows"][0]["symbol"] == "SZ000158"
+    assert payload["rows"][0]["stage"] == "已启动"
+    assert len(payload["started"]) == 1
+    assert payload["pending"] == []
 
 
 def test_wash_pattern_hits_when_t2_dropped_and_t1_not_collapsed(db):
@@ -126,6 +131,23 @@ def test_wash_pattern_hits_when_t2_dropped_and_t1_not_collapsed(db):
     assert row["section"] == "洗盘后企稳"
     assert "洗盘后企稳" in row["profile"]
     assert "-8.50%" in row["profile"]
+    # 当日 +4.0% < 5% ⇒ 「待启动」（结构成立·今日未拉升）
+    assert row["stage"] == "待启动"
+    block = mb.format_terminal_block()
+    assert "— 待启动（结构成立·今日未拉升）" in block
+    assert "— 已启动" not in block
+
+
+def test_pending_row_is_shown_before_started(db):
+    """两阶段分列：当日涨幅 <5% ⇒ 待启动；≥5% ⇒ 已启动。"""
+    _insert_flow(db, symbol="SZ002187", price=9.30, percent=4.0, main_net=1.2e8)
+    board = [{"symbol": "SZ002187", "name": "广博股份", "percent": 4.0, "current": 9.30}]
+    mb.observe(db, _Adapter(_wash_bars()), board)
+
+    payload = mb.snapshot_payload()
+    assert len(payload["pending"]) == 1
+    assert payload["pending"][0]["symbol"] == "SZ002187"
+    assert payload["started"] == []
 
 
 def test_consecutive_selloff_is_excluded(db):

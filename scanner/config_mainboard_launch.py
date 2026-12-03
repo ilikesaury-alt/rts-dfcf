@@ -41,6 +41,14 @@ MBL_WASH_T2_MAX_PCT = -7.0   # T-2 涨幅 ≤ 此值（先杀后拉）
 MBL_WASH_T1_MIN_PCT = -8.0   # T-1 跌幅 > 此值（排除连续杀跌，非跌停级）
 MBL_WASH_LOOKBACK = 3        # 需要 T-1/T-2 两根 bar
 
+# ── 阶段划分：待启动（结构成立·今日未拉升） vs 已启动（今日已拉升·确认）──
+# 判据①（洗盘后企稳）**不看当日涨跌幅** ⇒ 今日拉升前就能命中 ⇒ 属「待启动」。
+# 判据②（反包启动）要求当日涨幅≥MBL_CURRENT_MIN_PCT ⇒ 当日已拉升 ⇒ 属「已启动」。
+# 两者语义不同、用途不同（进场时机 vs 结果确认），终端与面板必须分开显示。
+MBL_STARTED_MIN_PCT = 5.0   # 当日涨幅 ≥ 此值 ⇒ 已启动（确认）
+MBL_STAGE_PENDING = "待启动"
+MBL_STAGE_STARTED = "已启动"
+
 # ── 常山北明式反包（初版规则，保留为「假破位反包」类的子形态）──
 MBL_STRONG_MIN_PCT = 9.5
 MBL_SHAKEOUT_MAX_PCT = -5.0
@@ -61,6 +69,9 @@ __all__ = [
     "MBL_WASH_T2_MAX_PCT",
     "MBL_WASH_T1_MIN_PCT",
     "MBL_WASH_LOOKBACK",
+    "MBL_STARTED_MIN_PCT",
+    "MBL_STAGE_PENDING",
+    "MBL_STAGE_STARTED",
     "MBL_STRONG_MIN_PCT",
     "MBL_SHAKEOUT_MAX_PCT",
     "MBL_HOLD_RATIO",
