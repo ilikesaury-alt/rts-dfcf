@@ -68,3 +68,6 @@ graphify-out/
 /desktop/icon-*.ico
 /desktop/icon-*-preview.png
 /desktop/*.bak-*
+
+# 研究脚本产物（主板连扳启动点特征提炼，2026-12）
+/scripts/data/

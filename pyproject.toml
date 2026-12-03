@@ -68,6 +68,10 @@ ignore = [
 "unified_scanner.py" = ["E402"]  # load_dotenv/win32 reconfigure 必须先于 config 导入（有意为之）
 "tests/*" = ["S105", "S106", "S311", "S608"]
 "scripts/*" = ["S603", "S607", "S608"]
+# 研究脚本（scripts/mbl_*.py，2026-12 主板连扳启动点实证）：一次性分析工具，
+# 非生产链路、不进主程序。允许 bootstrap 用 random（S311）、允许短变量名与
+# 未用中间变量（分析草稿性质），生产代码不受影响。
+"scripts/mbl_*.py" = ["S311", "E741", "F841", "B007"]
 # view 包是刻意把 scanner.view.model 作为「格式化/视图模型」单一来源的层；
 # assemble/render 通过 `from scanner.view.model import *` 复用其全部叶子辅助与常量，
 # 该 star 导入名由 model 的 __all__ 显式约束，故在此忽略 F405（star 导入名「可能未定义」误报）。

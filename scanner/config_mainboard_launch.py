@@ -1,14 +1,47 @@
 # scanner/config_mainboard_launch.py — 主板连扳「启动点」观察区配置
 #
 # 样本域：**飙升榜里的主板票**（000/001/002/003/600/601/603/605），不扩全市场取数域。
-# 启动点 = 常山北明式反包结构：强启动日 → 高位分歧换手 → 假破位不破强日收盘 → 当日反包站回。
 # 纯展示观察层：不进信号/推荐/飞书，不读 next_day_pct，不写新表。
+#
+# ── 口径演进（2026-12，实证依据 docs/research/mbl-launch-startup-2026-12.md）──
+# 初版规则按**常山北明一只票**总结（强启动日 → 高位分歧 → 假破位不破强日收盘 →
+# 当日反包站回）。全市场 2920 样本（605 正 / 2315 对照，雪球日线收盘价自算涨停）
+# 实测：该形态只覆盖 **4.8%** 的连板启动点，命中区晋级率 27.6% ≈ 基准 20.7%
+# ⇒ 几乎无区分力；且命中的 29 只全落在「平淡突破」类，连自己的形态都没抓到。
+#
+# 实证结论（全样本 Mann-Whitney 检验中**唯一显著**的特征，p=0.0001）：
+#   **T-2 涨幅 ≤ -7%**（先杀后拉/洗盘）—— 后续由 MBL_WASH_T2_MAX_PCT 承担。
+# 配套 MBL_WASH_T1_MIN_PCT 排除「连续杀跌」（大盘暴跌日普跌会被误判成个股洗盘）。
+# 全样本提升 1.89x，样本外 1.73x，bootstrap 95% CI [1.60x, 2.21x]。
+#
+# ⚠ 已知限制（写在这里以免被当成「次日会涨」的信号）：
+#   该判据**依赖「洗盘后反包」市场生态**。剔除 11 月后提升度只剩 0.87x；
+#   常态市场（首板池里 T-2 大跌占比 <5%）命中率约 12%，低于基准。
+#   它衡量的是**晋级概率**（次日继续涨停），不是次日涨幅 —— 命中样本里
+#   约 61% 的票次日**不**晋级。
 
 import os
 
 MBL_ENABLED = os.environ.get("RTS_MB_LAUNCH", "1") != "0"
 MBL_TOP_N = 5
-MBL_KLINE_DAYS = 14
+
+# ── 形态识别（互斥标签，纯展示，不过滤）──
+# 阈值来自实证形态分布（见报告 §三）。改动前请先跑 scripts/mbl_features_full.py
+# 复核分布是否漂移。
+MBL_KLINE_DAYS = 30        # 需覆盖 MA20 与近 10 日高点（初版 14 不够）
+MBL_FORM_HIGH_DIST = -12.0  # 距 10 日收盘高点 ≤ 此值 ⇒ 「深度调整后启动」
+MBL_FORM_MA20 = -8.0        # 收盘价相对 MA20 ≤ 此值 ⇒ 「均线下方蓄势」
+MBL_FORM_PULLBACK_DIST = -5.0  # 距 10 日高点 ≤ 此值 ⇒ 「高位回调后启动」
+MBL_FORM_PIERCE_RATIO = 0.97   # 假破位：低点破前收后，收盘须回到前收×此值以上
+MBL_FORM_ZT_LOOKBACK = 10   # 统计近 N 日涨停次数（间隔式涨停判定）
+MBL_FORM_ZT_COUNT = 2       # 近 N 日涨停 ≥ 此值 ⇒ 「间隔式启动」
+
+# ── 启动判据：洗盘后企稳（实证唯一稳健特征）──
+MBL_WASH_T2_MAX_PCT = -7.0   # T-2 涨幅 ≤ 此值（先杀后拉）
+MBL_WASH_T1_MIN_PCT = -8.0   # T-1 跌幅 > 此值（排除连续杀跌，非跌停级）
+MBL_WASH_LOOKBACK = 3        # 需要 T-1/T-2 两根 bar
+
+# ── 常山北明式反包（初版规则，保留为「假破位反包」类的子形态）──
 MBL_STRONG_MIN_PCT = 9.5
 MBL_SHAKEOUT_MAX_PCT = -5.0
 MBL_HOLD_RATIO = 0.95
@@ -19,6 +52,15 @@ __all__ = [
     "MBL_ENABLED",
     "MBL_TOP_N",
     "MBL_KLINE_DAYS",
+    "MBL_FORM_HIGH_DIST",
+    "MBL_FORM_MA20",
+    "MBL_FORM_PULLBACK_DIST",
+    "MBL_FORM_PIERCE_RATIO",
+    "MBL_FORM_ZT_LOOKBACK",
+    "MBL_FORM_ZT_COUNT",
+    "MBL_WASH_T2_MAX_PCT",
+    "MBL_WASH_T1_MIN_PCT",
+    "MBL_WASH_LOOKBACK",
     "MBL_STRONG_MIN_PCT",
     "MBL_SHAKEOUT_MAX_PCT",
     "MBL_HOLD_RATIO",

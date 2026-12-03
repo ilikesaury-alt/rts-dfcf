@@ -142,6 +142,11 @@ python -m scanner.hot_watch --offline-demo   # 12 条内置样本逐条核对，
   `hot_watch_hits`；`RTS_HOT_WATCH=0` 整体关闭。
 - kline_drift（自动）：每日对 daily_kline 锚定窗口做价格 SHA256 指纹比对（雪球前复权价
   会被除权事件静默重算 → 回测跨期不可复现），漂移即告警 + 写 logs/finalize.log。
+- **主板连扳启动点**：形态标签（A~G 共 7 类）纯展示不过滤；启动判据只有两条
+  （洗盘后企稳 T-2≤-7% 且 T-1>-8%；常山北明式反包）。⚠ 判据只在「洗盘后反包」
+  生态下有效（剔除 11 月只剩 0.87x），衡量的是**晋级概率**不是次日涨幅 —— 命中样本
+  约 61% 次日不晋级。阈值单源 `config_mainboard_launch.py`；依据见
+  `docs/research/mbl-launch-startup-2026-12.md`。
 - **终端「一键复制」（按 c）**：本轮「v1 池选 + 沪深飙升三段」两区**完整原文**进剪贴板
   （`scanner/terminal_copy.py`；从 tee 面板文本按 `◆` 区标题切块，只去 ANSI；改区标题须同批改关键词）。
 
@@ -256,7 +261,7 @@ scanner/
   crosssection_view.py      # ≡ 段纯渲染/排序投影（画像/分节/列/两道展示闸，三出口共用）
   crosssection_store.py     # ≡ 段落库/次日标签/离线读（不持进程内状态）
   crosssection_daily.py     # ≡ 段日级组：「今日优选池」（首次满足冻结·准入不排名）
-  mainboard_launch_watch.py # 主板连扳启动点观察区（◆ 段；纯展示、不写库、不进飞书）
+  mainboard_launch_watch.py # 主板连扳启动点观察区（◆ 段；纯展示、不写库、不进飞书；形态标签7类+启动判据2条）
   announcement_cache.py     # 公告缓存单源（m025）：读侧无前视 + 水位；替掉按票冻结的 12MB JSON
   announcement_prefetch.py  # 候选票公告预取（m025 写侧·主循环旁路）：daemon 线程 + 按票/整批节流
   onboard_anomaly.py        # 榜内异动段（标签回填同款三防呆）

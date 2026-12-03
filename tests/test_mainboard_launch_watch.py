@@ -1,4 +1,9 @@
-"""主板连扳启动点观察区：只展示、不写库、不读次日标签。"""
+"""主板连扳启动点观察区：只展示、不写库、不读次日标签。
+
+口径依据 docs/research/mbl-launch-startup-2026-12.md（全市场 2920 样本实证）：
+  · 形态标签 7 类互斥，**纯展示不过滤**；
+  · 启动判据两条：①洗盘后企稳（T-2≤-7% 且 T-1>-8%）②常山北明式反包。
+"""
 
 from __future__ import annotations
 
@@ -62,17 +67,31 @@ def _bars():
     ]
 
 
-def test_observe_emits_start_point_from_board_mainboard(db):
+def _wash_bars():
+    """洗盘后企稳样本：T-2（11/24）跌 -8.5%，T-1（11/25）跌 -1.2%（未连续杀跌）。
+
+    注意 bar 的位置：today=11/26，故最后一根 bar 是 T-1，倒数第二根是 T-2。
+    """
+    return [
+        {"date": "2026-11-20", "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "percent": 0.5, "volume": 1e7},
+        {"date": "2026-11-21", "open": 10.0, "high": 10.3, "low": 9.5, "close": 9.55, "percent": -4.5, "volume": 2e7},
+        {"date": "2026-11-24", "open": 9.6, "high": 9.7, "low": 8.8, "close": 8.73, "percent": -8.5, "volume": 5e7},
+        {"date": "2026-11-25", "open": 8.8, "high": 9.3, "low": 8.7, "close": 8.63, "percent": -1.2, "volume": 3e7},
+    ]
+
+
+def _insert_flow(db, symbol="SZ000158", date="2026-11-26", **kw):
+    payload = {"price": 13.88, "percent": 9.98, "main_net": 537140580.0, "name": "常山北明"}
+    payload.update(kw)
     db.execute(
         "INSERT INTO market_extra_cache(symbol,data_type,date,payload_json) VALUES(?,?,?,?)",
-        (
-            "SZ000158",
-            "fund_flow",
-            "2026-11-26",
-            json.dumps({"price": 13.88, "percent": 9.98, "main_net": 537140580.0, "name": "常山北明"}),
-        ),
+        (symbol, "fund_flow", date, json.dumps(payload, ensure_ascii=False)),
     )
     db.commit()
+
+
+def test_observe_emits_start_point_from_board_mainboard(db):
+    _insert_flow(db)
     adapter = _Adapter(_bars())
     board = [{"symbol": "SZ000158", "name": "常山北明", "percent": 9.98, "current": 13.88, "rank_change": 35728}]
 
@@ -87,13 +106,65 @@ def test_observe_emits_start_point_from_board_mainboard(db):
 
     block = mb.format_terminal_block()
     assert "◆ 主板连扳启动点" in block
-    assert "— 启动点（反包形态·未连扳）" in block
+    assert "— 启动点（未连扳）" in block
     assert "SZ000158" in block
 
     payload = mb.snapshot_payload()
     assert payload["enabled"] is True
     assert payload["rows"][0]["symbol"] == "SZ000158"
 
+
+def test_wash_pattern_hits_when_t2_dropped_and_t1_not_collapsed(db):
+    """洗盘后企稳：T-2≤-7% 且 T-1>-8% ⇒ 命中，无需当日反包结构。"""
+    _insert_flow(db, symbol="SZ002187", price=9.30, percent=4.0, main_net=1.2e8)
+    board = [{"symbol": "SZ002187", "name": "广博股份", "percent": 4.0, "current": 9.30}]
+
+    mb.observe(db, _Adapter(_wash_bars()), board)
+
+    assert len(mb._state["rows"]) == 1
+    row = mb._state["rows"][0]
+    assert row["section"] == "洗盘后企稳"
+    assert "洗盘后企稳" in row["profile"]
+    assert "-8.50%" in row["profile"]
+
+
+def test_consecutive_selloff_is_excluded(db):
+    """T-2 与 T-1 连续大跌 ⇒ 不算洗盘后企稳（大盘暴跌日普跌会误判）。
+
+    bar 位置：最后一根 = T-1，倒数第二根 = T-2。
+    """
+    bars = [
+        {"date": "2026-11-20", "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "percent": 0.5, "volume": 1e7},
+        {"date": "2026-11-21", "open": 10.0, "high": 10.3, "low": 9.1, "close": 9.15, "percent": -8.5, "volume": 5e7},
+        {"date": "2026-11-24", "open": 9.2, "high": 9.3, "low": 8.5, "close": 8.60, "percent": -6.0, "volume": 6e7},
+        {"date": "2026-11-25", "open": 8.6, "high": 8.8, "low": 8.4, "close": 8.70, "percent": 1.2, "volume": 3e7},
+    ]
+    _insert_flow(db, symbol="SZ002187", price=8.8, percent=4.0, main_net=1.2e8)
+    board = [{"symbol": "SZ002187", "name": "广博股份", "percent": 4.0, "current": 8.8}]
+
+    mb.observe(db, _Adapter(bars), board)
+
+    assert mb._state["rows"] == []
+
+
+def test_form_label_is_shown_even_without_hit(db):
+    """形态标签对所有检查过的票都算（纯展示），不命中也进 forms。"""
+    _insert_flow(db, symbol="SZ002187", price=9.30, percent=4.0, main_net=1.2e8)
+    board = [{"symbol": "SZ002187", "name": "广博股份", "percent": 4.0, "current": 9.30}]
+
+    # 平盘样本：低点 9.9 破前收 10.0 但收回 ⇒ 假破位反包（E 类），不命中判据
+    flat = [
+        {"date": f"2026-11-{d:02d}", "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.0,
+         "percent": 0.5, "volume": 1e6}
+        for d in (18, 19, 20, 21, 24, 25)
+    ]
+    mb.observe(db, _Adapter(flat), board)
+
+    assert mb._state["rows"] == []
+    assert len(mb._state["forms"]) == 1
+    assert mb._state["forms"][0]["form"].startswith("E")
+    block = mb.format_terminal_block()
+    assert "形态分布" in block
 
 def test_non_mainboard_and_st_are_excluded(db):
     board = [
@@ -106,7 +177,6 @@ def test_non_mainboard_and_st_are_excluded(db):
 
 def test_zero_hit_still_leaves_a_trace(db):
     """命中 0 时必须留一行痕迹：否则「没跑」与「跑了没命中」在终端无法区分。"""
-    # 有主板榜票、K 线拿得到，但形态不成立（无强启动日）⇒ checked=1、rows=0。
     flat = [
         {"date": f"2026-11-{d:02d}", "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.0, "percent": 0.5, "volume": 1e6}
         for d in (18, 19, 20, 21)
