@@ -11,9 +11,22 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import pytest
 
 from scanner import crosssection
+from scanner.config import BEIJING_TZ
+
+
+@pytest.fixture(autouse=True)
+def _reset_daily_change_anchor(monkeypatch):
+    """`daily_changed` 是 observe 侧写的锚（本文件不跑 observe）。
+
+    不复位就会被前一个测试写成 False，把日级组误压成一行 ⇒ 断言随测试顺序漂移。
+    """
+    monkeypatch.setitem(crosssection._state, "daily_members", ())
+    monkeypatch.setitem(crosssection._state, "daily_changed", True)
 
 
 def test_cols_cs_is_web_only_projection_of_terminal_fields():
@@ -335,6 +348,42 @@ def test_ai_panel_row_regex_accepts_flow_delta_and_old_four_segments() -> None:
     m4 = _CROSSSECTION_ROW_RE.match(both)
     assert m4 is not None and m4.group("delta") == "+1800万" and m4.group("reentries") == "3"
     assert m2.group("delta") is None
+
+
+def test_daily_group_compresses_when_frozen(monkeypatch):
+    """10:00 后且成员未变 ⇒ 日级组压成一行名单 + 定格标注（2026-12-03 用户诉求）。
+
+    R6 的进票窗口是 09:30~10:00（`is_daily_r6`），窗口关闭后组在数学上不可能变 ——
+    逐行重印 5 条恒等清单只是占屏。压缩只影响**展示**：名单、只数、落库都不变。
+    """
+    daily = {
+        "symbol": "SZ300999", "name": "日级", "price": 10.0, "first_price": 10.0,
+        "appearances": 9, "reentries": 0, "first_seq": 100000,
+        "first_percent": 4.0, "first_pct_rank": 0.999, "first_main_net": 8e6,
+        "first_consistency": "全正", "first_volume_price": "配合",
+        "max_pct": 0.999, "last_percent": 2.0, "last_main_net": 8e6,
+        "consistency": "全正", "volume_price": "配合",
+    }
+    monkeypatch.setitem(crosssection._state, "daily_features", {"SZ300999": daily})
+    monkeypatch.setitem(crosssection._state, "last_signals", [])
+    monkeypatch.setitem(crosssection._state, "daily_changed", False)
+    monkeypatch.setattr(crosssection, "active_session", lambda seq: "morning")
+    # 固定时钟：冻结判据含 `now_seq > CS_DAILY_ENTRY_END`，用真时钟会变成时间炸弹
+    # （09:xx 跑测试时窗口未关 ⇒ 不压缩 ⇒ 假红）。
+    monkeypatch.setattr(
+        crosssection, "_now", lambda: datetime(2026, 12, 3, 10, 30, 0, tzinfo=BEIJING_TZ)
+    )
+    monkeypatch.setitem(
+        crosssection._state,
+        "health",
+        {**crosssection._state["health"], "enabled": True, "state": "ok"},
+    )
+    block = crosssection.format_terminal_block()
+    # 段头仍在（`panel._CROSSSECTION_SECTION_RE` 的唯一数据源）。
+    assert "· 今日候选（1 只）" in block
+    assert "后定格" in block and "本轮无变化" in block and "日级" in block
+    # 逐行画像行不再出现（那是 5 行的来源）。
+    assert "SZ300999 日级 10.00" not in block
 
 
 def test_terminal_block_survives_panel_parse(monkeypatch):

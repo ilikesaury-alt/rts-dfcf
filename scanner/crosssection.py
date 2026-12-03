@@ -130,6 +130,8 @@ from scanner.config import (
     CS_BUFFER_ROUNDS,
     CS_DAILY_CUTOFF,
     CS_DAILY_ENABLED,
+    CS_DAILY_ENTRY_END,
+    CS_DAILY_ENTRY_START,
     CS_DISPLAY_MAX_PERCENT,
     CS_DISPLAY_MIN_MAIN_NET,
     CS_DIVERGENCE_TOL,
@@ -160,6 +162,7 @@ from scanner.config import (
     CS_XQ_RANK_WINDOW,
 )
 from scanner.crosssection_daily import (
+    _hhmm,  # 进票窗口的 HH:MM 展示与 crosssection_daily 单源（时间串格式不重写第二份）
     active_session,
     group_note,
     hydrate_features,
@@ -230,6 +233,11 @@ _state: dict[str, Any] = {
     "prev_persist": set(),
     # 日级候选（实验 R4）：上午/下午各自跨轮累计，互斥显示；只进展示。
     "daily_features": {},
+    # 上午组上一轮的成员（symbol 序列）与「本轮是否变化」：渲染侧据此在
+    # 10:00 后把逐行 5 条压成一行名单（R6 的进票窗口己关闭 ⇒ 不交仅占屏）。
+    # 不比对价格/画像：否则每轮涨跌都判「有变化」，压缩形同失效。
+    "daily_members": (),
+    "daily_changed": True,
     "pm_features": {},
     "pm_persist": {},
     "pm_reentries": {},
@@ -821,6 +829,9 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
             _state["daily_features"] = (
                 hydrate_features(conn, today, cutoff=CS_DAILY_CUTOFF) if CS_DAILY_ENABLED else {}
             )
+            # 跨日重置变化锚：否则昨日名单会被当「本轮无变化」而首轮就压缩。
+            _state["daily_members"] = ()
+            _state["daily_changed"] = True
             if CS_PM_ENABLED:
                 _state["pm_features"] = hydrate_features(
                     conn, today, start=CS_PM_START, cutoff=CS_PM_CUTOFF
@@ -1011,6 +1022,12 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
                 if CS_DAILY_ENABLED:
                     for s in signals:
                         update_features(_state["daily_features"], s, reentries.get(s["symbol"], 0))
+                    # 上午组「本轮是否变化」：判定锤 = `select_daily()` 的 symbol 序列
+                    # （排序稳定）。进票窗口 `09:30~10:00` 关闭后该序列一般恒等，
+                    # 终端据此从「逐行 5 条」压成「一行名单」。
+                    members = tuple(r["symbol"] for r in select_daily(_state["daily_features"]))
+                    _state["daily_changed"] = members != _state["daily_members"]
+                    _state["daily_members"] = members
             if pm_active:
                 _advance_reentry_counts(
                     pm_reentries,
@@ -1289,8 +1306,25 @@ def format_terminal_block() -> str:
     # 靠它给日级行打「分节」字段（去掉即静默丢字段）。口径正文（R6/R4）不进终端，
     # 见 docs/CROSSSECTION-TERMINAL-BLOCK.md。
     lines.append(f"  · {session_title}（{len(session_rows)} 只）")
-    for i, d in enumerate(session_rows, 1):
-        lines.append(_row(i, d))
+    now_seq = int(_now().strftime("%H%M%S"))
+    # 上午 R6 的**进票窗口** = 09:30~10:00（`is_daily_r6`）；窗口关闭后组不可能再变，
+    # 逐行重印 5 条恒等清单只是占屏（用户 2026-12-03：「不怎么变化」）。
+    # 故定语：窗口已关 **且** 本轮成员与上轮相同 ⇒ 压成一行名单（画像只能舍）。
+    frozen = (
+        session == "morning"
+        and session_rows
+        and now_seq > CS_DAILY_ENTRY_END
+        and not _state.get("daily_changed", True)
+    )
+    if frozen:
+        names = " / ".join(str(r.get("name") or r["symbol"]) for r in session_rows)
+        lines.append(
+            f"  {_hhmm(CS_DAILY_ENTRY_START)}~{_hhmm(CS_DAILY_ENTRY_END)} 首进 · "
+            f"{_hhmm(CS_DAILY_ENTRY_END)} 后定格 · 本轮无变化：{names}"
+        )
+    else:
+        for i, d in enumerate(session_rows, 1):
+            lines.append(_row(i, d))
 
     if h.get("warmup") and state not in ("stale", "no_data") and not top and not signals and not session_rows:
         lines.append("  （本轮无 p95+ 榜外异动）")
