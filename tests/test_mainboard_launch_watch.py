@@ -150,6 +150,35 @@ def test_pending_row_is_shown_before_started(db):
     assert payload["started"] == []
 
 
+def test_wash_judgement_only_applies_to_configured_forms(db):
+    """判据①仅适用于 MBL_WASH_FORMS（B/C）—— 形态不对时不走洗盘分支。
+
+    实证依据：分形态命中晋级率 B 47.8% / C 41.5%，而 A 仅 30.2%、E 为 0%
+    （只留 B/C 后样本外 1.88x → 2.00x）。
+    """
+    from scanner.config import MBL_WASH_FORMS
+
+    assert "B" in MBL_WASH_FORMS and "C" in MBL_WASH_FORMS
+    assert "E" not in MBL_WASH_FORMS
+    # 洗盘结构本身成立
+    assert mb.detect_wash(_wash_bars()) is not None
+    # 但形态不在白名单 ⇒ 走不到 wash 分支
+    bars = _wash_bars()
+    assert mb.detect_start(bars, {"percent": 4.0, "price": 9.3, "main_net": 1e8}, "E") is None
+    # 白名单内 ⇒ 命中
+    assert mb.detect_start(bars, {"percent": 4.0, "price": 9.3, "main_net": 1e8}, "C") is not None
+
+
+def test_form_letter_and_label_are_consistent(db):
+    """classify_form 返回字母；展示用 form_label 拼完整标签。"""
+    letter, _note = mb.classify_form(_wash_bars())
+    assert letter == "C"
+    assert mb.form_label("C") == "C 深度调整"
+    assert mb.form_label("E") == "E 假破位反包"
+    # 未知字母回退原样（不抛）
+    assert mb.form_label("Z") == "Z"
+
+
 def test_consecutive_selloff_is_excluded(db):
     """T-2 与 T-1 连续大跌 ⇒ 不算洗盘后企稳（大盘暴跌日普跌会误判）。
 

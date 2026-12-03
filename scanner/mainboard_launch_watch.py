@@ -45,6 +45,7 @@ from scanner.config import (
     MBL_STARTED_MIN_PCT,
     MBL_STRONG_MIN_PCT,
     MBL_TOP_N,
+    MBL_WASH_FORMS,
     MBL_WASH_LOOKBACK,
     MBL_WASH_T1_MIN_PCT,
     MBL_WASH_T2_MAX_PCT,
@@ -116,12 +117,25 @@ def _bar_pct(bar: Mapping[str, Any]) -> float | None:
     return _num(bar.get("percent"))
 
 
+#: 形态字母 → 展示标签（单源；字母与实证报告 §三 一致）。
+MBL_FORM_LABELS: dict[str, str] = {
+    "A": "A 间隔式",
+    "B": "B 涨停后回调",
+    "C": "C 深度调整",
+    "D": "D 均线下方",
+    "E": "E 假破位反包",
+    "F": "F 高位回调",
+    "G": "G 平淡突破",
+}
+
+
 def classify_form(hist: list[dict[str, Any]]) -> tuple[str, str]:
     """启动前形态分类（互斥标签）。**纯展示，不过滤。**
 
-    返回 (标签, 简短说明)。标签字母与实证报告 docs/research/mbl-launch-startup-2026-12.md
+    返回 (形态字母, 简短说明)。字母与实证报告 docs/research/mbl-launch-startup-2026-12.md
     §三 一致：A 间隔式 / B 涨停后回调 / C 深度调整 / D 均线下方 /
     E 假破位反包 / F 高位回调 / G 平淡突破。
+    展示时用 `form_label(letter)` 拼完整标签。
     """
     if len(hist) < 3:
         return "?", "数据不足"
@@ -130,13 +144,13 @@ def classify_form(hist: list[dict[str, Any]]) -> tuple[str, str]:
     zt_n = sum(1 for b in hist[-MBL_FORM_ZT_LOOKBACK:]
                if (_bar_pct(b) or 0) >= 9.8)
     if zt_n >= MBL_FORM_ZT_COUNT:
-        return "A 间隔式", f"近{MBL_FORM_ZT_LOOKBACK}日{zt_n}次涨停"
+        return "A", f"近{MBL_FORM_ZT_LOOKBACK}日{zt_n}次涨停"
 
     if zt_n == 1:
         p1 = _bar_pct(b1) or 0.0
         if p1 <= -4:
-            return "B 涨停后回调", "涨停后深回调"
-        return "B 涨停后回调", "涨停后整理"
+            return "B", "涨停后深回调"
+        return "B", "涨停后整理"
 
     closes = [float(b["close"]) for b in hist[-10:] if b.get("close")]
     c1 = b1.get("close")
@@ -144,27 +158,32 @@ def classify_form(hist: list[dict[str, Any]]) -> tuple[str, str]:
     if hi10 and c1:
         dist = (c1 / hi10 - 1) * 100
         if dist <= MBL_FORM_HIGH_DIST:
-            return "C 深度调整", f"距10日高{dist:.0f}%"
+            return "C", f"距10日高{dist:.0f}%"
 
     ma20_closes = [float(b["close"]) for b in hist[-20:] if b.get("close")]
     if len(ma20_closes) >= 20 and c1:
         ma20 = sum(ma20_closes) / len(ma20_closes)
         if ma20 and (c1 / ma20 - 1) * 100 <= MBL_FORM_MA20:
-            return "D 均线下方", f"低于MA20 {(c1/ma20-1)*100:.0f}%"
+            return "D", f"低于MA20 {(c1/ma20-1)*100:.0f}%"
 
     # 假破位：低点破前一日收盘但收盘拉回（实证占比最高的形态）
     c2 = b2.get("close")
     low1, close1 = b1.get("low"), b1.get("close")
     if (c2 and low1 is not None and close1 is not None
             and low1 < c2 and close1 >= c2 * MBL_FORM_PIERCE_RATIO):
-        return "E 假破位反包", f"低点破{c2:.2f}后收回"
+        return "E", f"低点破{c2:.2f}后收回"
 
     if hi10 and c1:
         dist = (c1 / hi10 - 1) * 100
         if dist <= MBL_FORM_PULLBACK_DIST:
-            return "F 高位回调", f"距10日高{dist:.0f}%"
+            return "F", f"距10日高{dist:.0f}%"
 
-    return "G 平淡突破", "无明显形态"
+    return "G", "无明显形态"
+
+
+def form_label(letter: str) -> str:
+    """形态字母 → 展示标签（缺字母回退原样）。"""
+    return MBL_FORM_LABELS.get(letter, letter or "?")
 
 
 def detect_wash(bars: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -194,8 +213,14 @@ def detect_wash(bars: list[dict[str, Any]]) -> dict[str, Any] | None:
     }
 
 
-def detect_start(bars: list[dict[str, Any]], quote: Mapping[str, Any]) -> dict[str, Any] | None:
+def detect_start(bars: list[dict[str, Any]], quote: Mapping[str, Any],
+                 form: str = "") -> dict[str, Any] | None:
     """启动点判定；只用历史日线 + 当日盘中快照，不读未来数据。
+
+    `form` = 形态字母（classify_form 的返回值）。判据①（洗盘后企稳）**仅适用于**
+    MBL_WASH_FORMS 指定的形态（实证：B/C 命中晋级率 47.8%/41.5%，而 E 类 0%、
+    A 类仅 30.2%）⇒ 形态不对时只走判据②（反包启动）。
+    form 缺省（空）时不做形态过滤，仅当调用方已自行判定。
 
     返回 None 表示不命中（形态标签仍会由调用方单独取）。
     """
@@ -207,7 +232,9 @@ def detect_start(bars: list[dict[str, Any]], quote: Mapping[str, Any]) -> dict[s
     if last_pct is not None and last_pct >= MBL_STRONG_MIN_PCT:
         return None
 
-    wash = detect_wash(bars)
+    wash = None
+    if not form or form in MBL_WASH_FORMS:
+        wash = detect_wash(bars)
     rebound = detect_rebound(hist, quote)
 
     if wash is None and rebound is None:
@@ -337,7 +364,8 @@ def _row_from(board: Mapping[str, Any], quote: Mapping[str, Any], evidence: Mapp
         "profile": profile,
         "section": section,
         "stage": stage,
-        "form": form,
+        "form": form_label(form),
+        "form_letter": form,
         "form_note": form_note,
         "main_net": main_net,
         "rank_change": _num(board.get("rank_change")) or 0.0,
@@ -388,12 +416,12 @@ def observe(conn: Any, adapter: Any, board_items: list[dict] | None) -> None:
         checked += 1
         hist = bars[-MBL_KLINE_DAYS:]
         form, form_note = classify_form(hist)
-        evidence = detect_start(bars, quote)
+        evidence = detect_start(bars, quote, form)
         if evidence:
             rows.append(_row_from(b, quote, evidence, form, form_note))
         else:
             forms.append({"symbol": symbol, "name": str(b.get("name") or symbol),
-                          "form": form, "form_note": form_note})
+                          "form": form_label(form), "form_note": form_note})
 
     rows.sort(key=lambda r: (-(r["main_net"] or 0), -(r["rank_change"] or 0), r["symbol"]))
     forms.sort(key=lambda f: f["symbol"])
@@ -504,12 +532,12 @@ def _signal_row(r: Mapping[str, Any]) -> dict[str, Any]:
         "form": r.get("form"),
     }
 
-
 __all__ = [
     "classify_form",
     "detect_rebound",
     "detect_start",
     "detect_wash",
+    "form_label",
     "format_terminal_block",
     "note",
     "observe",
