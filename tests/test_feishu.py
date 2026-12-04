@@ -31,6 +31,7 @@ from typing import Any, cast
 from scanner.config import PUSH_MIN_INTERVAL
 from scanner.feishu import (
     PushState,
+    _build_crosssection_card,
     _crosssection_symbols,
     build_feishu_card,
     crosssection_has_content,
@@ -870,6 +871,15 @@ def test_crosssection_has_content_and_dedup_key():
     expected = {"SZ300001:8:顶部"}
     assert _crosssection_symbols(payload) == expected
     assert _crosssection_symbols(_cs_payload(persist=[_cs_row()], time="11:22:33")) == expected
+
+
+def test_crosssection_card_marks_stale_fund_gate():
+    """f62 整轮缺失时卡片必须显式说资金闸未生效，不能静默显示「剔 0 只」。"""
+    payload = _cs_payload()
+    payload["fund_gate_stale"] = True
+    card = _build_crosssection_card(payload)
+    text = str(card)
+    assert "⚠资金闸未生效" in text
 
 
 def test_crosssection_daily_group_never_enters_feishu():

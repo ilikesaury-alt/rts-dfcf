@@ -31,7 +31,7 @@
   - `GET /api/regions` → `{date,time,seq,regions,ctx}`（**去 stocks**，与云端 regions 端点一致；`regions` 含 main/hist/hot/offboard/gate/cols/marks）；
   - `GET /api/meta` → `{ready,date,time,seq}`（从缓存 view 取）；
   - `GET /api/stock/{symbol}/kline` → K 线（读 `daily_kline`）+ 评分分解 + 出现史（读 `recommendations`），db 现算。
-- **前端填肉**：五个区块表格（`RegionTable`，吃 `colSpec` 投影，不硬编码列名）、状态条（`StatusBar`，轮次时间+滞后 N 轮提示）、过门区（`GatePanel`，标题固定含「下一张卡会推什么（非已推内容）」）、个股详情页（`Stock.tsx`：kline-component Canvas K 线+成交量 + 评分分解 + 出现史）；Vite `/api` 代理目标从 `:8787` 改为本地端口。
+- **前端填肉**：五个区块表格（`RegionTable`，吃 `colSpec` 投影，不硬编码列名）、状态条（`StatusBar`，轮次时间+滞后 N 轮提示）、过门区（`GatePanel`，标题固定含「类别过门观察（当前飞书仅推 ≡ 横截面）」）、个股详情页（`Stock.tsx`：kline-component Canvas K 线+成交量 + 评分分解 + 出现史）；Vite `/api` 代理目标从 `:8787` 改为本地端口。
 - **60s 轮询** `/api/regions`（保持奥卡姆，SSE 不在本期）。
 - **Electron 壳**：开发态 = 主进程 `spawn` 本机 Python + 加载 dev server URL（5173）；窗口关闭时 `child.kill()` 且 Python `finally` 释放 `scanner.lock`。
 - **终端继续照常**（stdout ANSI 不杀、不强制隐藏），桌面版是「第二个消费端」而非替代。
@@ -63,7 +63,7 @@
 1. **数据一致性**：Electron 启动、Python 首轮扫描完成后，`GET /api/regions` 返回的 `regions.main` 行数 / 首行 symbol / 顺序与同轮终端 `v1 池选` **逐条一致**；`regions.cols` 的 key 序列 == `[c[0] for c in COLS_POOL/HOT/HIST]`。
 2. **五区块表格**：`main`/`hist`/`hot`/`offboard` 四区按 `colSpec` 渲染（列数==colSpec 长度、列头与 `COLS_*` 逐列一致）；空区块显 `—（本轮无数据）`；红涨 `#ef232a` / 绿跌 `#14b143`；点击行进详情路由。
 3. **状态条**：显示轮次时间/seq/时段；云端（此处=本地）无响应或滞后 >1 轮时变黄 `#f5a623` 显「数据滞后 N 轮」，且不白屏。
-4. **过门区**：`regions.gate` 正确渲染（main/hist/hot/offboard 各区通过行 + `stats` 七字段）；标题固定含「下一张卡会推什么（非已推内容）」；切「门内/门外」只换数据源不改标题。
+4. **过门区**：`regions.gate` 正确渲染（main/hist/hot/offboard 各区通过行 + `stats` 七字段）；标题固定含「类别过门观察（当前飞书仅推 ≡ 横截面）」；切「门内/门外」只换数据源不改标题。
 5. **详情页**：点任意行 → ≤1.5s 渲染 K 线（kline-component：K 线+成交量）+ 评分分解（各项之和==总分）+ 出现史；非 v1 票显「无评分分解」；`daily_kline` 缺票显「本轮上报未包含该票」。
 6. **零第二结论源**：桌面版无短名单 / 综合判断 / 持仓建议文案（G5）。
 7. **生命周期**：关闭 Electron 窗口 → Python 子进程被 kill，`scanner.lock` 释放（无残留锁导致下次启动 `⛔ 已有实例`）；重启可正常起。

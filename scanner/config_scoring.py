@@ -282,6 +282,9 @@ OVERHEAT_ACCUM_MAX = 50.0
 # push_gate 分档、prior_flow_conflict 都从它派生。
 # ⚠ 改本表属**行为变更**：先跑 pytest tests/test_category_priors.py（结构/派生守护），
 # 再按 AGENTS.md 确认受影响类别集合；当前没有自动化样本外门。
+# 保鲜元数据（只描述来源，不参与派生）：`scripts/audit_category_priors.py` 据此标出
+# 「距校准日已多久」并把滚动窗口实测与本表并列，供人工决定是否该版本化重校准。
+CATEGORY_HIT_RATE_AS_OF = "2026-09-14"
 CATEGORY_HIT_RATE: dict[str, float] = {
     "rebound": 0.179,
     "known_new_face": 0.127,
@@ -693,6 +696,7 @@ __all__ = [
     "OVERHEAT_ACCUM_MAX",
     "COMPOSITE_CAT_BASE",
     "CATEGORY_HIT_RATE",
+    "CATEGORY_HIT_RATE_AS_OF",
     "CATEGORY_HIT_RATE_DEFAULT",
     "COMPOSITE_TIER_THRESHOLDS",
     "HOLD_DAYS_BY_CATEGORY",

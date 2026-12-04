@@ -1490,3 +1490,24 @@ class TestRelativeStrength:
         cols = {r[1] for r in db.execute("PRAGMA table_info(crosssection_signal)").fetchall()}
         assert "mkt_median" not in cols
         assert "mkt_breadth" not in cols
+
+
+def test_terminal_header_marks_stale_fund_gate(monkeypatch):
+    """首行必须标出资金闸未生效；否则「剔 0 只」会被读成「没有资金流出」。"""
+    import scanner.crosssection as cs
+
+    base = {
+        "enabled": True,
+        "state": "ok",
+        "time": "10:00:00",
+        "buffer_depth": 8,
+        "valid_rows": 100,
+        "signals": 2,
+        "divergence": 0.12,
+        "divergence_ok": True,
+        "fund_gate_stale": True,
+    }
+    monkeypatch.setattr(cs, "health", lambda: dict(base))
+    header = cs.format_terminal_block().splitlines()[0]
+    assert header.startswith("≡ 横截面异动")
+    assert "⚠资金闸未生效" in header

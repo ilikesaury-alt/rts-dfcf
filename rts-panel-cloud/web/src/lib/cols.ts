@@ -123,17 +123,6 @@ function priceCell(v: number | null): Cell {
   return v === null || v === 0 ? { text: DASH } : { text: v.toFixed(2), val: v };
 }
 
-/** 分钟级涨速格（横截面层自算，单位 %）：带符号显示、按符号着色。
- *  与 `pctCell` 分开：涨速不用 ≥5% 加粗（它是分钟级量，5% 已在异常量级，加粗会满屏喊）。 */
-function speedCell(v: number | null): Cell {
-  if (v === null || !Number.isFinite(v)) return { text: DASH };
-  return {
-    text: fmtPct(v),
-    tone: v > 0 ? "up" : v < 0 ? "down" : undefined,
-    val: v,
-  };
-}
-
 /** 评分格：pool 取整（终端 `{row.score:.0f}`）、hot 一位小数（`{c.score:.1f}`）、hist 取整。 */
 function scoreCell(v: number | null, digits: number): Cell {
   if (v === null || v === 0) return { text: DASH };

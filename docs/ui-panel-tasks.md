@@ -192,7 +192,7 @@
 - [ ] **T5.3** 飞书过门区（本地 `_gate` 上报已随 T0.1；本任务做前端两态开关 + 固定标题）   (D6 · FR-V3 · 验收 8)
   - 产出：`rts-panel-cloud/web/src/components/GatePanel.tsx`
   - 落点：`design.md §3.6 §7.2`
-  - 验收：标题**固定含**「下一张卡会推什么（非已推内容）」；`passed/total=12/40` → 显示 `通过 12 · 剔除 28` + `gate.stats` 7 字段；切「门内」只换数据源**不改标题**；云端**不重算门**（grep 断言无 `config_push`）
+  - 验收：标题**固定含**「类别过门观察（当前飞书仅推 ≡ 横截面）」；`passed/total=12/40` → 显示 `通过 12 · 剔除 28` + `gate.stats` 7 字段；切「门内」只换数据源**不改标题**；云端**不重算门**（grep 断言无 `config_push`）
 - [ ] **T5.4** 保留策略 `cron.ts`（R1=60 轮 + 历史日各 1 + 超 10 交易日整删；分批 `LIMIT 1000` 到 `changes==0`，上限 20 轮）   (D5 · 复核修 3)
   - 产出：`rts-panel-cloud/worker/src/cron.ts`、`worker/wrangler.jsonc`（`triggers.crons` 每小时 :07）
   - 落点：`design.md §3.5 §6.4 §8 E13`（修正后的 SQL：`(date,time) NOT IN (SELECT date, MAX(time) ...)`）

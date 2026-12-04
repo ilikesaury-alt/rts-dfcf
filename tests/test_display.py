@@ -1489,11 +1489,11 @@ def test_push_gate_region_lists_passed_names(capsys):
     assert "乙被剔" not in out.split("◆ 飞书过门")[1], "未过门的票不得出现在过门区"
 
 
-def test_push_gate_region_labels_are_honest_about_being_not_yet_pushed(capsys):
-    """⚠ 标题必须写「下一张卡片将推此集合」，不能简化成「飞书推送」。
+def test_push_gate_region_labels_are_honest_about_current_feishu_scope(capsys):
+    """⚠ 2026-11-27 后本区**不能**声称是推送预览：飞书只推 ≡ 横截面。
 
-    终端每轮渲染、飞书最多 PUSH_MIN_INTERVAL 推一次且仅在集合变化时推 —— 两者不是同一件事。
-    写成「已推送」会在冷却期内说谎。守卫文案里的限定词。
+    旧文案「下一张卡片将推此集合」曾把类别过门集误标成推送集；现副标题必须写明
+    「当前飞书仅推 ≡ 横截面 · 不代表实际推送」，同时不得说成「已推」。
     """
     conn = _rec_db()
     _insert_rec_cat(conn, "SZ300001", "甲", "rebound", 90)
@@ -1502,7 +1502,9 @@ def test_push_gate_region_labels_are_honest_about_being_not_yet_pushed(capsys):
     disp_mod.render_terminal(view)
     out = capsys.readouterr().out
     region = out.split("◆ 飞书过门")[1]
-    assert "下一张卡片将推此集合" in region
+    assert "当前飞书仅推 ≡ 横截面" in region
+    assert "不代表实际推送" in region
+    assert "下一张卡片将推此集合" not in region
     assert "已推送" not in region and "已推" not in region
 
 
@@ -1521,8 +1523,8 @@ def test_push_gate_region_has_no_stats_ledger_line(capsys):
     region = out.split("◆ 飞书过门")[1]
     lines = [ln for ln in region.splitlines() if ln.strip()]
     assert len(lines) >= 1
-    # 标题行只在说「本轮 N 只通过严格过滤 · 下一张卡片将推此集合」
-    assert "只通过严格过滤" in lines[0]
+    # 标题行只在说「本轮 N 只通过类别先验门 · 不代表实际推送」
+    assert "只通过类别先验门" in lines[0]
     for ln in lines:
         assert "A 档" not in ln and "B 档" not in ln
         assert "剔除" not in ln and "类别先验不足" not in ln

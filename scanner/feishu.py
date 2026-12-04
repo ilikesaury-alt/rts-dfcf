@@ -587,6 +587,8 @@ def _build_crosssection_card(payload: Mapping[str, Any]) -> dict:
     sealed = int(payload.get("sealed_skipped") or 0)
     if sealed:
         header += f" | 已剔封板 {sealed}"
+    if payload.get("fund_gate_stale"):
+        header += " | ⚠资金闸未生效"
     elements: list[dict] = [{"tag": "div", "text": {"tag": "lark_md", "content": header}}]
 
     lines: list[str] = []

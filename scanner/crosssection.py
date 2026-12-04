@@ -240,6 +240,7 @@ _state: dict[str, Any] = {
         "buffer_depth": 0,
         "warmup": False,
         "signals": 0,
+        "fund_gate_stale": False,
         "p95": CS_P95,
         "round_seq": None,
         "time": None,
@@ -816,6 +817,12 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
     # 主力资金单源（2026-11-20）：雪球 screener 的 main_net_inflows 非 f62 口径，
     # 从主循环每轮已在写的 market_extra_cache 补当日 f62（零新增请求，缺失 fail-open）。
     _merge_main_net_f62(conn, symbols, today)
+    # 资金闸失效可见：f62 快照整轮缺失（榜空轮 collect_market_extra 不跑）时，
+    # 资金闸/优选资金门槛全部 fail-open 放行。此前静默，用户会把「没数据」读成
+    # 「没被剔」。只判「全缺」——部分缺失仍按原 fail-open 逐票处理，不改口径。
+    fund_gate_stale = bool(symbols) and all(r.get("main_net") is None for r in symbols.values())
+    if fund_gate_stale:
+        logger.warning("横截面当日 f62 快照缺失，本轮资金闸未生效（fail-open）")
 
     stamp = now.strftime("%H:%M:%S")
     refreshed = now.strftime("%Y-%m-%d %H:%M:%S")
@@ -845,6 +852,7 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
             max_divergence=max_divergence,
             divergence_samples=div_samples,
             divergence_ok=divergence_ok,
+            fund_gate_stale=fund_gate_stale,
         )
 
     with _lock:
@@ -1015,6 +1023,7 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
         last_refresh=refreshed,
         native_speed=has_native,
         sealed_skipped=sealed_skipped,
+        fund_gate_stale=fund_gate_stale,
     )
 
 
@@ -1088,7 +1097,8 @@ def snapshot_payload() -> dict[str, Any]:
         "mkt_median": _mm[0] if _mm else None,
         "mkt_breadth": _br[0] if _br else None,
         # 与终端 `≡` 块同一函数生成，网页版直接渲染（不在 TS 里重拼阈值/语义）。
-        "display_flow_note": _flow_gate_note(hidden_flow),
+        "fund_gate_stale": bool(h.get("fund_gate_stale")),
+        "display_flow_note": _flow_gate_note(hidden_flow, stale=bool(h.get("fund_gate_stale"))),
         "display_pct_note": _pct_gate_note(hidden_pct),
         "display_noise_note": _noise_gate_note(hidden_noise),
         # 今日优选池：口径说明 + 成员数（前端不重拼口径，只渲染这两项）。
@@ -1222,6 +1232,8 @@ def format_terminal_block() -> str:
     div_txt = "跨源价差 未校验" if div is None else f"跨源价差 {div:.2f}%"
     if h.get("divergence_ok") is False:
         div_txt += f" ⚠超容忍{CS_DIVERGENCE_TOL:.1f}%"
+    if h.get("fund_gate_stale"):
+        div_txt += " ⚠资金闸未生效"
     cuts: list[str] = []
     sealed = int(h.get("sealed_skipped") or 0)
     if sealed:

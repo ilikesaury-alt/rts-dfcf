@@ -1,9 +1,9 @@
 /**
  * 飞书过门区（v2 §5.5）：右栏唯一内容；账目四段重组 + 带滑动指示条的分段控件。
  *
- * ⚠ 标题**不得简化成「飞书推送」**：它回答的是「**下一张卡会推什么**」，
- * 而卡片最多 300s 一次、且只在通过集合变化时才推；终端（此处=面板）每轮都刷新。
- * 故这个区展示的是**将要推的集合**，不是**已经推过的东西**。
+ * ⚠ 2026-11-27 起生产飞书卡片只推 ≡ 横截面，不再读 ScanView。
+ * 本区保留为「类别先验门过门观察」：既不是已推集合，也不是下一张卡的内容。
+ * 标题必须如实说明这一点，不能沿用旧文案「下一张卡会推什么」。
  *
  * 两态（切换只换数据源，标题与 `gate.stats` 账目**不重排、不 unmount**）：
  * - 「门内」= `regions.gate.*`（本地 `push_gate.apply_push_gate` 的通过行）；
@@ -20,8 +20,8 @@ import type { Gate, GateStats, Row } from "../api/types";
 import { rowSymbol } from "../lib/cols";
 import { openStock } from "../lib/router";
 
-/** 卡片标题固定串（改这句要连同 `scanner/view/render.py` 的过门区标题一起看）。 */
-const TITLE = "◆ 飞书过门 — 下一张卡会推什么（非已推内容）";
+/** 标题固定串（与 `scanner/view/render.py` 的副标题口径同步）。 */
+const TITLE = "◆ 飞书过门 — 类别过门观察（当前飞书仅推 ≡ 横截面）";
 
 const GROUPS: { key: keyof Omit<Gate, "stats">; title: string }[] = [
   { key: "main", title: "v1 池选" },

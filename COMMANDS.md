@@ -321,6 +321,14 @@ python scripts/ann_cache_sync.py                              # 当日最后一�
 # B 段 AI 分析走 python -m scanner.ai_digest / pick.py（见 §3），不要另写报告脚本
 ```
 
+### 7.1a 类别先验保鲜审计（只读，不自动改先验）
+
+```bash
+python scripts/audit_category_priors.py                 # 手抄先验 vs 近 10/30/60 日实测 hit
+python scripts/audit_category_priors.py --json          # 结构化输出
+n=30 起才标 drift；本脚本只提供复核证据，改先验仍需按 AGENTS.md 走行为变更流程
+```
+
 ### 7.1b 已归档：池内排序 / LLM 排序回放
 
 `legacy/scripts/rerank_backtest.py`（类别先验有效、分数无效 → v1 池选改显「类别·先验」列）

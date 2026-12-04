@@ -354,3 +354,12 @@ def test_terminal_block_survives_panel_parse(monkeypatch):
     assert got["SZ300001"]["分节"] == "中部分位" or got["SZ300001"]["分节"] == "边缘分位"
     assert got["SZ300002"]["分节"] == "新进"
     assert got["SZ300999"]["分节"] == "今日优选"
+
+
+def test_flow_gate_note_marks_stale_f62():
+    """f62 整轮缺失 ⇒ 资金闸实际未生效，文案必须说出来（fail-open 不等于「没有流出票」）。"""
+    normal = crosssection._flow_gate_note(0)
+    stale = crosssection._flow_gate_note(0, stale=True)
+    assert "本轮剔 0 只" in normal
+    assert "本轮 f62 快照缺失，资金闸未生效" in stale
+    assert stale.startswith(normal)

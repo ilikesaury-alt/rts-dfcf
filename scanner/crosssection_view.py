@@ -169,16 +169,22 @@ def _fmt_reentry(count: Any) -> str:
     return f"·重进{n}次"
 
 
-def _flow_gate_note(hidden_flow: int) -> str:
+def _flow_gate_note(hidden_flow: int, *, stale: bool = False) -> str:
     """展示资金闸的**人读说明**（终端 `≡` 块与网页版口径共用，前端不重拼）。
 
     文案由本函数单源生成：终端直接打印，面板经 `snapshot_payload.display_flow_note`
     原样渲染。任一端另写一份措辞即会漂移（阈值单位、fail-open 语义、剔除数）。
+
+    `stale=True` 表示当日 f62 快照整轮缺失、资金闸实际未生效；必须显式说出来，
+    否则「一只都没剔」会被误读成「没有资金流出的票」。
     """
-    return (
+    note = (
         f"展示资金闸：主力净流入 > {_fmt_flow_threshold(CS_DISPLAY_MIN_MAIN_NET)} 才占位"
         f"（当日跌但流入保留；本轮剔 {hidden_flow} 只，仍落库，资金缺失照常展示）"
     )
+    if stale:
+        note += " ⚠ 本轮 f62 快照缺失，资金闸未生效"
+    return note
 
 
 def _pct_gate_note(hidden_pct: int) -> str:

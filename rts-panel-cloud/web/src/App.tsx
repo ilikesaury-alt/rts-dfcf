@@ -418,7 +418,7 @@ function useActiveSection(keys: string[], viewKey: string): string | null {
 const PANEL_GROUP_ID = "rts-panel-main";
 /** 窄屏阈值：与原型 `@media (max-width:1180px)` 同值。
  *  低于它时**不再**用可拖拽分栏（右栏会被挤到 200px 左右，标题竖排成一行一个字，
- *  实测 1032px 下「飞书过门 — 下一张卡会推什么」被折成 6 行且被裁断）——
+ *  实测 1032px 下「飞书过门」长标题被折成 6 行且被裁断）——
  *  改为单列：主区在上、过门整块落到主区下方同一条滚动流里。 */
 const NARROW_QUERY = "(max-width: 1180px)";
 
