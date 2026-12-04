@@ -16,6 +16,11 @@ FEISHU_KEYWORD = "lichun"
 FEISHU_MIN_INTERVAL = 300  # 飞书最小推送间隔（秒），防止触发 Lark 限流
 FEISHU_TOP_N = 10  # 飞书卡片精选池展示条数（去重/门控同源，勿与 build_feishu_card 双处硬编码）
 
+# 飞书卡片数据源（2026-12-05）：默认 `crosssection` = 2026-11-27 起的生产口径（只推 ≡ 区）。
+# `RTS_FEISHU_SOURCE=view` 显式回到旧 ScanView 四区卡片（含 push_gate），是真正的回滚杠杆；
+# 此前 `RTS_PUSH_GATE=0` 被误传为回滚开关，实际只影响终端过门区。
+FEISHU_SOURCE = os.environ.get("RTS_FEISHU_SOURCE", "crosssection").strip().lower()
+
 # ── 行情增强数据（涨停池 AKShare + 个股资金流自实现直连 push2delay）──
 # 开关：环境变量可覆盖（RTS_ENABLE_ZT_POOL / RTS_ENABLE_FUND_FLOW），0/1/false/true
 ENABLE_ZT_POOL = _env_flag("RTS_ENABLE_ZT_POOL", True)  # 涨停池
@@ -285,6 +290,7 @@ __all__ = [
     "FEISHU_KEYWORD",
     "FEISHU_MIN_INTERVAL",
     "FEISHU_TOP_N",
+    "FEISHU_SOURCE",
     "ENABLE_ZT_POOL",
     "ENABLE_FUND_FLOW",
     "FUND_FLOW_HOST",

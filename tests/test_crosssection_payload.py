@@ -11,8 +11,6 @@
 
 from __future__ import annotations
 
-import pytest
-
 from scanner import crosssection
 
 
@@ -248,12 +246,18 @@ def test_pick_group_hidden_by_default(monkeypatch):
     assert payload["groups"]["pick"] == []
 
 
-def test_snapshot_payload_is_disabled_by_default():
-    """进程内还没观测过（或本层被关）⇒ 只有 `enabled: False`，不带任何行。"""
-    payload = crosssection.snapshot_payload()
-    if payload.get("enabled"):
-        pytest.skip("本机进程已观测过横截面状态（模块级状态非测试隔离），跳过默认态断言")
-    assert payload == {"enabled": False}
+def test_snapshot_payload_is_disabled_by_default(monkeypatch):
+    """本层被关 ⇒ 只有 `enabled: False`，不带任何行。
+
+    显式把健康态改成 disabled，不再依赖「进程内恰好没观测过」——那种写法会在本机
+    跑过观察层后 skip，守卫等于没有。
+    """
+    monkeypatch.setitem(
+        crosssection._state,
+        "health",
+        {**crosssection._state["health"], "enabled": False, "state": "disabled"},
+    )
+    assert crosssection.snapshot_payload() == {"enabled": False}
 
 
 def test_profile_flow_delta_is_optional_and_uses_actual_rounds() -> None:

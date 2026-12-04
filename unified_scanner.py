@@ -36,6 +36,7 @@ from scanner.backtest import backfill_outcomes
 from scanner.config import (
     AFTERNOON_END,
     DB_PATH,
+    FEISHU_SOURCE,
     HIST_DISPLAY_TOP,
     HIST_WATCH_ENABLED,
     HOT_DISPLAY_TOP,
@@ -423,6 +424,18 @@ def _tasks_enabled() -> tuple[bool, int]:
     except ValueError:
         candidate = 0
     return True, candidate if 1 <= candidate <= 65535 else 8900
+
+
+def _feishu_payload(cs_enabled: bool):
+    """飞书卡片载荷选择（纯函数；默认口径与 2026-11-27 生产行为逐字一致）。
+
+    - `FEISHU_SOURCE=crosssection`（默认）：取横截面快照；本层关闭时传
+      `{"enabled": False}` ⇒ 推送层判空不推（不是回退旧卡片）。
+    - `FEISHU_SOURCE=view`：返回 None ⇒ 推送层走旧 ScanView 四区路径，这是真正的回滚杠杆。
+    """
+    if FEISHU_SOURCE != "crosssection":
+        return None
+    return crosssection.snapshot_payload() if cs_enabled else {"enabled": False}
 
 
 def _observe_crosssection(conn, adapter, board_items: list[dict] | None) -> None:
@@ -823,10 +836,9 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
 
                 log_results(new_faces, momentum + rebound_list + short_term_list)
                 if not no_feishu:
-                    # 2026-11-27：飞书改为**只推横截面 ≡ 区**。snapshot_payload 与终端块同读
-                    # crosssection 进程内状态；此处取一次传给推送层，判空/去重/渲染全以它为准，
-                    # ScanView 仅保留兼容参数，不再参与卡片内容（无推荐时段横截面照推）。
-                    cs_payload = crosssection.snapshot_payload() if crosssection.CS_ENABLED else {"enabled": False}
+                    # 默认只推横截面 ≡ 区；RTS_FEISHU_SOURCE=view 显式回旧四区卡片。
+                    # 取一次传给推送层，判空/去重/渲染全以它为准（无推荐时段横截面照推）。
+                    cs_payload = _feishu_payload(crosssection.CS_ENABLED)
                     pushed = push_feishu(
                         view,
                         len(all_gem),

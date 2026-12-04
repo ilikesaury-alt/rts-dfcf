@@ -92,7 +92,7 @@ python -m scanner.hot_watch --offline-demo   # 12 条内置样本逐条核对，
   通过 = ¬否决 ∧ 分级≥兜底档；分级 = CATEGORY_HIT_RATE（表外→C）；兜底(C) = 榜内热度
   （v1 rank≤40 / 飙升 streak≥3∨排名跃升≥30 / 回捞·榜外量比≥2）；
   否决 = 资金流出 ∨ 5日累计≥OVERHEAT_ACCUM_MAX ∨ 风险硬信号；节流 300s。
-  纯展示层（不写库/不进回测）；`RTS_PUSH_GATE=0` 只关终端过门区，不改飞书卡片。
+  纯展示层（不写库/不进回测）；`RTS_PUSH_GATE=0` 只关终端过门区，旧飞书口径用 `RTS_FEISHU_SOURCE=view` 恢复。
   ⚠ 2026-11-27 起生产飞书只推 ≡ 横截面；终端「◆ 飞书过门」仅类别过门观察，非推送预览。
 - **schema 迁移**走版本化清单（`scanner/db/migrations.py`）：`MIGRATIONS` **末尾追加**
   `Migration(id, desc, check, up)`，id `mXXX_简述` 递增，**发布后不得改名/删除**。

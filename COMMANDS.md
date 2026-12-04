@@ -262,7 +262,7 @@ ls logs/ai_digest/2026-11-17/                                      # 按发起�
 | `python backfill_market_index.py` | 回填 `market_index_log` 历史（默认 200 天） |
 | `python backfill_market_index.py --dry-run --overwrite-live` | 预演 / 覆盖被冻结的基准值 |
 | `python repair_kline.py --since 2026-10-01` | 修 `daily_kline` 里的非法 bar（默认 dry-run） |
-| `python diag_health.py` | 数据新鲜度体检（各表最新日期/行数 + 扫描质量日志） |
+| `python diag_health.py` | 只读体检：数据新鲜度 / 质量日志 / 近5日推荐量 / 库体积与留存提示（`--db` 换库） |
 | `python diag_capture.py` | 榜单捕获率诊断（当日收盘 ≥7% 的票有没有被抓住） |
 | `python leaderboard_obs.py --days 7` | 飙升榜/热搜榜成分与排名分布时间序列 |
 | `python query_today.py --date 2026-11-03` | 查指定日推荐 |
@@ -373,7 +373,8 @@ n=30 起才标 drift；本脚本只提供复核证据，改先验仍需按 AGENT
 
 | 变量 | 作用 |
 |---|---|
-| `RTS_PUSH_GATE=0` | 关掉飞书过滤门（回滚用） |
+| `RTS_PUSH_GATE=0` | 只关掉终端过门区/面板 gate 视图；**不改飞书卡片**（生产飞书只推 ≡ 区） |
+| `RTS_FEISHU_SOURCE=view` | 飞书回旧 ScanView 四区卡片（含 push_gate）；默认 `crosssection` 只推 ≡ 区 |
 | `RTS_HOT_WATCH=0` | 整体关掉沪深飙升独立区 |
 | `RTS_CROSSSECTION=0` | 关掉创业板全集横截面观察层（`≡` 段 + `crosssection_signal` 写库）；`RTS_CROSSSECTION_TTL_SEC` 调快照节流（默认 55s，东财 IP 限频时调大） |
 | `RTS_CS_PICK=0` | 关掉「今日优选」池（`≡` 段的 `· 今日优选` 段；只影响展示，不影响其它组与落库） |
