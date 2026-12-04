@@ -163,7 +163,8 @@ def test_snapshot_payload_applies_same_pct_gate_as_terminal(monkeypatch):
 
 
 def test_snapshot_payload_includes_pick_group_without_touching_current_groups(monkeypatch):
-    """今日优选是独立组：进面板载荷、带口径说明，但不改变持续/新进的展示行。"""
+    """今日优选打开时：进面板载荷、带口径说明，但不改变持续/新进的展示行。"""
+    monkeypatch.setattr(crosssection, "CS_PICK_ENABLED", True)
     pick = {
         "symbol": "SZ300999", "name": "优选", "price": 10.0, "percent": 4.0,
         "vol_ratio": 1.0, "pct_rank": 0.99, "main_net": 8e6, "amount": 1e8,
@@ -189,7 +190,8 @@ def test_snapshot_payload_includes_pick_group_without_touching_current_groups(mo
 
 
 def test_terminal_block_prints_pick_group(monkeypatch):
-    """优选组在终端 `≡` 块里独立成段；面板解析器靠 `· 今日优选（N 只）` 认段。"""
+    """优选组打开时：在终端 `≡` 块里独立成段；面板解析器靠 `· 今日优选（N 只）` 认段。"""
+    monkeypatch.setattr(crosssection, "CS_PICK_ENABLED", True)
     pick = {
         "symbol": "SZ300999", "name": "优选", "price": 10.0, "percent": 4.0,
         "vol_ratio": 1.0, "pct_rank": 0.99, "main_net": 8e6, "amount": 1e8,
@@ -219,6 +221,31 @@ def test_terminal_block_prints_pick_group(monkeypatch):
     # 日级候选组（R6/R4）已下线 ⇒ 终端不再出现这两段。
     assert "今日候选" not in block
     assert "下午候选" not in block
+
+
+def test_pick_group_hidden_by_default(monkeypatch):
+    """2026-12-05 用户决策：默认隐藏今日优选（终端段头与面板组都不出现）。
+
+    票本身仍是 p95+ 信号，照常留在逐轮组；隐藏的只是这个**额外投影组**。
+    """
+    pick = {
+        "symbol": "SZ300999", "name": "优选", "price": 10.0, "percent": 4.0,
+        "vol_ratio": 1.0, "pct_rank": 0.99, "main_net": 8e6, "amount": 1e8,
+        "mkt_median": 2.0, "consistency": "全正", "volume_price": "配合",
+        "persist": 40, "first_seq": 100000,
+    }
+    monkeypatch.setattr(crosssection, "CS_PICK_ENABLED", False)
+    monkeypatch.setitem(crosssection._state, "last_signals", [pick])
+    monkeypatch.setitem(
+        crosssection._state,
+        "health",
+        {**crosssection._state["health"], "enabled": True, "state": "ok"},
+    )
+    assert "今日优选" not in crosssection.format_terminal_block()
+    payload = crosssection.snapshot_payload()
+    assert payload["pick_enabled"] is False
+    assert payload["pick_note"] == ""
+    assert payload["groups"]["pick"] == []
 
 
 def test_snapshot_payload_is_disabled_by_default():
@@ -298,6 +325,7 @@ def test_terminal_block_survives_panel_parse(monkeypatch):
     """
     from scanner.ai_digest.panel import parse_panel_text
 
+    monkeypatch.setattr(crosssection, "CS_PICK_ENABLED", True)
     pick = {
         "symbol": "SZ300999", "name": "优选", "price": 10.0, "percent": 4.0,
         "vol_ratio": 1.0, "pct_rank": 0.99, "main_net": 8e6, "amount": 1e8,
