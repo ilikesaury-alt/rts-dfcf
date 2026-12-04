@@ -18,6 +18,7 @@ from scanner.config import (
     CS_PCT_BAND_TOP,
     CS_PERSIST_MIN,
     CS_PICK_MAX_PCT,
+    CS_PICK_MIN_MAIN_NET,
     CS_PICK_MIN_SEEN,
     CS_POS_ACCEL,
     CS_POS_HIGH,
@@ -445,6 +446,9 @@ def is_pick_candidate(s: Mapping[str, Any]) -> bool:
          不是刚冲上来的脉冲。实测「在榜轮数降序」剩余收益 +1.14%（随机 +0.49%）。
       ② 当前涨幅 < 8%：不追高。实测涨幅越高日内回落越重（同池对照：无上限
          +1.14%/回落 39.8% → <8% +1.53%/回落 36.3%）。
+    外加一条**排除型**判据（阈值单源 `CS_PICK_MIN_MAIN_NET`）：当日累计主力净额
+    < -1000 万即剔。它是闸不是准入 —— 缺值 fail-open（与展示层资金闸同纪律）。
+    实测依据与代价见 `config_crosssection.py` 的 CS_PICK_MIN_MAIN_NET 注释。
 
     实测（12 个交易日 / 2493 轮 / 12.3 万条观测）：两条叠加 = 剩余 +1.72% /
     回落率 31.9% / 10 分位 -1.67%（随机 3 只：+0.49% / 42.1% / -2.88%）。
@@ -455,8 +459,8 @@ def is_pick_candidate(s: Mapping[str, Any]) -> bool:
     ⚠️ **不做池内排名 ≠ 不做排序**：旧结论「排序打不过随机」只对**次日标签**成立；
     对日内目标，`在榜轮数降序` 是可用的排序键（`crosssection_daily.select_pick`）。
 
-    缺值 fail-open：`persist` 或 `percent` 缺失 ⇒ 判不了 ⇒ **不进稳档**
-    （这里是**准入**而非排除闸：优选池要给出能下单的票，缺数据不硬凑）。
+    缺值纪律分两类：`persist` / `percent` 缺失 ⇒ 判不了 ⇒ **不进稳档**（准入）；
+    `main_net` 缺失 ⇒ 判不了是否大额流出 ⇒ **放行**（排除型闸）。
     """
     seen = s.get("persist")
     if not isinstance(seen, (int, float)) or not math.isfinite(seen):
@@ -466,14 +470,22 @@ def is_pick_candidate(s: Mapping[str, Any]) -> bool:
     pct = s.get("percent")
     if not isinstance(pct, (int, float)) or not math.isfinite(pct):
         return False
-    return float(pct) < CS_PICK_MAX_PCT
+    if float(pct) >= CS_PICK_MAX_PCT:
+        return False
+    net = s.get("main_net")
+    return not (
+        isinstance(net, (int, float))
+        and not isinstance(net, bool)
+        and math.isfinite(net)
+        and float(net) < CS_PICK_MIN_MAIN_NET
+    )
 
 
 def _pick_gate_note(hidden_pick: int) -> str:
     """今日优选池的人读说明（终端/网页共用单源，与 `_noise_gate_note` 同纪律）。"""
     return (
         f"优选池稳档：在榜≥{CS_PICK_MIN_SEEN}轮（约{CS_PICK_MIN_SEEN}分钟，非脉冲）∧ "
-        f"涨幅<{CS_PICK_MAX_PCT:g}%（不追高）"
+        f"涨幅<{CS_PICK_MAX_PCT:g}%（不追高）∧ 主力净额≥{CS_PICK_MIN_MAIN_NET/1e4:g}万"
         f"（本组剔 {hidden_pick} 只，仍落库）"
     )
 

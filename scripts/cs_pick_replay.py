@@ -35,10 +35,13 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
 
 from scanner.config import (  # noqa: E402
     CS_PICK_MAX_N,
     CS_PICK_MAX_PCT,
+    CS_PICK_MIN_MAIN_NET,
     CS_PICK_MIN_SEEN,
 )
 from scanner.db.schema import get_conn  # noqa: E402
@@ -128,18 +131,31 @@ def build_rounds(conn: sqlite3.Connection, date: str | None = None) -> list[tupl
     return out
 
 
-def pick(cand: list[dict[str, Any]], min_seen: int, max_pct: float, n: int) -> list[dict]:
-    """生产同款分层：稳 → 次 → 弱（与 `crosssection_daily.select_pick` 同逻辑）。"""
+def pick(
+    cand: list[dict[str, Any]],
+    min_seen: int,
+    max_pct: float,
+    n: int,
+    min_net: float | None = CS_PICK_MIN_MAIN_NET,
+) -> list[dict]:
+    """生产同款分层（与 `crosssection_daily.select_pick` 同逻辑）。
+
+    `min_net=None` 仅供对照回放关闭资金闸；生产默认用单源阈值。
+    """
     # 只出稳档（不硬凑），不足时如实少给
     out: list[dict] = []
     used: set[str] = set()
     for tier, lo, hi in (("稳", min_seen, max_pct),):
         if len(out) >= n:
             break
+        # 大额流出排除与实盘 is_pick_candidate 同源（缺值 fail-open）。
         pool = [
             c
             for c in cand
-            if c["symbol"] not in used and (lo is None or c["persist"] >= lo) and (hi is None or c["percent"] < hi)
+            if c["symbol"] not in used
+            and (lo is None or c["persist"] >= lo)
+            and (hi is None or c["percent"] < hi)
+            and (min_net is None or c.get("main_net") is None or c["main_net"] >= min_net)
         ]
         pool.sort(key=lambda c: (-c["persist"], c["symbol"]))
         for c in pool[: n - len(out)]:

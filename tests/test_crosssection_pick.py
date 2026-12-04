@@ -6,7 +6,7 @@
 
 本组守的是**日内口径**（此刻买入 → 收盘），不是次日 hit。纪律：
 - 只读盘中字段，不读 `next_day_pct`；不写库、不进飞书主卡片、不改回测口径；
-- 准入 = 稳档（在榜轮数≥30 ∧ 涨幅<8%），排序 = 在榜轮数降序；
+- 准入 = 稳档（在榜轮数≥30 ∧ 涨幅<8% ∧ 主力净额≥-1000万），排序 = 在榜轮数降序；
 - **只出稳档、不足不硬凑**（回退档实测均值为负 ⇒ 稀释名单）。
 
 实测依据见 `scanner/config_crosssection.py` 的 CS_PICK_* 注释。
@@ -22,6 +22,7 @@ from scanner.config import (
     CS_PICK_ENABLED,
     CS_PICK_MAX_N,
     CS_PICK_MAX_PCT,
+    CS_PICK_MIN_MAIN_NET,
     CS_PICK_MIN_SEEN,
 )
 from scanner.crosssection_daily import (
@@ -70,10 +71,12 @@ def _sig(symbol="SZ300001", *, percent=5.0, persist=40, seq=100000):
 
 class TestConfigSingleSource:
     def test_thresholds_are_the_agreed_values(self):
-        assert CS_PICK_ENABLED is True
+        # 2026-12-05 起默认隐藏（RTS_CS_PICK=1 可打开）
+        assert CS_PICK_ENABLED is False
         assert CS_PICK_MIN_SEEN == 30
         assert CS_PICK_MAX_PCT == 8.0
         assert CS_PICK_MAX_N == 3
+        assert CS_PICK_MIN_MAIN_NET == -1e7
 
     def test_retired_constants_are_gone(self):
         """旧口径（相对强度/量比/11:30 定格）已下线，勿复活。"""
@@ -104,6 +107,15 @@ class TestAdmission:
         """刚上榜的票 = 脉冲所在，必须挡掉（用户核心顾虑）。"""
         assert is_pick_candidate(_sig(percent=1.0, persist=1)) is False
         assert is_pick_candidate(_sig(percent=1.0, persist=5)) is False
+
+    def test_large_outflow_is_rejected(self):
+        """大额流出排除：严格小于阈值才剔；主力净额缺值 fail-open（排除型闸）。"""
+        assert is_pick_candidate({**_sig(), "main_net": CS_PICK_MIN_MAIN_NET - 1}) is False
+        assert is_pick_candidate({**_sig(), "main_net": CS_PICK_MIN_MAIN_NET}) is True
+        assert is_pick_candidate({**_sig(), "main_net": -4.466e7}) is False  # 正丹股份当日
+        s = _sig()
+        s.pop("main_net")
+        assert is_pick_candidate(s) is True
 
     def test_missing_fields_fail_closed(self):
         """缺值判不了 ⇒ 不进稳档（准入口径，不是排除闸）。"""
@@ -209,6 +221,7 @@ class TestNotes:
         n = pick_note()
         assert f"{CS_PICK_MIN_SEEN}" in n
         assert f"{CS_PICK_MAX_PCT:g}" in n
+        assert f"{CS_PICK_MIN_MAIN_NET/1e4:g}" in n
         assert "不进飞书" in n
 
     def test_gate_note_mentions_no_padding(self):
