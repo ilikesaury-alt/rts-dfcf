@@ -71,8 +71,8 @@ def _sig(symbol="SZ300001", *, percent=5.0, persist=40, seq=100000):
 
 class TestConfigSingleSource:
     def test_thresholds_are_the_agreed_values(self):
-        # 2026-12-05 起默认隐藏（RTS_CS_PICK=1 可打开）
-        assert CS_PICK_ENABLED is False
+        # 2026-12-07 用户决策改为默认展示（RTS_CS_PICK=0 可关闭）
+        assert CS_PICK_ENABLED is True
         assert CS_PICK_MIN_SEEN == 30
         assert CS_PICK_MAX_PCT == 8.0
         assert CS_PICK_MAX_N == 3

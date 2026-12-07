@@ -34,10 +34,10 @@ from pathlib import Path
 
 CLI = Path(__file__).resolve().parent.parent / "scanner" / "ai_digest" / "__main__.py"
 
-#: 尾部输出的定位锚：长报告头部那一行数据源描述（brief 分支少了「（段内顺序与终端同源）」，
-#: 故全文件唯一）。刻意不绑 `print(...)` —— 头部可以逐行 print，也可以先组装成一份文本
-#: 再打印（还要给 `--out` 复用），守的是**后面的分支内容**，不是打印写法。
-_TAIL_ANCHOR = 'f"数据源 {source_desc} · 共 {total} 行 · 本次 {shown} 只（段内顺序与终端同源）"'
+#: 尾部输出的定位锚：长报告头部那一行数据源描述（brief 分支没有括号后缀，
+#: 故全文件唯一）。文案 2026-12-07 随 crosssection 源改为「按面板/快照顺序」，
+#: 锚点同步；刻意不绑 `print(...)` —— 守的是**后面的分支内容**，不是打印写法。
+_TAIL_ANCHOR = 'f"数据源 {source_desc} · 共 {total} 行 · 本次 {shown} 只（按面板/快照顺序，不跨区排名）"'
 
 
 def _src() -> str:

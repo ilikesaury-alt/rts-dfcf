@@ -221,8 +221,8 @@ def test_terminal_block_prints_pick_group(monkeypatch):
     assert "下午候选" not in block
 
 
-def test_pick_group_hidden_by_default(monkeypatch):
-    """2026-12-05 用户决策：默认隐藏今日优选（终端段头与面板组都不出现）。
+def test_pick_group_hidden_when_disabled(monkeypatch):
+    """RTS_CS_PICK=0 时今日优选不出现（终端段头与面板组都不出现）。
 
     票本身仍是 p95+ 信号，照常留在逐轮组；隐藏的只是这个**额外投影组**。
     """

@@ -143,6 +143,13 @@ python -m scanner.ai_digest --source print                         # 只看 B �
 python -m scanner.ai_digest --source view                          # 桌面版 view_snapshot
 python -m scanner.ai_digest --source log --date 2026-11-17         # B 段当日整日过门账
 python -m scanner.ai_digest --source print --materials             # 核对输入=终端最后打印行
+python -m scanner.ai_digest --source crosssection --materials      # 横截面盘中快照 Top10（在榜轮数降序·无次日标签）
+python -m scanner.ai_digest --source crosssection --limit 5        # 单轮快照：只喂前 5 只（默认 10）
+python -m scanner.ai_digest --source cs-persist --materials        # 跨轮持续组 ∧ 最新轮顶部 Top10（默认·零出网）
+python -m scanner.ai_digest --source cs-persist --rounds 5          # 只看最近 5 轮
+python -m scanner.ai_digest --source cs-persist --no-top --materials # 关顶部过滤，看全部持续组票
+python -m scanner.ai_digest --source cs-terminal --materials      # 进过终端持续组∩出现过顶部·去重Top10（展示值=最后进组那轮快照）
+python -m scanner.ai_digest --source cs-terminal --rounds 5        # 只看最近 5 轮
 
 # ④ 模式
 python -m scanner.ai_digest --mode analyze                         # B 段按历史分层命中率算账（不落库）

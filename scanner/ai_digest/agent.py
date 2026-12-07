@@ -252,8 +252,15 @@ def build_research_prompt(
     是 3414 字符且模型基本只用来判断「位置/放量」，压成两个百分比即可。
     """
     if panel is not None and panel.regions:
+        # 横截面快照不是面板原文（它是 v_cs_intraday 的投影，无次日标签）——
+        # 措辞必须如实，否则模型会以为这批行来自股票池.md，进而相信不存在的列语义。
+        _cs_origins = (
+            "横截面盘中快照", "横截面单轮盘中快照",
+            "横截面持续组跨轮快照", "横截面终端持续组投影",
+        )
+        _origin = origin if origin in _cs_origins else "终端面板最近一次打印的原文"
         head = [
-            f"以下是终端面板最近一次打印的原文（{panel.date} {panel.time}），共 "
+            f"以下是{_origin}（{panel.date} {panel.time}），共 "
             f"{panel.total} 只，分 {len(panel.regions)} 个区。",
             "**各区口径互不相同，不要跨区排名** —— 它们本就是并列的独立观察段。",
             "",

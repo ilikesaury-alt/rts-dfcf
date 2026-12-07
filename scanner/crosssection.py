@@ -93,9 +93,9 @@
 （`_section()`）仍可用但不进主展示。新进组压成一行摘要（无逐行）。
 三条边界不变：零新增请求、不给结论、不改落库口径。
 
-**展示涨幅闸（2026-11-23，同日 10→12%）**：`percent > CS_DISPLAY_MAX_PERCENT`（默认 12%）
-的票不占展示位；与资金闸同款 —— 只过滤展示，不改信号/落库/排序，缺值 fail-open。
-阈值与 `CS_POS_HIGH`（≥12% 判「高位」）对齐，否则「高位加速」节永远为空。
+**展示涨幅闸（2026-11-30 起默认 5%）**：`percent > CS_DISPLAY_MAX_PERCENT` 的票
+不占展示位；与资金闸同款 —— 只过滤展示，不改信号/落库/排序，缺值 fail-open。
+`CS_POS_HIGH`（≥12% 判「高位」）仍作画像分档；5% 上限使「高位加速」节恒空，是有意取舍。
 
 **展示资金闸（2026-11-20，11-24 下调至 300 万）**：`main_net <= CS_DISPLAY_MIN_MAIN_NET`
 （默认 300 万，严格大于才放行）的票不进终端/面板两组，避免资金不足的票占掉展示位；
@@ -971,7 +971,7 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
                     # 只进展示/闸，不落库（离线可由落库行按 (date,round_seq) 分组复算）。
                     "mkt_median": mkt_median,
                     "mkt_breadth": mkt_breadth,
-                    # 本轮时刻（HHMMSS）：优选池用它给「首次满足」定位入场时刻。
+                    # 本轮时刻（HHMMSS）：供面板/AI 素材定位当轮（优选池每轮现算，无冻结入场时刻）。
                     "round_seq": round_seq,
                 }
             )
@@ -1162,7 +1162,7 @@ def format_terminal_block() -> str:
     def _row(i: int, s: Mapping[str, Any]) -> str:
         # 行 = 代码 名称 现价 涨幅 | 画像串（数字列已撤出终端，仍落库供回看）。
         # 画像由 `profile_text` 单源拼 —— 前端/素材不重拼。
-        # 优选池的行是**首次满足时**的冻结快照 ⇒ 现价/涨幅是入场时刻的值，不是最新值。
+        # 优选池每轮从当轮 signals 现算，行内是**当轮**值，不是冻结快照。
         return f"  {i}. {s['symbol']} {s['name']} {s['price']:.2f} {s['percent']:+.2f}% | {profile_text(s)}"
 
     # 组标题/档位行是**普通续行**：不以 `◆`/`—` 起头（那会污染 `ai_digest/panel.py` 切块），

@@ -306,6 +306,7 @@ scanner/
     rerank.py               # Phase 2 证据的可复现载体（无 CLI 入口）
     panel.py                # 股票池.md 面板原文 → 结构化两区行（research 默认输入）
     archive.py              # 报告按日归档（纯文本、不回灌；--no-archive 关）
+    cs_source.py            # 横截面→AI 素材：单轮快照/跨轮持续组/终端持续组∩顶部（crosssection/cs-persist/cs-terminal）
   pipeline/                 # 主扫描通路阶段纯函数（改前必读包 docstring）
     pool.py / features.py / buckets.py / scoring.py / tactics.py
   db/
