@@ -350,6 +350,8 @@ n=30 起才标 drift；本脚本只提供复核证据，改先验仍需按 AGENT
 |---|---|
 | `scripts/pick_ledger.py` | **今日优选每日对账单**：每天最后一轮(14:57)推哪 3 只→买入价→当日/次日真实收益，写 `logs/pick_ledger.csv` 供周复盘；⚠ 与"全天每轮回放+1.47%"口径不同（每轮买入实盘做不到） |
 | `scripts/pick_timing_probe.py` | **买入时点探针**：同一批规则在不同时点(10:30~14:57)买入的当日/次日收益，回答"哪个时点买才有用"（15天回放：越早越好、次日卖全亏） |
+| `scripts/mainboard_intraday.py` | **主线 v1 池选 · 日内口径实测**（信号时刻买→当日收盘；买入价由「前收盘×(1+信号涨幅)」反推，因 `recommendations` 无 price 字段）；含类别分组 + 大盘基准，**只报数不给结论** |
+| `scripts/rejection_attribution.py` | **榜外拒绝原因归因**：每条 `reason_code` 挡掉的票次日表现分布（只报数，不含"该收紧/该放宽"） |
 | `scripts/cs_pick_replay.py` | 横截面「今日优选池」准入判据回放（只读；`--date D` 看单日池成员 · `--min-seen` `--max-pct` `--top-n` 换阈值试算） |
 | `scripts/profit_ledger.py` | 收益账本：按某规则买入实际拿到多少（扣真实成本） |
 | `scripts/ann_event_backtest.py` | 公告事件的历史样本外检验（v1 主线 / 榜外段可切换 · 关键词表 2026-11-11 扩充 · 配对 bootstrap + 逐日符号检验 + jackknife） |

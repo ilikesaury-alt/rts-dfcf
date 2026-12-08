@@ -38,6 +38,7 @@ python scripts/offboard_nextday.py [--days N] [--tier T2] [--json]
 python scripts/offboard_nextday.py --repair-next-day [--apply]   # 修历史错标签，默认 dry-run
 python scripts/shadow_feature_backtest.py [--no-fetch]   # B 段新数据源的回溯样本外检验
 python scripts/buy_priority_report.py    # 盘中买入优先级反馈报告（独立脚本·只读库·~8s）
+# 证据集入口 docs/EVIDENCE.md（实测数字总表·七条可复现命令）——改动后重跑更新
 # 旧样本外验证门 / 概率校准 / P&L 回测已归档 legacy/，不进主程序命令（见 legacy/README.md）。
 
 # AI 分析（手动触发，不轮询，不挂主循环）
