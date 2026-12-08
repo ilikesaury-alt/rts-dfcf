@@ -95,6 +95,8 @@ _CROSSSECTION_REGION_RE = re.compile(r"^\s*≡\s*横截面异动(?:\s|$)(.*)$")
 #: 尾段「近K轮新增」「重进M次」均可选（缺值/低于阈值时画像不追加），旧四段行仍须解析。
 #: 2026-12-03：画像新增**相对强度**段（`领涨+2.3%`/`同步`/`逆势-4.1%`），位置在
 #: 「持续N轮」之后、「动向」之前 —— 该段**可缺**（`mkt_median` 缺失时省略）。
+#: 2026-12-08：画像新增**跨日活跃**段（`活跃3天`），位置在「持续N轮」之后、
+#: 「相对强度」之前 —— 同样**可缺**（跨日历史不足窗口时省略）。
 _CROSSSECTION_ROW_RE = re.compile(
     r"^\s{1,6}(?P<idx>\d{1,3})\.\s+"
     r"(?P<symbol>[A-Z]{2}\d{6})\s+"
@@ -102,6 +104,8 @@ _CROSSSECTION_ROW_RE = re.compile(
     r"(?P<price>[\d.]+)\s+"
     r"(?P<percent>[+-]?[\d.]+)%\s*\|\s*"
     r"(?P<pos>[^·|\s]+)·持续(?P<persist>\d+)轮"
+    # 跨日活跃段（2026-12-08）：`活跃3天`。词表唯一（带「天」），不会与动向/资金词冲突。
+    r"(?:·(?P<act>活跃\d+天))?"
     # 相对强度段：**必须带符号+数字**（`领涨+2.3%`/`逆势-4.1%`）或是精确的 `同步`。
     # 动向词表（量价齐升/稳步走强/反复放量/放量滞涨/一致回落/动向不明）皆不含
     # 符号数字、也不等于「同步」⇒ 可选段不会把「动向」误读成「相对强度」
@@ -385,7 +389,10 @@ def parse_panel_text(text: str) -> PanelSnapshot | None:
                     "位置": g["pos"],
                     "动向": g["motion"],
                     "资金": g["flow"],
-                    "画像": f"{g['pos']}·持续{g['persist']}轮·{g['motion']}·{g['flow']}"
+                    "活跃": g["act"] or "",
+                    "画像": f"{g['pos']}·持续{g['persist']}轮"
+                    + (f"·{g['act']}" if g["act"] else "")
+                    + f"·{g['motion']}·{g['flow']}"
                     + (f"·近{g['delta_rounds']}轮{g['delta']}" if g["delta"] else "")
                     + (f"·重进{g['reentries']}次" if g["reentries"] and int(g["reentries"]) > 0 else ""),
                 }

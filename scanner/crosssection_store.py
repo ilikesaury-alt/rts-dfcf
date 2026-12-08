@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from collections import defaultdict
 from datetime import date, datetime
 from typing import Any
 
@@ -29,13 +30,16 @@ def _persist(conn: sqlite3.Connection, date: str, round_seq: int, signals: list[
     **整日全部轮次** —— persist 可离线从行数派生，次日标签可回填（m028）。
     `main_net` 同批落库（m028）：画像「主力资金」段的离线回放依据
     （占额的分母 `amount` 未落库 ⇒ 占比只做实时展示，不回放）。
+    `act_days_10` 同批落库（m030）：跨日活跃维度的**当日取值**快照 ——
+    离线回放按 (date,symbol) 复算跨日活跃时用它对账（跨日事实随窗口滚动变化，
+    落库的是「信号当时看到的窗口值」，不是可以事后重算的确定量）。
     """
     updated = now.isoformat()
     conn.executemany(
         "INSERT OR REPLACE INTO crosssection_signal("
         "date, round_seq, symbol, name, price, percent, speed_1, speed_3, speed_5, "
-        "amount_surge, vol_ratio, pct_rank, main_net, updated_at) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "amount_surge, vol_ratio, pct_rank, main_net, act_days_10, updated_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         [
             (
                 date,
@@ -51,6 +55,7 @@ def _persist(conn: sqlite3.Connection, date: str, round_seq: int, signals: list[
                 s["vol_ratio"],
                 s["pct_rank"],
                 s.get("main_net"),
+                s.get("act_days_10"),
                 updated,
             )
             for s in signals
@@ -179,6 +184,51 @@ def backfill_next_day(conn: sqlite3.Connection, adapter: Any, signal_date: str |
             logger.warning("横截面次日标签提交失败: %s", e)
     return filled
 
+def _hydrate_act_history(
+    conn: sqlite3.Connection, today: str, window_days: int
+) -> tuple[dict[str, set[str]], list[str], bool]:
+    """恢复「近 N 个交易日在本层 p95+ 出现的天数」所需的跨日事实（重启/跨日首轮）。
+
+    口径（阈值单源 `config_crosssection.CS_ACT_WINDOW_DAYS`）：
+      · 窗口 = **today 之前**最近 N 个「**本层有信号的交易日**」（日期取自落库表，
+        不是全市场交易日历 —— 本层没跑过的日子不算数，与离线复算同源）；
+      · 计数 = 该票在窗口内出现过的**不同日期数**（不含当日：当日出现是今天的事，
+        不是「近日」）；
+      · **满窗才算判据可判**（返回第三项 True）。不满窗 ⇒ 判据不适用，调用方
+        fail-open 放行（不静默清空优选池），并在口径说明里写明「跨日历史不足」。
+
+    fail-open：表缺失/查询失败 ⇒ `({}, [], False)`（退化成「不启用该判据」，
+    绝不阻断 observe，也绝不把「取不到」当成「0 天活跃」）。
+    """
+    try:
+        dates = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT date FROM crosssection_signal WHERE date < ? ORDER BY date DESC LIMIT ?",
+                (today, window_days),
+            ).fetchall()
+        ]
+    except EXTERNAL_FAILURES as e:
+        logger.warning("横截面跨日活跃窗口查询失败（本轮不启用该判据）: %s: %s", type(e).__name__, e)
+        return {}, [], False
+    if len(dates) < window_days:
+        # 跨日历史不足 ⇒ 判据不适用（不是「0 天活跃」）
+        return {}, dates, False
+    placeholders = ",".join("?" * len(dates))
+    try:
+        rows = conn.execute(
+            f"SELECT DISTINCT date, symbol FROM crosssection_signal WHERE date IN ({placeholders})",  # noqa: S608 - 占位符拼装
+            dates,
+        ).fetchall()
+    except EXTERNAL_FAILURES as e:
+        logger.warning("横截面跨日活跃明细查询失败（本轮不启用该判据）: %s: %s", type(e).__name__, e)
+        return {}, [], False
+    by_symbol: dict[str, set[str]] = defaultdict(set)
+    for d, sym in rows:
+        by_symbol[str(sym)].add(str(d))
+    return dict(by_symbol), dates, True
+
+
 def _hydrate_persist(conn: sqlite3.Connection, date: str) -> dict[str, int]:
     """从当日的 `crosssection_signal` 行**恢复 persist 计数**（重启/跨日首轮）。
 
@@ -205,7 +255,7 @@ def _load_rows(conn: sqlite3.Connection, date: str) -> list[sqlite3.Row]:
     conn.row_factory = sqlite3.Row
     return conn.execute(
         "SELECT date, round_seq, symbol, name, price, percent, speed_1, speed_3, speed_5, "
-        "amount_surge, vol_ratio, pct_rank, updated_at "
+        "amount_surge, vol_ratio, pct_rank, act_days_10, updated_at "
         "FROM crosssection_signal WHERE date=? ORDER BY round_seq DESC, pct_rank DESC",
         (date,),
     ).fetchall()

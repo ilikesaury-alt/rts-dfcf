@@ -644,6 +644,82 @@ class TestPersistCounter:
         assert reentries["SZ300999"] == 1
 
 
+class TestActDays:
+    """**跨日活跃维度** `act_days_10`（2026-12-08 用户决策：「最近几日活跃有辨识度」）。
+
+    口径：近 CS_ACT_WINDOW_DAYS 个「本层有信号的交易日」里，该票进过 p95+ 的天数，
+    **不含当日**（当日出现是今天的事，不是「近日」）。
+    """
+
+    @staticmethod
+    def _seed(conn, pairs):
+        conn.executemany(
+            "INSERT OR REPLACE INTO crosssection_signal"
+            "(date, round_seq, symbol, name, price, percent, pct_rank, updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            [(d, 100000 + i, sym, "t", 10.0, 1.0, 0.99, d) for i, (d, sym) in enumerate(pairs)],
+        )
+        conn.commit()
+
+    def test_counts_distinct_prior_days_and_excludes_today(self, db):
+        days = [f"2026-11-{d:02d}" for d in range(1, 13)]  # 12 个交易日
+        today = days[-1]
+        pairs = [(d, "D") for d in days[:10]]  # 铺满 10 个窗口交易日
+        # A 在窗口内出现 3 天（其中一天出现两次也只算一天）；B 出现 1 天；C 只在今天出现
+        pairs += [
+            (days[0], "A"),
+            (days[1], "A"),
+            (days[1], "A"),  # 同日两次 ⇒ 只算一天
+            (days[3], "A"),
+            (days[5], "B"),
+            (today, "C"),
+        ]
+        self._seed(db, pairs)
+        by_sym, window, ready = cs_store._hydrate_act_history(db, today, 10)
+        assert ready is True
+        assert set(window) == set(days[:10]), "窗口 = 今天之前最近 10 个有信号的交易日"
+        assert len(by_sym["A"]) == 3, "同一天多次出现只算一天"
+        assert len(by_sym["B"]) == 1
+        assert "C" not in by_sym, "当日出现不计入「近日」"
+
+    def test_window_short_history_is_not_applicable(self, db):
+        """跨日历史不足窗口 ⇒ 判据**不适用**（不是「0 天活跃」）。
+
+        返回第三项 False ⇒ 上层 fail-open 放行，不静默清空优选池。
+        """
+        self._seed(db, [("2026-11-30", "A"), ("2026-12-01", "A")])
+        by_sym, window, ready = cs_store._hydrate_act_history(db, "2026-12-02", 10)
+        assert ready is False
+        assert len(window) == 2
+
+    def test_db_failure_is_fail_open(self, db):
+        """查询失败 ⇒ 判据不适用（不阻断 observe），绝不能当成「0 天」。"""
+        db.execute("DROP TABLE crosssection_signal")
+        by_sym, window, ready = cs_store._hydrate_act_history(db, "2026-12-02", 10)
+        assert ready is False
+        assert by_sym == {}
+
+    def test_signal_carries_act_days(self, monkeypatch, db):
+        """信号带 `act_days_10`（画像与准入都要它）。"""
+        feed = _Feed()
+        _install_feed(monkeypatch, feed)
+        _run_rounds(monkeypatch, db, feed, 7)
+        sigs = cs._state["last_signals"]
+        assert sigs, "预热后应有信号"
+        assert all("act_days_10" in s for s in sigs)
+        # 本层历史不足 10 个交易日 ⇒ 判据不适用 ⇒ None（不是 0）
+        assert all(s["act_days_10"] is None for s in sigs)
+
+    def test_profile_shows_act_segment(self):
+        """画像多一段「活跃N天」（缺值整段省略，不写「0 天」）。"""
+        base = {"percent": 4.2, "consistency": "全正", "volume_price": "配合", "persist": 70,
+                "main_net": 4.213e7}
+        assert "活跃" not in cs_view.profile_text(base)
+        assert "活跃" not in cs_view.profile_text({**base, "act_days_10": None})
+        assert cs_view.profile_text({**base, "act_days_10": 4}).startswith("启动·持续70轮·活跃4天")
+        assert "活跃0天" in cs_view.profile_text({**base, "act_days_10": 0})
+
+
 class TestTerminalBlockShowsJudgement:
     """`≡` 段直接展示层内判据，但**不再重印常量图例**（2026-12-03 精简）。
 

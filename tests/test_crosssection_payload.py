@@ -167,7 +167,7 @@ def test_snapshot_payload_includes_pick_group_without_touching_current_groups(mo
         "symbol": "SZ300999", "name": "优选", "price": 10.0, "percent": 4.0,
         "vol_ratio": 1.0, "pct_rank": 0.99, "main_net": 8e6, "amount": 1e8,
         "mkt_median": 2.0, "consistency": "全正", "volume_price": "配合",
-        "persist": 40, "first_seq": 100000,
+        "persist": 70, "first_seq": 100000, "act_days_10": 4,
     }
     # 新口径：优选组每轮从当轮 signals 现算（不再有 pick_features 状态）
     monkeypatch.setitem(crosssection._state, "last_signals", [pick])
@@ -194,7 +194,7 @@ def test_terminal_block_prints_pick_group(monkeypatch):
         "symbol": "SZ300999", "name": "优选", "price": 10.0, "percent": 4.0,
         "vol_ratio": 1.0, "pct_rank": 0.99, "main_net": 8e6, "amount": 1e8,
         "mkt_median": 2.0, "consistency": "全正", "volume_price": "配合",
-        "persist": 40, "first_seq": 100000,
+        "persist": 70, "first_seq": 100000, "act_days_10": 4,
     }
     current = {
         "symbol": "SZ300001", "name": "逐轮", "price": 10.0, "percent": 1.0,
@@ -230,7 +230,7 @@ def test_pick_group_hidden_when_disabled(monkeypatch):
         "symbol": "SZ300999", "name": "优选", "price": 10.0, "percent": 4.0,
         "vol_ratio": 1.0, "pct_rank": 0.99, "main_net": 8e6, "amount": 1e8,
         "mkt_median": 2.0, "consistency": "全正", "volume_price": "配合",
-        "persist": 40, "first_seq": 100000,
+        "persist": 70, "first_seq": 100000, "act_days_10": 4,
     }
     monkeypatch.setattr(crosssection, "CS_PICK_ENABLED", False)
     monkeypatch.setitem(crosssection._state, "last_signals", [pick])
@@ -334,7 +334,7 @@ def test_terminal_block_survives_panel_parse(monkeypatch):
         "symbol": "SZ300999", "name": "优选", "price": 10.0, "percent": 4.0,
         "vol_ratio": 1.0, "pct_rank": 0.99, "main_net": 8e6, "amount": 1e8,
         "mkt_median": 2.0, "consistency": "全正", "volume_price": "配合",
-        "persist": 40, "first_seq": 100000,
+        "persist": 70, "first_seq": 100000, "act_days_10": 4,
     }
     steady = {
         "symbol": "SZ300001", "name": "逐轮", "price": 10.0, "percent": 1.0,

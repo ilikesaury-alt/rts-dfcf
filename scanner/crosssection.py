@@ -126,6 +126,7 @@ from typing import Any, Mapping
 from scanner import market_extra
 from scanner.config import (
     BEIJING_TZ,
+    CS_ACT_WINDOW_DAYS,
     CS_AMOUNT_SURGE_WEIGHT,
     CS_BUFFER_ROUNDS,
     CS_DISPLAY_MAX_PERCENT,
@@ -162,6 +163,7 @@ from scanner.crosssection_daily import (
     select_pick,
 )
 from scanner.crosssection_store import (  # noqa: F401 - 保留 crosssection 兼容导入面
+    _hydrate_act_history,
     _hydrate_persist,
     _load_rows,
     _persist,
@@ -220,6 +222,15 @@ _state: dict[str, Any] = {
     "last_signals": [],
     # 当日各票「出现过信号」的轮次数（层内持续性，2026-11-16）。跨日清零。
     "persist": {},
+    # 跨日活跃度（2026-12-08）：`act_dates` = 票 → **窗口内**出现过的日期集合
+    # （集合里只有窗口内的日期 ⇒ 计数 = len(集合)）；
+    # `act_window` = today 之前最近 CS_ACT_WINDOW_DAYS 个「本层有信号的交易日」；
+    # `act_ready` = 窗口是否满窗（不满 ⇒ 判据不适用，fail-open 放行）。
+    # 跨日事实的**唯一真相是落库表**（`crosssection_signal` 按天保留 CS_KEEP_DAYS 天）
+    # ⇒ 每日跨日首轮重新从库里恢复，不持增量状态（重启/隔夜都不丢口径）。
+    "act_dates": {},
+    "act_window": [],
+    "act_ready": False,
     # 个股「重进持续组」计数：离开展示持续组后再次进入 +1（2026-12-02）。
     # seen=当日曾进过持续组，prev=上一轮持续组；两者只用于区分「首次进入」与「回锅」。
     "reentries": {},
@@ -801,8 +812,22 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
             _state["last_signals"] = []
             _state["persist"] = _hydrate_persist(conn, today)
             _state["reentries"], _state["seen_persist"], _state["prev_persist"] = _hydrate_reentry_state(conn, today)
-            # 优选池**无需恢复**：它每轮由当轮 signals 现算（判据只用 persist/percent，
-            # 两者已由 `_hydrate_persist` 从库回填）⇒ 重启不丢口径，也不再持内存状态。
+            # 跨日活跃度（2026-12-08）：窗口 = today 之前最近 CS_ACT_WINDOW_DAYS 个
+            # 「本层有信号的交易日」；满窗才算判据可判，不满 ⇒ fail-open 放行
+            # （不静默把「历史不足」读成「0 天活跃」，也不静默清空优选池）。
+            act_dates, act_window, act_ready = _hydrate_act_history(conn, today, CS_ACT_WINDOW_DAYS)
+            _state["act_dates"] = act_dates
+            _state["act_window"] = act_window
+            _state["act_ready"] = act_ready
+            if not act_ready:
+                logger.info(
+                    "横截面跨日活跃窗口不足 %d 个交易日（本轮不启用该判据）：已有 %d 天",
+                    CS_ACT_WINDOW_DAYS,
+                    len(act_window),
+                )
+            # 优选池**无需恢复**：它每轮由当轮 signals 现算（判据只用 persist/percent/
+            # 跨日活跃天数，前两者已由 `_hydrate_persist` 从库回填、后者由上面算出）
+            # ⇒ 重启不丢口径，也不再持内存状态。
 
     board = _board_map(board_items)
     if board:
@@ -915,6 +940,9 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
         # 先累计本轮各票的持续性（在过滤前计数：只要本轮进了 p95+ 就算一次出现）。
         with _lock:
             persist_counts = _state["persist"]
+            # 跨日活跃天数（2026-12-08）：窗口内该票出现过的**日期数**。
+            # 窗口不满（跨日历史不足）⇒ None = 判据不适用（调用方 fail-open 放行）。
+            act_map: dict[str, set[str]] | None = _state["act_dates"] if _state["act_ready"] else None
         for sym in cur_round:
             if pcts[sym] >= CS_P95:
                 persist_counts[sym] = persist_counts.get(sym, 0) + 1
@@ -967,6 +995,9 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
                     "consistency": _consistency(speeds1.get(sym), speeds3.get(sym), speeds5.get(sym)),
                     "volume_price": _volume_price(surges.get(sym), speeds1.get(sym)),
                     "persist": persist_counts.get(sym, 1),
+                    # 跨日活跃天数（近 CS_ACT_WINDOW_DAYS 个交易日在 p95+ 出现的天数）。
+                    # None = 判据不适用（跨日历史不足窗口）⇒ 调用方 fail-open 放行。
+                    "act_days_10": (len(act_map.get(sym, ())) if act_map is not None else None),
                     # 当轮 p95+ 榜外票涨幅中位（相对强度基准）+ 上涨家数占比。
                     # 只进展示/闸，不落库（离线可由落库行按 (date,round_seq) 分组复算）。
                     "mkt_median": mkt_median,

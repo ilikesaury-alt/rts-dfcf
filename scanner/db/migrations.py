@@ -786,6 +786,54 @@ def _check_crosssection_views(conn: sqlite3.Connection) -> bool:
     return _has_view(conn, "v_cs_intraday") and _has_view(conn, "v_cs_labeled")
 
 
+def _check_crosssection_act_days(conn: sqlite3.Connection) -> bool:
+    """列存在 **且** 两个语义视图都已带上该列。
+
+    视图是 `CREATE VIEW IF NOT EXISTS` ⇒ 加列后必须重建；check 必须连视图一起判，
+    否则老库会「记账为已应用」却拿不到列（视图定义还是旧的）。
+    """
+    if not _has_column(conn, "crosssection_signal", "act_days_10"):
+        return False
+    for view in ("v_cs_intraday", "v_cs_labeled"):
+        try:
+            cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({view})").fetchall()}  # noqa: S608 - 常量视图名
+        except sqlite3.Error:
+            return False
+        if "act_days_10" not in cols:
+            return False
+    return True
+
+
+def _up_crosssection_act_days(conn: sqlite3.Connection) -> None:
+    """m030（2026-12-08）：横截面补**跨日活跃维度** `act_days_10`。
+
+    背景：横截面层的判据此前**全是当日盘中量**（涨速/额涌/量比/当日涨幅/当日资金/当日轮次），
+    没有「最近几日活跃有辨识度」这一维（用户 2026-12-08 明确指出这是本意）。
+    新增一列记录「信号当时看到的跨日活跃天数」，供离线回放对账。
+
+    ⚠ 语义视图（m029）必须**重建**才能带上新列（`CREATE VIEW IF NOT EXISTS` 不刷新），
+    故先 DROP 再建；视图定义与 m029 完全一致，只多一列 act_days_10。
+    ⚠ `act_days_10` 是**当日取值快照**：跨日窗口随日期滚动，落库存的是「信号当时
+    看到的窗口值」，不是可事后重算的确定量（离线按 (date,symbol) 重算会得到同口径值，
+    但窗口边界不同可能有 ±1 天差 —— 对账用，不当唯一真相）。
+    """
+    conn.execute("ALTER TABLE crosssection_signal ADD COLUMN act_days_10 INTEGER")
+    conn.execute("DROP VIEW IF EXISTS v_cs_intraday")
+    conn.execute("DROP VIEW IF EXISTS v_cs_labeled")
+    conn.execute(
+        "CREATE VIEW v_cs_intraday AS "
+        "SELECT date, round_seq, symbol, name, price, percent, speed_1, speed_3, speed_5, "
+        "amount_surge, vol_ratio, pct_rank, main_net, act_days_10, updated_at "
+        "FROM crosssection_signal"
+    )
+    conn.execute(
+        "CREATE VIEW v_cs_labeled AS "
+        "SELECT date, round_seq, symbol, name, price, percent, speed_1, speed_3, speed_5, "
+        "amount_surge, vol_ratio, pct_rank, main_net, act_days_10, updated_at, next_day_pct "
+        "FROM crosssection_signal WHERE next_day_pct IS NOT NULL"
+    )
+
+
 # ── 迁移总表（顺序即执行顺序；只在末尾追加）──
 MIGRATIONS: list[Migration] = [
     add_column(
@@ -970,6 +1018,12 @@ MIGRATIONS: list[Migration] = [
         desc="横截面语义视图隔离：v_cs_intraday（盘中事实·无标签）/ v_cs_labeled（回测·仅已回填）",
         check=_check_crosssection_views,
         up=_up_crosssection_views,
+    ),
+    Migration(
+        id="m030_crosssection_act_days",
+        desc="crosssection_signal 补跨日活跃维度 act_days_10（近 N 交易日在 p95+ 出现的天数）+ 重建语义视图",
+        check=_check_crosssection_act_days,
+        up=_up_crosssection_act_days,
     ),
 ]
 

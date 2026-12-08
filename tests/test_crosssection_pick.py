@@ -1,12 +1,15 @@
-"""「今日优选」每轮实时选股的展示层守卫（2026-12-04 用户重定义）。
+"""「今日优选」每轮实时选股的展示层守卫（2026-12-04 用户重定义；2026-12-08 加跨日活跃带）。
 
 用户原话：「横切面异动每轮数据刷新，它有脉冲特点，我担心买入后回落，所以很多时候
 就犹豫不决。今日优选：每轮扫描今日进入横切面的所有数据，找出其中最值得**此时**
 买入的票。」
 
-本组守的是**日内口径**（此刻买入 → 收盘），不是次日 hit。纪律：
+⚠ 口径（2026-12-08 用户澄清）：用户真实操作是「当日买入 + 次日卖」，次日冲高
+不可判定 ⇒ 用「**盘中入场 → 今日收盘**」代理。本组守的就是这个**日内口径**，
+不是次日 hit。纪律：
 - 只读盘中字段，不读 `next_day_pct`；不写库、不进飞书主卡片、不改回测口径；
-- 准入 = 稳档（在榜轮数≥30 ∧ 涨幅<8% ∧ 主力净额≥-1000万），排序 = 在榜轮数降序；
+- 准入 = 稳档（在榜轮数≥60 ∧ 涨幅<8% ∧ 近期活跃3~6天 ∧ 主力净额≥-1000万），
+  排序 = 在榜轮数降序；
 - **只出稳档、不足不硬凑**（回退档实测均值为负 ⇒ 稀释名单）。
 
 实测依据见 `scanner/config_crosssection.py` 的 CS_PICK_* 注释。
@@ -19,6 +22,9 @@ import sqlite3
 import pytest
 
 from scanner.config import (
+    CS_ACT_WINDOW_DAYS,
+    CS_PICK_ACT_MAX,
+    CS_PICK_ACT_MIN,
     CS_PICK_ENABLED,
     CS_PICK_MAX_N,
     CS_PICK_MAX_PCT,
@@ -49,7 +55,7 @@ def db():
     conn.close()
 
 
-def _sig(symbol="SZ300001", *, percent=5.0, persist=40, seq=100000):
+def _sig(symbol="SZ300001", *, percent=5.0, persist=70, seq=100000, act_days=4):
     """构造一条「当轮在榜信号」（字段与 `crosssection.observe` 产出的同形）。"""
     return {
         "symbol": symbol,
@@ -66,6 +72,7 @@ def _sig(symbol="SZ300001", *, percent=5.0, persist=40, seq=100000):
         "speed_5": 0.9,
         "amount_surge": 1.2,
         "main_net": 5e6,
+        "act_days_10": act_days,
     }
 
 
@@ -73,10 +80,15 @@ class TestConfigSingleSource:
     def test_thresholds_are_the_agreed_values(self):
         # 2026-12-07 用户决策改为默认展示（RTS_CS_PICK=0 可关闭）
         assert CS_PICK_ENABLED is True
-        assert CS_PICK_MIN_SEEN == 30
+        # 2026-12-08：在榜门槛 30 → 60（用户口径「盘中入场→今日收盘」实测，单项收益最大）
+        assert CS_PICK_MIN_SEEN == 60
         assert CS_PICK_MAX_PCT == 8.0
         assert CS_PICK_MAX_N == 3
         assert CS_PICK_MIN_MAIN_NET == -1e7
+        # 跨日活跃（近 N 个交易日在 p95+ 出现的天数）：**排除型**闸
+        assert CS_ACT_WINDOW_DAYS == 10
+        assert CS_PICK_ACT_MIN == 0  # 不设下界：「没出现过的新面孔」反而是好票
+        assert CS_PICK_ACT_MAX == 6  # 挡「天天异动」（反复异动 = 已透支）
 
     def test_retired_constants_are_gone(self):
         """旧口径（相对强度/量比/11:30 定格）已下线，勿复活。"""
@@ -87,13 +99,13 @@ class TestConfigSingleSource:
 
 
 class TestAdmission:
-    """准入 = 稳档：在榜轮数够 ∧ 涨幅不追高。"""
+    """准入 = 稳档：在榜轮数够 ∧ 涨幅不追高 ∧ 非天天异动。"""
 
     def test_qualified(self):
-        assert is_pick_candidate(_sig(percent=5.0, persist=40)) is True
+        assert is_pick_candidate(_sig(percent=5.0, persist=70)) is True
 
     def test_boundary_seen(self):
-        # 阈值是「≥」，正好 30 轮必须放行
+        # 阈值是「≥」，正好 60 轮必须放行
         assert is_pick_candidate(_sig(persist=CS_PICK_MIN_SEEN)) is True
         assert is_pick_candidate(_sig(persist=CS_PICK_MIN_SEEN - 1)) is False
 
@@ -128,14 +140,47 @@ class TestAdmission:
         assert is_pick_candidate({**_sig(), "persist": None}) is False
 
 
+class TestActGate:
+    """**跨日活跃闸**（2026-12-08）：排除「天天异动」（`act_days_10` ≤ 6）。
+
+    ⚠ 只设上界：实测「没出现过的新面孔」（≤2 天）日内反而最好（+1.39%/回落 38.8%），
+    硬筛「必须活跃过」方向是反的（见 `config_crosssection.CS_PICK_ACT_MIN` 注释）。
+    """
+
+    def test_upper_bound_is_inclusive(self):
+        assert is_pick_candidate(_sig(act_days=CS_PICK_ACT_MAX)) is True
+        assert is_pick_candidate(_sig(act_days=CS_PICK_ACT_MAX + 1)) is False
+
+    def test_no_lower_bound(self):
+        """不设下界：0 天（从没在本层异动过）照常放行。"""
+        assert is_pick_candidate(_sig(act_days=0)) is True
+        assert is_pick_candidate(_sig(act_days=2)) is True
+
+    def test_always_active_is_rejected(self):
+        """天天异动（≥7 天）= 反复异动 = 已被反复炒作 ⇒ 挡掉（两套口径一致）。"""
+        assert is_pick_candidate(_sig(act_days=7)) is False
+        assert is_pick_candidate(_sig(act_days=8)) is False
+
+    def test_missing_act_fails_open(self):
+        """`act_days_10` 缺失 = **判据不适用**（跨日历史不足窗口）⇒ 放行。
+
+        与 `persist`/`percent` 缺失 ⇒ 不进稳档**故意不同**：那两条是「这只票判不了」，
+        这里是「整层都算不出」（判据不适用），不能因此静默清空优选池。
+        """
+        s = _sig()
+        s.pop("act_days_10")
+        assert is_pick_candidate(s) is True
+        assert is_pick_candidate({**_sig(), "act_days_10": None}) is True
+
+
 class TestOrdering:
     """排序 = 在榜轮数降序（稳的在前）。"""
 
     def test_sorted_by_persist_desc(self):
         sigs = [
-            _sig("SZ300001", persist=35),
+            _sig("SZ300001", persist=65),
             _sig("SZ300002", persist=120),
-            _sig("SZ300003", persist=60),
+            _sig("SZ300003", persist=90),
         ]
         rows = select_pick(sigs)
         assert [r["symbol"] for r in rows] == ["SZ300002", "SZ300003", "SZ300001"]
@@ -144,13 +189,13 @@ class TestOrdering:
         """明确不按涨幅排（实测池内「涨幅降序」弱于「在榜轮数降序」）。"""
         sigs = [
             _sig("SZ300001", persist=100, percent=1.0),
-            _sig("SZ300002", persist=40, percent=7.0),
+            _sig("SZ300002", persist=65, percent=7.0),
         ]
         rows = select_pick(sigs)
         assert rows[0]["symbol"] == "SZ300001", "在榜久但涨幅小的必须排前面"
 
     def test_tie_broken_by_symbol_for_stability(self):
-        sigs = [_sig("SZ300009", persist=50), _sig("SZ300001", persist=50)]
+        sigs = [_sig("SZ300009", persist=70), _sig("SZ300001", persist=70)]
         rows = select_pick(sigs)
         assert [r["symbol"] for r in rows] == ["SZ300001", "SZ300009"]
 
@@ -159,7 +204,7 @@ class TestNoPadding:
     """不足 3 只时**如实少给**，不硬凑（回退档实测均值为负）。"""
 
     def test_returns_fewer_when_pool_small(self):
-        rows = select_pick([_sig("SZ300001", persist=40)])
+        rows = select_pick([_sig("SZ300001", persist=70)])
         assert len(rows) == 1
 
     def test_returns_empty_when_early(self):
@@ -168,7 +213,7 @@ class TestNoPadding:
 
     def test_fallback_is_opt_in_and_marks_tier(self):
         """`allow_fallback=True` 仅供回放对照，且必须如实标档位。"""
-        sigs = [_sig("SZ300001", persist=40), _sig("SZ300002", persist=40, percent=12.0)]
+        sigs = [_sig("SZ300001", persist=70), _sig("SZ300002", persist=70, percent=12.0)]
         assert len(select_pick(sigs)) == 1, "默认只出稳档"
         rows = select_pick(sigs, allow_fallback=True)
         assert len(rows) == 2
@@ -180,7 +225,7 @@ class TestNoPadding:
         assert all(t != "弱" for _, t in [(t[0], t[0]) for t in PICK_TIERS[:1]])
 
     def test_max_n_cap(self):
-        sigs = [_sig(f"SZ30000{i}", persist=40) for i in range(9)]
+        sigs = [_sig(f"SZ30000{i}", persist=70) for i in range(9)]
         assert len(select_pick(sigs)) == CS_PICK_MAX_N
         assert len(select_pick(sigs, top_n=2)) == 2
 

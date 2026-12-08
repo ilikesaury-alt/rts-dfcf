@@ -39,6 +39,9 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 from scanner.config import (  # noqa: E402
+    CS_ACT_WINDOW_DAYS,
+    CS_PICK_ACT_MAX,
+    CS_PICK_ACT_MIN,
     CS_PICK_MAX_N,
     CS_PICK_MAX_PCT,
     CS_PICK_MIN_MAIN_NET,
@@ -70,6 +73,36 @@ def load_close(conn: sqlite3.Connection) -> dict[tuple[str, str], float]:
     return {(str(r[1]), str(r[0])): float(r[2]) for r in rows}
 
 
+def load_act_days(conn: sqlite3.Connection, window_days: int = CS_ACT_WINDOW_DAYS) -> dict[tuple[str, str], int | None]:
+    """(date, symbol) → 该日**之前**最近 `window_days` 个交易日内，该票在 p95+ 出现的天数。
+
+    与实盘同口径（`crosssection_store._hydrate_act_history`）：窗口 = 信号日之前的
+    `window_days` 个「**本层有信号的交易日**」（日期取自落库表，不是全市场日历），
+    **不含信号日当天**。
+
+    ⚠ 窗口**不满**（该日之前不足 window_days 个有信号的交易日）⇒ 值给 None =
+    **判据不适用**（与实盘 fail-open 放行同纪律），**不是** 0 天。
+    ⚠ 这里是**离线复算**而不是读落库的 `act_days_10` 列：后者是「信号当时看到的
+    窗口值」，跨日窗口会滚动，历史行（m030 之前）还是 NULL ⇒ 复算才能覆盖全历史。
+    两者对同一 (date,symbol) 应当一致（±1 天边界差）。
+    """
+    rows = conn.execute("SELECT DISTINCT date, symbol FROM v_cs_intraday").fetchall()
+    dates = sorted({str(r[0]) for r in rows})
+    idx = {d: i for i, d in enumerate(dates)}
+    sym_dates: dict[str, set[str]] = defaultdict(set)
+    for d, sym in rows:
+        sym_dates[str(sym)].add(str(d))
+    out: dict[tuple[str, str], int | None] = {}
+    for d, sym in rows:
+        i = idx[str(d)]
+        if i < window_days:
+            out[(str(d), str(sym))] = None  # 跨日历史不足 ⇒ 判据不适用
+            continue
+        window = set(dates[i - window_days : i])
+        out[(str(d), str(sym))] = len(sym_dates[str(sym)] & window)
+    return out
+
+
 def build_rounds(conn: sqlite3.Connection, date: str | None = None) -> list[tuple[str, int, list[dict[str, Any]]]]:
     """→ [(date, round_seq, [候选...])]，每个候选带 `persist` 与 `ret`（日内剩余收益）。"""
     sql = f"SELECT {INTRADAY_COLS} FROM v_cs_intraday"  # noqa: S608 - 固定白名单列
@@ -86,6 +119,7 @@ def build_rounds(conn: sqlite3.Connection, date: str | None = None) -> list[tupl
         if _num(r.get("price")) and _num(r.get("percent")) is not None:
             byday[str(r["date"])].append(r)
     close = load_close(conn)
+    act_days = load_act_days(conn)
 
     out: list[tuple[str, int, list[dict[str, Any]]]] = []
     for day, rs in byday.items():
@@ -123,6 +157,7 @@ def build_rounds(conn: sqlite3.Connection, date: str | None = None) -> list[tupl
                         "vol_ratio": _num(r.get("vol_ratio")),
                         "main_net": _num(r.get("main_net")),
                         "round_seq": s,
+                        "act_days": act_days.get((day, sym)),
                         "ret": (cp / px - 1) * 100,
                     }
                 )
@@ -137,10 +172,17 @@ def pick(
     max_pct: float,
     n: int,
     min_net: float | None = CS_PICK_MIN_MAIN_NET,
+    act_min: int | None = CS_PICK_ACT_MIN,
+    act_max: int | None = CS_PICK_ACT_MAX,
 ) -> list[dict]:
     """生产同款分层（与 `crosssection_daily.select_pick` 同逻辑）。
 
-    `min_net=None` 仅供对照回放关闭资金闸；生产默认用单源阈值。
+    `min_net=None` 仅供对照回放关闭资金闸；`act_min/act_max=None` 关闭跨日活跃闸；
+    生产默认用单源阈值。
+
+    ⚠ 跨日活跃闸（2026-12-08）：`act_days` 为 None = **判据不适用**（跨日历史不足
+    窗口）⇒ 放行（fail-open，与实盘同纪律）；判得了的值按带子过滤
+    （生产下界 0 = 不限，实测「没出现过的新面孔」反而最好；上界挡「天天异动」）。
     """
     # 只出稳档（不硬凑），不足时如实少给
     out: list[dict] = []
@@ -156,6 +198,7 @@ def pick(
             and (lo is None or c["persist"] >= lo)
             and (hi is None or c["percent"] < hi)
             and (min_net is None or c.get("main_net") is None or c["main_net"] >= min_net)
+            and (act_min is None or act_max is None or c.get("act_days") is None or (act_min <= c["act_days"] <= act_max))
         ]
         pool.sort(key=lambda c: (-c["persist"], c["symbol"]))
         for c in pool[: n - len(out)]:
@@ -173,7 +216,14 @@ def _stat(vals: list[float], downs: int) -> str:
 
 
 def evaluate(
-    conn: sqlite3.Connection, min_seen: int, max_pct: float, n: int, *, verbose: bool = True
+    conn: sqlite3.Connection,
+    min_seen: int,
+    max_pct: float,
+    n: int,
+    *,
+    act_min: int | None = CS_PICK_ACT_MIN,
+    act_max: int | None = CS_PICK_ACT_MAX,
+    verbose: bool = True,
 ) -> dict[str, Any]:
     """逐日 + 合计统计（日内剩余收益）。返回 dict；`verbose=True` 时同时打印。"""
     rounds = build_rounds(conn)
@@ -184,7 +234,7 @@ def evaluate(
     tier_vals: dict[str, list[float]] = defaultdict(list)
     tier_downs: dict[str, int] = defaultdict(int)
     for day, _seq, cand in rounds:
-        for c in pick(cand, min_seen, max_pct, n):
+        for c in pick(cand, min_seen, max_pct, n, act_min=act_min, act_max=act_max):
             per_day[day].append(c)
             tier_vals[c["tier"]].append(c["ret"])
             tier_downs[c["tier"]] += c["ret"] < 0
@@ -232,8 +282,9 @@ def evaluate(
         out["p_value"] = sum(1 for h in hits if h >= out["mean"]) / len(hits)
 
     if verbose:
+        act_txt = "不限" if act_min is None or act_max is None else f"活跃{act_min}~{act_max}天"
         print(
-            f"优选判据：在榜≥{min_seen}轮 ∧ 涨幅<{max_pct:g}% · 取前{n}只 · 只出稳档\n"
+            f"优选判据：在榜≥{min_seen}轮 ∧ 涨幅<{max_pct:g}% ∧ {act_txt} · 取前{n}只 · 只出稳档\n"
             f"评估目标：此刻买入 → 当日收盘（剩余收益）  |  {len(rounds)} 轮 / {len(days)} 天\n"
         )
         print(f"  {'日期':12s}{'n':>6}{'剩余均':>9}{'中位':>9}{'回落率':>8}{'10分位':>9}")
@@ -262,16 +313,27 @@ def evaluate(
     return out
 
 
-def print_day(conn: sqlite3.Connection, day: str, min_seen: int, max_pct: float, n: int) -> int:
+def print_day(
+    conn: sqlite3.Connection,
+    day: str,
+    min_seen: int,
+    max_pct: float,
+    n: int,
+    act_min: int | None = CS_PICK_ACT_MIN,
+    act_max: int | None = CS_PICK_ACT_MAX,
+) -> int:
     rounds = build_rounds(conn, date=day)
     if not rounds:
         print(f"{day} 无可评估轮次")
         return 1
-    print(f"=== {day} 逐轮建议（在榜≥{min_seen}轮 ∧ 涨幅<{max_pct:g}% · 前{n}只）===\n")
+    act_txt = "不限" if act_min is None or act_max is None else f"活跃{act_min}~{act_max}天"
+    print(f"=== {day} 逐轮建议（在榜≥{min_seen}轮 ∧ 涨幅<{max_pct:g}% ∧ {act_txt} · 前{n}只）===\n")
     seen_seq = -1
     for _day, seq, cand in rounds:
-        got = pick(cand, min_seen, max_pct, n)
-        txt = " / ".join(f"{c['name']}({c['percent']:+.2f}% 在榜{c['persist']}轮 {c['tier']})" for c in got)
+        got = pick(cand, min_seen, max_pct, n, act_min=act_min, act_max=act_max)
+        txt = " / ".join(
+            f"{c['name']}({c['percent']:+.2f}% 在榜{c['persist']}轮 活跃{c.get('act_days')}天 {c['tier']})" for c in got
+        )
         # 只在建议发生变化时打印，避免 200 行噪音
         key = tuple(c["symbol"] for c in got)
         if key == getattr(print_day, "_prev", None):
@@ -289,12 +351,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--min-seen", type=int, default=CS_PICK_MIN_SEEN, help="稳档在榜轮数下限")
     p.add_argument("--max-pct", type=float, default=CS_PICK_MAX_PCT, help="稳档涨幅上限")
     p.add_argument("--top-n", type=int, default=CS_PICK_MAX_N, help="展示只数")
+    p.add_argument("--act-min", type=int, default=CS_PICK_ACT_MIN, help="跨日活跃天数下界（-1=不限）")
+    p.add_argument("--act-max", type=int, default=CS_PICK_ACT_MAX, help="跨日活跃天数上界（-1=不限）")
     args = p.parse_args(argv)
+    act_min = None if args.act_min is not None and args.act_min < 0 else args.act_min
+    act_max = None if args.act_max is not None and args.act_max < 0 else args.act_max
     conn = get_conn()
     try:
         if args.date:
-            return print_day(conn, args.date, args.min_seen, args.max_pct, args.top_n)
-        evaluate(conn, args.min_seen, args.max_pct, args.top_n)
+            return print_day(conn, args.date, args.min_seen, args.max_pct, args.top_n, act_min, act_max)
+        evaluate(conn, args.min_seen, args.max_pct, args.top_n, act_min=act_min, act_max=act_max)
         return 0
     finally:
         conn.close()

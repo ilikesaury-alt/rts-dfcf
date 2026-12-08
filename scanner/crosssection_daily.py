@@ -7,9 +7,13 @@
 ⇒ 目标是「此刻买入 → 收盘」的日内收益与回落率，**不是**次日 hit。
 
 本模块做两件事：
-- 准入单源 `crosssection_view.is_pick_candidate`（稳档：在榜≥30 轮 ∧ 涨幅<8%
-  ∧ 主力净额≥-1000万）；
+- 准入单源 `crosssection_view.is_pick_candidate`（稳档：在榜≥60 轮 ∧ 涨幅<8%
+  ∧ 非天天异动（近 10 日异动≤6 天）∧ 主力净额≥-1000万）；
 - 排序 `select_pick`（在榜轮数降序，**只出稳档**，不足不硬凑）。
+
+⚠ 口径（2026-12-08 用户澄清）：用户的真实操作是「当日买入 + 次日卖」，次日冲高
+不可判定 ⇒ 用「**盘中入场 → 今日收盘**」代理。下面所有阈值都按这个口径实测，
+**不得**与次日 hit 口径（收盘→次日收盘）混用。
 
 ⚠️ 与旧版（2026-12-03）的根本差异：**不再冻结**。
    旧版「首次满足即入场冻结 + 11:30 定格 + 池内不排名」是为「今天看哪几只」设计的
@@ -31,7 +35,7 @@ from scanner.config import (
     CS_PICK_MIN_MAIN_NET,
     CS_PICK_MIN_SEEN,
 )
-from scanner.crosssection_view import is_pick_candidate
+from scanner.crosssection_view import _act_gate_text, is_pick_candidate
 
 # 分层回退链：稳 → 次 → 弱。每层给出 (在榜轮数下限, 涨幅上限)，None = 不限。
 # ⚠ 回退**默认关闭**：实测三档票质差距极大（12 天 / 2497 轮，剩余收益 / 回落率）：
@@ -110,7 +114,8 @@ def pick_note() -> str:
     """优选池人读口径单源（终端/面板共用，不在前端重拼）。"""
     return (
         f"今日优选 = 在榜≥{CS_PICK_MIN_SEEN}轮（约{CS_PICK_MIN_SEEN}分钟，已非脉冲）"
-        f"且 涨幅<{CS_PICK_MAX_PCT:g}%（不追高）且 主力净额≥{CS_PICK_MIN_MAIN_NET/1e4:g}万；"
+        f"且 涨幅<{CS_PICK_MAX_PCT:g}%（不追高）且 {_act_gate_text()}"
+        f"且 主力净额≥{CS_PICK_MIN_MAIN_NET/1e4:g}万；"
         f"按在榜轮数降序 最多{CS_PICK_MAX_N}只 · 不足不硬凑 · "
         f"目标=此刻买入到收盘 · 不进飞书"
     )
@@ -120,8 +125,10 @@ def pick_gate_note(hidden: int) -> str:
     """被稳档剔掉的只数说明（终端/面板同源）。"""
     return (
         f"优选池稳档：在榜≥{CS_PICK_MIN_SEEN}轮 ∧ 涨幅<{CS_PICK_MAX_PCT:g}%"
+        f" ∧ {_act_gate_text()}"
         f" ∧ 主力净额≥{CS_PICK_MIN_MAIN_NET/1e4:g}万"
-        f"（剔 {hidden} 只，仍落库；不足{CS_PICK_MAX_N}只时不硬凑）"
+        f"（剔 {hidden} 只，仍落库；不足{CS_PICK_MAX_N}只时不硬凑；"
+        f"跨日历史不足窗口时活跃条不启用）"
     )
 
 

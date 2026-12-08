@@ -199,6 +199,7 @@ class TestMigrationCatalog:
             "m027_crosssection_signal",
             "m028_crosssection_archive",
             "m029_crosssection_views",
+            "m030_crosssection_act_days",
         ]
 
     def test_every_migration_has_desc(self):
@@ -316,6 +317,34 @@ class TestInitDbIntegration:
             assert conn.execute("SELECT COUNT(*) FROM v_cs_intraday").fetchone()[0] == 2
             assert conn.execute("SELECT COUNT(*) FROM v_cs_labeled").fetchone()[0] == 1
             assert conn.execute("SELECT symbol FROM v_cs_labeled").fetchone()[0] == "SZ300001"
+        finally:
+            conn.close()
+
+    def test_crosssection_act_days_column_reaches_both_views(self, tmp_path, monkeypatch):
+        """m030：跨日活跃维度 `act_days_10` 必须在表**和两个语义视图**里都在。
+
+        视图是 `CREATE VIEW IF NOT EXISTS` ⇒ 加列后不重建视图就拿不到列
+        （旧视图定义还停在 m029）。本守卫钉住「列 + 视图」三者同时到位。
+        """
+        p = tmp_path / "actdays.db"
+        conn = _init_db_at(p, monkeypatch)
+        try:
+            assert _has_col(conn, "crosssection_signal", "act_days_10")
+            for view in ("v_cs_intraday", "v_cs_labeled"):
+                cols = {r[1] for r in conn.execute(f"PRAGMA table_info({view})").fetchall()}
+                assert "act_days_10" in cols, f"{view} 缺 act_days_10（视图未重建）"
+                # 语义隔离不能被这次重建破坏
+                if view == "v_cs_intraday":
+                    assert "next_day_pct" not in cols, "盘中视图混入了隔夜标签"
+                else:
+                    assert "next_day_pct" in cols, "回测视图必须含标签列"
+            # 落库往返：值必须能写能读
+            conn.execute(
+                "INSERT INTO crosssection_signal(date, round_seq, symbol, name, price, percent, act_days_10, updated_at)"
+                " VALUES('2026-12-08', 100, 'SZ300001', 't', 10.0, 1.0, 4, 'x')"
+            )
+            conn.commit()
+            assert conn.execute("SELECT act_days_10 FROM v_cs_intraday").fetchone()[0] == 4
         finally:
             conn.close()
 

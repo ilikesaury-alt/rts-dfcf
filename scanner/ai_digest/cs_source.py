@@ -41,9 +41,10 @@ from scanner.crosssection_view import (
 )
 
 #: 与 `cs_pick_replay.INTRADAY_COLS` 同款白名单（v_cs_intraday 物理列）。
+#: `act_days_10` = 跨日活跃天数（m030 加列）；历史行为 NULL ⇒ 画像自动省略该段。
 INTRADAY_COLS = (
     "date, round_seq, symbol, name, price, percent, speed_1, speed_3, speed_5, "
-    "amount_surge, vol_ratio, pct_rank, main_net"
+    "amount_surge, vol_ratio, pct_rank, main_net, act_days_10"
 )
 
 
