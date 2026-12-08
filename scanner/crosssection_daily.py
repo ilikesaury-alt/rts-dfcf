@@ -8,7 +8,7 @@
 
 本模块做两件事：
 - 准入单源 `crosssection_view.is_pick_candidate`（稳档：在榜≥30 轮 ∧ 涨幅<8%
-  ∧ 非天天异动（近 10 日异动≤6 天）∧ 主力净额≥-1000万）；
+  ∧ 主力净额≥-1000万）；跨日活跃闸**默认关闭**（见 `CS_PICK_ACT_MAX` 注释）。
 - 排序 `select_pick`（在榜轮数降序，**只出稳档**，不足不硬凑）。
 
 ⚠ 口径（2026-12-08 用户澄清）：用户的真实操作是「当日买入 + 次日卖」，次日冲高
@@ -112,9 +112,11 @@ def pick_rows(signals: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 def pick_note() -> str:
     """优选池人读口径单源（终端/面板共用，不在前端重拼）。"""
+    act = _act_gate_text()
+    act_part = f"且 {act} " if act else ""
     return (
         f"今日优选 = 在榜≥{CS_PICK_MIN_SEEN}轮（约{CS_PICK_MIN_SEEN}分钟，已非脉冲）"
-        f"且 涨幅<{CS_PICK_MAX_PCT:g}%（不追高）且 {_act_gate_text()}"
+        f"且 涨幅<{CS_PICK_MAX_PCT:g}%（不追高）{act_part}"
         f"且 主力净额≥{CS_PICK_MIN_MAIN_NET/1e4:g}万；"
         f"按在榜轮数降序 最多{CS_PICK_MAX_N}只 · 不足不硬凑 · "
         f"目标=此刻买入到收盘 · 不进飞书"
@@ -123,12 +125,13 @@ def pick_note() -> str:
 
 def pick_gate_note(hidden: int) -> str:
     """被稳档剔掉的只数说明（终端/面板同源）。"""
+    act = _act_gate_text()
+    act_part = f" ∧ {act}" if act else ""
     return (
         f"优选池稳档：在榜≥{CS_PICK_MIN_SEEN}轮 ∧ 涨幅<{CS_PICK_MAX_PCT:g}%"
-        f" ∧ {_act_gate_text()}"
+        f"{act_part}"
         f" ∧ 主力净额≥{CS_PICK_MIN_MAIN_NET/1e4:g}万"
-        f"（剔 {hidden} 只，仍落库；不足{CS_PICK_MAX_N}只时不硬凑；"
-        f"跨日历史不足窗口时活跃条不启用）"
+        f"（剔 {hidden} 只，仍落库；不足{CS_PICK_MAX_N}只时不硬凑）"
     )
 
 

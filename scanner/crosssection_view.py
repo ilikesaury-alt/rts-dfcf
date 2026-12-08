@@ -222,6 +222,21 @@ def _fmt_main_pct(main_net: Any, amount: Any) -> str:
     return f"(占额{main_net / amount * 100:.1f}%)"
 
 
+def _fmt_stale(s: Mapping[str, Any]) -> str:
+    """粘性票标记（2026-12-08 方案 A）：`掉榜N轮`；不在当轮 p95+ 时才显示。
+
+    粘性票的行是它**最后一次在榜时**的快照（不是当前价格）⇒ 必须标出来，
+    免得把「N 分钟前的涨幅」误读成当前值。
+    """
+    v = s.get("pick_stale_rounds")
+    if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v):
+        return ""
+    n = int(v)
+    if n <= 0:
+        return ""
+    return f"掉榜{n}轮"
+
+
 def _fmt_act(s: Mapping[str, Any]) -> str:
     """跨日活跃天数 → 画像段（`活跃3天`）；缺值/不可判返回空串（整段省略）。
 
@@ -235,22 +250,22 @@ def _fmt_act(s: Mapping[str, Any]) -> str:
 
 
 def _act_band_ok(s: Mapping[str, Any]) -> bool:
-    """**跨日活跃**准入（2026-12-08 用户决策：「最近几日活跃有辨识度」）。
+    """**跨日活跃**准入闸（2026-12-08 实测后**默认关闭**）。
 
-    判据 = `act_days_10` ≤ `CS_PICK_ACT_MAX`（**排除型**：挡掉「天天异动」）。
+    判据 = `CS_PICK_ACT_MIN` ≤ `act_days_10` ≤ `CS_PICK_ACT_MAX`；默认上界 99
+    ⇒ 不限 ⇒ **恒放行**（闸是「关着的」，代码路径保留以便将来用证据重新启用）。
 
-    用户要「最近几日活跃有辨识度」的票。实测（用户口径 盘中入场→今日收盘，
-    底座 = 在榜≥30 ∧ 涨幅<8% ∧ 资金闸）：
-        不限        → 日内 +1.02% / 回落 40.5% / 10分位 -2.50%
-        act ≤ 6     → 日内 **+1.24% / 回落 38.4% / 10分位 -2.25%**
-        act ≥ 3     → 日内 +0.84% / 回落 41.3% / 10分位 -2.67%
-    ⇒ **该挡的是「天天异动」（≥7 天 = 反复异动 = 已被反复炒作 = 追高）**，
-      **不该挡「没出现过的新面孔」（≤2 天，日内反而 +1.39%/回落 38.8%）**。
-      ⚠ 这纠正了当天早先「必须近 10 日活跃 3~6 天」的判断（精选型判据方向反了）。
-      展示口径（实际给出 3 只）复测同向：不限 +1.37%/回落 28.5% vs act≤6 +1.45%。
+    ⚠ **为什么默认关闭**（详细证据见 `config_crosssection.CS_PICK_ACT_MAX`）：
+      · act 天数在横截面层退化成「常态高波动」标签 —— p95 是横截面**相对排名**，
+        高波动股几乎必然天天在前 5% ⇒ 全库 76% 的票 act≥7、36% 是 act=10；
+      · 它与主判据**互斥**：act≥7 的票平均在榜 12.9 轮，act≤6 的票平均 35.7 轮；
+      · 实测展示口径无稳定增益（不限 +1.35% vs act≤6 +1.47%，差 0.12pp = 噪声），
+        逐日只在 3 天起作用、2 天改善 2 天变差；
+      · 实测代价：2026-12-08 末轮过前三闸 5 只 → 过闸 **0 只**（用户报「没有数据」）。
+    ⇒ **保留画像标签**（`活跃N天`）满足「最近几日活跃有辨识度」的可见性需求，零风险。
 
     ⚠ 缺值纪律：`act_days_10` 为 None 表示**判据不适用**（跨日历史不足窗口，
-    整层都没得算）⇒ 放行（fail-open），**不是**「0 天」；0 天是判得了的值（放行侧）。
+    整层都没得算）⇒ 放行（fail-open），**不是**「0 天」。
     """
     v = s.get("act_days_10")
     if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v):
@@ -269,6 +284,10 @@ def profile_text(s: Mapping[str, Any]) -> str:
     （`act_days_10`，不含当日）。回答「最近几日市场认不认它」—— 用户要的
     「有辨识度」。缺值（判据不适用）整段省略，**不写「0 天」**（0 天是判得了的值）。
 
+    **粘性标记段**（2026-12-08 方案 A）：`掉榜N轮` —— 该票已不在当轮 p95+，
+    展示的是它**最后一次在榜时**的快照（涨幅/资金都是那时的值，不是当前值）。
+    必须标出来，否则会把旧读数误当现价。
+
     **相对强度段**（2026-12-03 新增）：该票当日涨幅 − 当轮 p95+ 全体涨幅中位。
     它回答「这票是自己强，还是只是跟着大盘一起动」—— 普涨日绝对涨幅没意义
     （全市场都在涨），必须看相对。措辞只说相对强弱，不说涨跌方向。
@@ -286,6 +305,9 @@ def profile_text(s: Mapping[str, Any]) -> str:
         head = f"{head}·{act}"
     if rel:
         head = f"{head}·{rel}"
+    stale = _fmt_stale(s)
+    if stale:
+        head = f"{head}·{stale}"
     return (
         f"{head}"
         f"·{_motion(s.get('consistency'), s.get('volume_price'))}"
@@ -555,9 +577,11 @@ def is_pick_candidate(s: Mapping[str, Any]) -> bool:
 def _act_gate_text() -> str:
     """跨日活跃闸的人读说明（终端/面板/AI 三出口共用单源）。
 
-    下界为 0（不设下界，实测「没出现过的新面孔」反而是好票）⇒ 只说排除侧；
-    上下界都设 ⇒ 说成带子。
+    闸**关闭**（上界 99 = 不限）⇒ 返回空串（口径说明里不出现这一条，
+    免得用户以为它在起作用 —— 「活跃N天」只是画像标签）。
     """
+    if CS_PICK_ACT_MAX >= 99:
+        return ""
     if CS_PICK_ACT_MIN <= 0:
         return f"非天天异动（近10日异动≤{CS_PICK_ACT_MAX}天）"
     return f"近期活跃{CS_PICK_ACT_MIN}~{CS_PICK_ACT_MAX}天"
@@ -565,12 +589,13 @@ def _act_gate_text() -> str:
 
 def _pick_gate_note(hidden_pick: int) -> str:
     """今日优选池的人读说明（终端/网页共用单源，与 `_noise_gate_note` 同纪律）。"""
+    act = _act_gate_text()
+    act_part = f" ∧ {act}" if act else ""
     return (
         f"优选池稳档：在榜≥{CS_PICK_MIN_SEEN}轮（约{CS_PICK_MIN_SEEN}分钟，非脉冲）∧ "
-        f"涨幅<{CS_PICK_MAX_PCT:g}%（不追高）∧ "
-        f"{_act_gate_text()} ∧ "
+        f"涨幅<{CS_PICK_MAX_PCT:g}%（不追高）{act_part} ∧ "
         f"主力净额≥{CS_PICK_MIN_MAIN_NET/1e4:g}万"
-        f"（本组剔 {hidden_pick} 只，仍落库；跨日历史不足窗口时该条不启用）"
+        f"（本组剔 {hidden_pick} 只，仍落库）"
     )
 
 

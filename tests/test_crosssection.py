@@ -20,7 +20,7 @@ import scanner.crosssection_store as cs_store
 import scanner.crosssection_view as cs_view
 import scanner.market_extra as me
 import scanner.offboard_watch as cs_offboard
-from scanner.config import BEIJING_TZ, now_beijing
+from scanner.config import BEIJING_TZ, CS_PICK_STICKY_ROUNDS, now_beijing
 from scanner.db.migrations import run_migrations
 from scanner.offboard_watch import _save_klines
 from scanner.trading_session import is_trading_day
@@ -642,6 +642,72 @@ class TestPersistCounter:
         assert seen == {"SZ300999"}
         assert prev == {"SZ300999"}
         assert reentries["SZ300999"] == 1
+
+
+class TestStickyPick:
+    """**粘性窗口**（2026-12-08 方案 A）：今日优选的候选来源。
+
+    背景：p95 是每轮重算的横截面相对排名 ⇒ 票涨速回落就掉出前 5%，从候选消失。
+    实测 2026-12-08：君亭酒店(+3.5%/在榜67轮/主力+1967万) 等完全合格的票
+    因掉榜而消失 ⇒ 「今日优选（0 只）」。
+    ⇒ 候选 = 当轮 p95+ ∪ 最近 `CS_PICK_STICKY_ROUNDS` 轮内曾进 p95+ 的票。
+    """
+
+    def test_candidate_builder_does_not_deadlock(self):
+        """🔴 `_build_pick_candidates` 自取 `_lock` ⇒ 调用处**不能**在锁内调它。
+
+        `threading.Lock` 不可重入 ⇒ 锁内调用直接死锁（测试会整个卡死）。
+        本守卫用「超时即失败」的方式把这类回归挡住。
+        """
+        import threading
+
+        done = threading.Event()
+
+        def _run():
+            cs._build_pick_candidates([])
+            done.set()
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        assert done.wait(timeout=5), "_build_pick_candidates 卡死（多半是在锁内调用）"
+
+    def test_sticky_row_survives_after_leaving_p95(self, monkeypatch):
+        """票掉出 p95+ 后，在宽限轮次内**仍**是候选，并标出掉榜轮数。"""
+        sig = {
+            "symbol": "SZ300001", "name": "掉榜票", "price": 10.0, "percent": 3.0,
+            "main_net": 5e6, "persist": 60, "pct_rank": 0.99,
+        }
+        monkeypatch.setitem(cs._state, "sticky", {"SZ300001": {"row": dict(sig), "round_no": 10}})
+        monkeypatch.setitem(cs._state, "round_no", 11)
+        out = cs._build_pick_candidates([])   # 当轮无信号（票已掉榜）
+        assert len(out) == 1
+        assert out[0]["symbol"] == "SZ300001"
+        assert out[0]["pick_stale_rounds"] == 1, "必须标出掉榜轮数（快照不是当前值）"
+
+    def test_sticky_expires_after_window(self, monkeypatch):
+        """超出宽限轮次 ⇒ 不再是候选（不能无限期留存僵尸票）。"""
+        sig = {"symbol": "SZ300001", "name": "僵尸票", "price": 10.0, "percent": 3.0,
+               "main_net": 5e6, "persist": 60, "pct_rank": 0.99}
+        monkeypatch.setitem(cs._state, "sticky", {"SZ300001": {"row": dict(sig), "round_no": 1}})
+        monkeypatch.setitem(cs._state, "round_no", 1 + CS_PICK_STICKY_ROUNDS + 1)
+        assert cs._build_pick_candidates([]) == []
+
+    def test_current_signals_have_no_stale_marker(self, monkeypatch):
+        """当轮在榜的票 `pick_stale_rounds=0`（不标掉榜）。"""
+        monkeypatch.setitem(cs._state, "sticky", {})
+        monkeypatch.setitem(cs._state, "round_no", 3)
+        sig = {"symbol": "SZ300002", "name": "在榜票", "price": 10.0, "percent": 3.0,
+               "main_net": 5e6, "persist": 60, "pct_rank": 0.99}
+        out = cs._build_pick_candidates([dict(sig)])
+        assert len(out) == 1 and out[0]["pick_stale_rounds"] == 0
+
+    def test_profile_marks_stale_pick(self):
+        """画像标「掉榜N轮」（免得把旧快照读成现价）。"""
+        base = {"percent": 3.0, "consistency": "全正", "volume_price": "配合", "persist": 60,
+                "main_net": 5e6}
+        assert "掉榜" not in cs_view.profile_text(base)
+        assert "掉榜" not in cs_view.profile_text({**base, "pick_stale_rounds": 0})
+        assert cs_view.profile_text({**base, "pick_stale_rounds": 3}).count("掉榜3轮") == 1
 
 
 class TestActDays:

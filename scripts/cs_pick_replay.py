@@ -46,6 +46,7 @@ from scanner.config import (  # noqa: E402
     CS_PICK_MAX_PCT,
     CS_PICK_MIN_MAIN_NET,
     CS_PICK_MIN_SEEN,
+    CS_PICK_STICKY_ROUNDS,
 )
 from scanner.db.schema import get_conn  # noqa: E402
 
@@ -103,8 +104,15 @@ def load_act_days(conn: sqlite3.Connection, window_days: int = CS_ACT_WINDOW_DAY
     return out
 
 
-def build_rounds(conn: sqlite3.Connection, date: str | None = None) -> list[tuple[str, int, list[dict[str, Any]]]]:
-    """→ [(date, round_seq, [候选...])]，每个候选带 `persist` 与 `ret`（日内剩余收益）。"""
+def build_rounds(
+    conn: sqlite3.Connection, date: str | None = None, sticky_rounds: int = CS_PICK_STICKY_ROUNDS
+) -> list[tuple[str, int, list[dict[str, Any]]]]:
+    """→ [(date, round_seq, [候选...])]，每个候选带 `persist` 与 `ret`（日内剩余收益）。
+
+    ⚠ **粘性窗口**（2026-12-08 方案 A）：候选 = 当轮 p95+ ∪ 最近 `sticky_rounds` 轮内
+    曾进 p95+ 的票（后者用它**最后一次在榜时**的快照 + `act`-式标记）。
+    `sticky_rounds=0` ⇒ 退回当轮口径（对照用）。
+    """
     sql = f"SELECT {INTRADAY_COLS} FROM v_cs_intraday"  # noqa: S608 - 固定白名单列
     params: list[Any] = []
     if date:
@@ -134,14 +142,25 @@ def build_rounds(conn: sqlite3.Connection, date: str | None = None) -> list[tupl
             for r in rounds[s]:
                 last_px[str(r["symbol"])] = float(r["price"])
         persist: dict[str, int] = defaultdict(int)
+        # 粘性：票 → 最后一次在榜时的行 + 当时的轮序号
+        sticky: dict[str, tuple[dict[str, Any], int]] = {}
         for i, s in enumerate(seqs):
             for r in rounds[s]:
                 persist[str(r["symbol"])] += 1
+                sticky[str(r["symbol"])] = (r, i + 1)
             if i < WARMUP:
                 continue
             cand = []
-            for r in rounds[s]:
-                sym = str(r["symbol"])
+            cur_syms = {str(r["symbol"]) for r in rounds[s]}
+            universe = set(cur_syms)
+            if sticky_rounds > 0:
+                for j in range(max(0, i - sticky_rounds), i):
+                    universe |= {str(r["symbol"]) for r in rounds[seqs[j]]}
+            for sym in universe:
+                r, seen_at = sticky.get(sym, (None, 0))
+                if r is None:
+                    continue
+                stale = 0 if sym in cur_syms else (i + 1 - seen_at)
                 px = float(r["price"])
                 cp = close.get((day, sym)) or last_px.get(sym)
                 if not cp:
@@ -158,6 +177,7 @@ def build_rounds(conn: sqlite3.Connection, date: str | None = None) -> list[tupl
                         "main_net": _num(r.get("main_net")),
                         "round_seq": s,
                         "act_days": act_days.get((day, sym)),
+                        "stale_rounds": stale,
                         "ret": (cp / px - 1) * 100,
                     }
                 )

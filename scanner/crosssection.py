@@ -143,6 +143,7 @@ from scanner.config import (
     CS_PICK_ENABLED,
     CS_PICK_MAX_PCT,
     CS_PICK_MIN_SEEN,
+    CS_PICK_STICKY_ROUNDS,
     CS_SOURCE,
     CS_SPEED_1_WEIGHT,
     CS_SPEED_3_WEIGHT,
@@ -220,6 +221,8 @@ _state: dict[str, Any] = {
     "stale_rounds": 0,
     "last_stale_warn_ts": 0.0,
     "last_signals": [],
+    # 「今日优选」候选集（方案 A：粘性窗口后 = 当轮信号 ∪ 粘性票），每轮重算。
+    "pick_candidates": [],
     # 当日各票「出现过信号」的轮次数（层内持续性，2026-11-16）。跨日清零。
     "persist": {},
     # 跨日活跃度（2026-12-08）：`act_dates` = 票 → **窗口内**出现过的日期集合
@@ -231,6 +234,11 @@ _state: dict[str, Any] = {
     "act_dates": {},
     "act_window": [],
     "act_ready": False,
+    # 粘性窗口（2026-12-08，方案 A）：`sticky` = 票 → {"row": 最近一次在 p95+ 的信号行,
+    # "round_no": 当时的轮次序号}；`round_no` = 当日已产出的信号轮次计数（跨日清零）。
+    # 用途：票掉出 p95+ 后仍可作为「今日优选」候选（宽限 CS_PICK_STICKY_ROUNDS 轮）。
+    "sticky": {},
+    "round_no": 0,
     # 个股「重进持续组」计数：离开展示持续组后再次进入 +1（2026-12-02）。
     # seen=当日曾进过持续组，prev=上一轮持续组；两者只用于区分「首次进入」与「回锅」。
     "reentries": {},
@@ -819,6 +827,11 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
             _state["act_dates"] = act_dates
             _state["act_window"] = act_window
             _state["act_ready"] = act_ready
+            # 粘性窗口（2026-12-08）：当日累计轮次从 0 起算（跨日清零）。
+            # 「票→最近一次在 p95+ 的行」不需要恢复：它只在**当日**有用，
+            # 而当日轮次本来就逐轮累积在内存里（跨日首轮为空 ⇒ 无粘性票，符合预期）。
+            _state["sticky"] = {}
+            _state["round_no"] = 0
             if not act_ready:
                 logger.info(
                     "横截面跨日活跃窗口不足 %d 个交易日（本轮不启用该判据）：已有 %d 天",
@@ -1022,8 +1035,14 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
         with _lock:
             reentries = _state["reentries"]
             _advance_reentry_counts(reentries, _state["seen_persist"], _state["prev_persist"], shown_persist)
-            # 今日优选池：**无需累加**——`select_pick` 每轮从当轮 signals 现算，
-            # 判据（在榜轮数/涨幅）已在 signals 与 `_state["persist"]` 里。
+            # 粘性窗口（2026-12-08，方案 A）：本轮进 p95+ 的票记下「最近一次在榜」的
+            # 信号行 + 当时的轮次序号 ⇒ 掉榜后仍可在 CS_PICK_STICKY_ROUNDS 轮内
+            # 作为「今日优选」候选（语义：p95 掉榜只说明这 5 分钟涨速慢了）。
+            round_no = int(_state["round_no"]) + 1
+            _state["round_no"] = round_no
+            sticky = _state["sticky"]
+            for s in signals:
+                sticky[s["symbol"]] = {"row": s, "round_no": round_no}
         for s in signals:
             s["reentries"] = reentries.get(s["symbol"], 0)
 
@@ -1032,8 +1051,12 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
     if signals:
         _persist(conn, today, round_seq, signals, now)
 
+    # ⚠ **必须在锁外**调用 `_build_pick_candidates`（它自己取 `_lock`；`threading.Lock`
+    # 不可重入 ⇒ 锁内调用会死锁）。
+    pick_candidates = _build_pick_candidates(signals)
     with _lock:
         _state["last_signals"] = signals
+        _state["pick_candidates"] = pick_candidates
     return _set_health(
         enabled=True,
         state="stale" if stale else "ok",
@@ -1058,6 +1081,50 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
     )
 
 
+def _build_pick_candidates(signals: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """「今日优选」候选集（2026-12-08 方案 A：粘性窗口）。
+
+    候选 = **当轮 p95+ 信号** ∪ **最近 `CS_PICK_STICKY_ROUNDS` 轮内曾进 p95+ 的票**
+    （后者用它**最后一次在榜时**的信号行）。准入判据仍由
+    `crosssection_view.is_pick_candidate` 单源判定（这里不重写阈值）。
+
+    ⚠ **为什么要粘性**：p95 是**每轮重算的横截面相对排名**，没有粘性 —— 票这 5 分钟
+    涨速回落就掉出前 5%，从名单消失。但「掉榜」只说明**当下涨速慢了**，不代表它不能买。
+    实测 2026-12-08：君亭酒店(+3.5%/在榜67轮/主力+1967万)、贝泰妮(+7.2%/44轮/+3010万)
+    全都合格，却因掉出 p95+ 而消失 ⇒ 「今日优选（0 只）」。
+
+    ⚠ 粘性票的**行是它最后一次在榜时的快照**（不是当前价格）⇒ 画像里的涨幅/资金是
+    那时的值；标 `pick_stale_rounds` 段显示「已掉榜 N 轮」，不冒充当前值。
+
+    ⚠ 候选集**只增不减**（当日累计）⇒ 展示位的重复度会上升（同一批好票连续多轮出现）。
+    这是「同一批票反复出现」的正常表现，不是新结论源。
+    """
+    with _lock:
+        sticky = dict(_state.get("sticky") or {})
+        round_no = int(_state.get("round_no") or 0)
+
+    out: dict[str, dict[str, Any]] = {}
+    for s in signals:
+        row = dict(s)
+        row["pick_stale_rounds"] = 0
+        out[str(s.get("symbol") or "")] = row
+
+    if CS_PICK_STICKY_ROUNDS > 0:
+        cur_symbols = set(out)
+        for sym, item in sticky.items():
+            if sym in cur_symbols:
+                continue
+            stale = round_no - int(item.get("round_no") or 0)
+            if stale <= 0 or stale > CS_PICK_STICKY_ROUNDS:
+                continue
+            row = dict(item.get("row") or {})
+            if not row:
+                continue
+            row["pick_stale_rounds"] = stale
+            out[sym] = row
+    return list(out.values())
+
+
 def health() -> dict:
     """最近一轮健康摘要（进程内；无观测记录时返回初始态）。"""
     with _lock:
@@ -1079,7 +1146,8 @@ def snapshot_payload() -> dict[str, Any]:
         return {"enabled": False}
     with _lock:
         signals = list(_state["last_signals"])
-    pick_rows = select_pick(signals) if CS_PICK_ENABLED else []
+        pick_candidates = list(_state.get("pick_candidates") or [])
+    pick_rows = select_pick(pick_candidates) if CS_PICK_ENABLED else []
     persist_rows = [
         s
         for s in signals
@@ -1174,6 +1242,7 @@ def format_terminal_block() -> str:
 
     with _lock:
         signals = list(_state["last_signals"])
+        pick_candidates = list(_state.get("pick_candidates") or [])
     # 已按 `signal_sort_key` 排序（分组码在最前）⇒ 按组切片即保持组内顺序。
     persist_all = [s for s in signals if _display_group(s) == _GROUP_PERSIST]
     new_all = [s for s in signals if _display_group(s) == _GROUP_NEW]
@@ -1234,7 +1303,7 @@ def format_terminal_block() -> str:
     # 放在逐轮组之后 —— 它是**回答用户提问**的那一组
     # （逐轮组给「此刻在动什么」，优选池给「此刻可以买哪只」）。
     # 段头保持 `· 名（N 只）` 形式（`ai_digest/panel.py::_CROSSSECTION_SECTION_RE` 靠它打字段）。
-    pick_rows = select_pick(signals) if CS_PICK_ENABLED else []
+    pick_rows = select_pick(pick_candidates) if CS_PICK_ENABLED else []
     if CS_PICK_ENABLED:
         if pick_rows:
             lines.append(f"  · 今日优选（{len(pick_rows)} 只）")

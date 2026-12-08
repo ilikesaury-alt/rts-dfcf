@@ -171,6 +171,8 @@ def test_snapshot_payload_includes_pick_group_without_touching_current_groups(mo
     }
     # 新口径：优选组每轮从当轮 signals 现算（不再有 pick_features 状态）
     monkeypatch.setitem(crosssection._state, "last_signals", [pick])
+    # 优选池候选集（方案 A：粘性窗口后独立于 last_signals）
+    monkeypatch.setitem(crosssection._state, "pick_candidates", [pick])
     monkeypatch.setitem(
         crosssection._state,
         "health",
@@ -204,6 +206,7 @@ def test_terminal_block_prints_pick_group(monkeypatch):
     fresh = {**current, "symbol": "SZ300002", "name": "新票", "persist": 1}
     # 新口径：优选组每轮从当轮 signals 现算（不再有 pick_features 状态）
     monkeypatch.setitem(crosssection._state, "last_signals", [current, fresh, pick])
+    monkeypatch.setitem(crosssection._state, "pick_candidates", [current, fresh, pick])
     monkeypatch.setitem(
         crosssection._state,
         "health",
@@ -234,6 +237,8 @@ def test_pick_group_hidden_when_disabled(monkeypatch):
     }
     monkeypatch.setattr(crosssection, "CS_PICK_ENABLED", False)
     monkeypatch.setitem(crosssection._state, "last_signals", [pick])
+    # 优选池候选集（方案 A：粘性窗口后独立于 last_signals）
+    monkeypatch.setitem(crosssection._state, "pick_candidates", [pick])
     monkeypatch.setitem(
         crosssection._state,
         "health",
@@ -344,6 +349,7 @@ def test_terminal_block_survives_panel_parse(monkeypatch):
     fresh = {**steady, "symbol": "SZ300002", "name": "新票", "persist": 1}
     # 新口径：优选组每轮从当轮 signals 现算（不再有 pick_features 状态）
     monkeypatch.setitem(crosssection._state, "last_signals", [steady, fresh, pick])
+    monkeypatch.setitem(crosssection._state, "pick_candidates", [steady, fresh, pick])
     monkeypatch.setitem(
         crosssection._state,
         "health",

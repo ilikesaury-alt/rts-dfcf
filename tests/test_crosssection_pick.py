@@ -86,10 +86,14 @@ class TestConfigSingleSource:
         assert CS_PICK_MAX_PCT == 8.0
         assert CS_PICK_MAX_N == 3
         assert CS_PICK_MIN_MAIN_NET == -1e7
-        # 跨日活跃（近 N 个交易日在 p95+ 出现的天数）：**排除型**闸
+        # 跨日活跃（近 N 个交易日在 p95+ 出现的天数）：**默认关闭**的准入闸
+        # 2026-12-08 实测：act 天数在横截面层退化成「常态高波动」标签（76% 的票 act≥7），
+        # 与主判据互斥，展示口径无稳定增益（+1.35% vs +1.47% = 噪声），
+        # 实测代价是 2026-12-08 末轮把 5 只候选卡成 0 只
+        # ⇒ 闸默认关（99 = 不限），**画像标签保留**
         assert CS_ACT_WINDOW_DAYS == 10
-        assert CS_PICK_ACT_MIN == 0  # 不设下界：「没出现过的新面孔」反而是好票
-        assert CS_PICK_ACT_MAX == 6  # 挡「天天异动」（反复异动 = 已透支）
+        assert CS_PICK_ACT_MIN == 0
+        assert CS_PICK_ACT_MAX == 99  # 99 = 不限 ⇒ 闸默认关闭
 
     def test_retired_constants_are_gone(self):
         """旧口径（相对强度/量比/11:30 定格）已下线，勿复活。"""
@@ -142,25 +146,21 @@ class TestAdmission:
 
 
 class TestActGate:
-    """**跨日活跃闸**（2026-12-08）：排除「天天异动」（`act_days_10` ≤ 6）。
+    """**跨日活跃闸**（2026-12-08）：**默认关闭**（`CS_PICK_ACT_MAX=99` = 不限）。
 
-    ⚠ 只设上界：实测「没出现过的新面孔」（≤2 天）日内反而最好（+1.39%/回落 38.8%），
-    硬筛「必须活跃过」方向是反的（见 `config_crosssection.CS_PICK_ACT_MIN` 注释）。
+    关闭理由（完整证据见 `config_crosssection.CS_PICK_ACT_MAX`）：
+    act 天数在横截面层退化成「常态高波动」标签（p95 是横截面相对排名，高波动股
+    几乎必然天天在前 5% ⇒ 全库 76% 的票 act≥7），且与主判据「在榜久」互斥；
+    实测展示口径无稳定增益（+1.35% vs +1.47% = 噪声），实测代价是 2026-12-08
+    末轮把 5 只候选卡成 0 只。
+    ⇒ 闸默认恒放行；**画像标签保留**（零风险，满足「最近几日活跃有辨识度」的可见性）。
     """
 
-    def test_upper_bound_is_inclusive(self):
-        assert is_pick_candidate(_sig(act_days=CS_PICK_ACT_MAX)) is True
-        assert is_pick_candidate(_sig(act_days=CS_PICK_ACT_MAX + 1)) is False
-
-    def test_no_lower_bound(self):
-        """不设下界：0 天（从没在本层异动过）照常放行。"""
-        assert is_pick_candidate(_sig(act_days=0)) is True
-        assert is_pick_candidate(_sig(act_days=2)) is True
-
-    def test_always_active_is_rejected(self):
-        """天天异动（≥7 天）= 反复异动 = 已被反复炒作 ⇒ 挡掉（两套口径一致）。"""
-        assert is_pick_candidate(_sig(act_days=7)) is False
-        assert is_pick_candidate(_sig(act_days=8)) is False
+    def test_gate_is_off_by_default(self):
+        """默认不限 ⇒ 任何 act 值都放行（含天天异动）。"""
+        assert CS_PICK_ACT_MAX >= 99
+        for v in (0, 2, 5, 8, 10):
+            assert is_pick_candidate(_sig(act_days=v)) is True
 
     def test_missing_act_fails_open(self):
         """`act_days_10` 缺失 = **判据不适用**（跨日历史不足窗口）⇒ 放行。
@@ -172,6 +172,19 @@ class TestActGate:
         s.pop("act_days_10")
         assert is_pick_candidate(s) is True
         assert is_pick_candidate({**_sig(), "act_days_10": None}) is True
+
+    def test_gate_still_honours_explicit_bounds(self):
+        """闸的代码路径保留：把上界调小即启用「非天天异动」排除。"""
+        import scanner.crosssection_view as view
+
+        orig_max, orig_min = view.CS_PICK_ACT_MAX, view.CS_PICK_ACT_MIN
+        try:
+            view.CS_PICK_ACT_MAX = 6
+            view.CS_PICK_ACT_MIN = 0
+            assert view._act_band_ok({"act_days_10": 6}) is True
+            assert view._act_band_ok({"act_days_10": 7}) is False
+        finally:
+            view.CS_PICK_ACT_MAX, view.CS_PICK_ACT_MIN = orig_max, orig_min
 
 
 class TestOrdering:
