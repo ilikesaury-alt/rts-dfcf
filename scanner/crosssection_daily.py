@@ -7,7 +7,7 @@
 ⇒ 目标是「此刻买入 → 收盘」的日内收益与回落率，**不是**次日 hit。
 
 本模块做两件事：
-- 准入单源 `crosssection_view.is_pick_candidate`（稳档：在榜≥60 轮 ∧ 涨幅<8%
+- 准入单源 `crosssection_view.is_pick_candidate`（稳档：在榜≥30 轮 ∧ 涨幅<8%
   ∧ 非天天异动（近 10 日异动≤6 天）∧ 主力净额≥-1000万）；
 - 排序 `select_pick`（在榜轮数降序，**只出稳档**，不足不硬凑）。
 

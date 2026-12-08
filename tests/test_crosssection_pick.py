@@ -55,7 +55,7 @@ def db():
     conn.close()
 
 
-def _sig(symbol="SZ300001", *, percent=5.0, persist=70, seq=100000, act_days=4):
+def _sig(symbol="SZ300001", *, percent=5.0, persist=40, seq=100000, act_days=4):
     """构造一条「当轮在榜信号」（字段与 `crosssection.observe` 产出的同形）。"""
     return {
         "symbol": symbol,
@@ -80,8 +80,9 @@ class TestConfigSingleSource:
     def test_thresholds_are_the_agreed_values(self):
         # 2026-12-07 用户决策改为默认展示（RTS_CS_PICK=0 可关闭）
         assert CS_PICK_ENABLED is True
-        # 2026-12-08：在榜门槛 30 → 60（用户口径「盘中入场→今日收盘」实测，单项收益最大）
-        assert CS_PICK_MIN_SEEN == 60
+        # 2026-12-08：在榜门槛曾 30→60（池级收益略优），但**展示口径打平而供给差很多**
+        # （≥30 候选池/轮中位 1 只 vs ≥60 中位 0 只）⇒ 用户决策**改回 30**
+        assert CS_PICK_MIN_SEEN == 30
         assert CS_PICK_MAX_PCT == 8.0
         assert CS_PICK_MAX_N == 3
         assert CS_PICK_MIN_MAIN_NET == -1e7
@@ -105,7 +106,7 @@ class TestAdmission:
         assert is_pick_candidate(_sig(percent=5.0, persist=70)) is True
 
     def test_boundary_seen(self):
-        # 阈值是「≥」，正好 60 轮必须放行
+        # 阈值是「≥」，正好 30 轮必须放行
         assert is_pick_candidate(_sig(persist=CS_PICK_MIN_SEEN)) is True
         assert is_pick_candidate(_sig(persist=CS_PICK_MIN_SEEN - 1)) is False
 
@@ -178,9 +179,9 @@ class TestOrdering:
 
     def test_sorted_by_persist_desc(self):
         sigs = [
-            _sig("SZ300001", persist=65),
+            _sig("SZ300001", persist=35),
             _sig("SZ300002", persist=120),
-            _sig("SZ300003", persist=90),
+            _sig("SZ300003", persist=60),
         ]
         rows = select_pick(sigs)
         assert [r["symbol"] for r in rows] == ["SZ300002", "SZ300003", "SZ300001"]
@@ -189,13 +190,13 @@ class TestOrdering:
         """明确不按涨幅排（实测池内「涨幅降序」弱于「在榜轮数降序」）。"""
         sigs = [
             _sig("SZ300001", persist=100, percent=1.0),
-            _sig("SZ300002", persist=65, percent=7.0),
+            _sig("SZ300002", persist=40, percent=7.0),
         ]
         rows = select_pick(sigs)
         assert rows[0]["symbol"] == "SZ300001", "在榜久但涨幅小的必须排前面"
 
     def test_tie_broken_by_symbol_for_stability(self):
-        sigs = [_sig("SZ300009", persist=70), _sig("SZ300001", persist=70)]
+        sigs = [_sig("SZ300009", persist=50), _sig("SZ300001", persist=50)]
         rows = select_pick(sigs)
         assert [r["symbol"] for r in rows] == ["SZ300001", "SZ300009"]
 
@@ -204,7 +205,7 @@ class TestNoPadding:
     """不足 3 只时**如实少给**，不硬凑（回退档实测均值为负）。"""
 
     def test_returns_fewer_when_pool_small(self):
-        rows = select_pick([_sig("SZ300001", persist=70)])
+        rows = select_pick([_sig("SZ300001", persist=40)])
         assert len(rows) == 1
 
     def test_returns_empty_when_early(self):
@@ -213,7 +214,7 @@ class TestNoPadding:
 
     def test_fallback_is_opt_in_and_marks_tier(self):
         """`allow_fallback=True` 仅供回放对照，且必须如实标档位。"""
-        sigs = [_sig("SZ300001", persist=70), _sig("SZ300002", persist=70, percent=12.0)]
+        sigs = [_sig("SZ300001", persist=40), _sig("SZ300002", persist=40, percent=12.0)]
         assert len(select_pick(sigs)) == 1, "默认只出稳档"
         rows = select_pick(sigs, allow_fallback=True)
         assert len(rows) == 2
@@ -225,7 +226,7 @@ class TestNoPadding:
         assert all(t != "弱" for _, t in [(t[0], t[0]) for t in PICK_TIERS[:1]])
 
     def test_max_n_cap(self):
-        sigs = [_sig(f"SZ30000{i}", persist=70) for i in range(9)]
+        sigs = [_sig(f"SZ30000{i}", persist=40) for i in range(9)]
         assert len(select_pick(sigs)) == CS_PICK_MAX_N
         assert len(select_pick(sigs, top_n=2)) == 2
 
