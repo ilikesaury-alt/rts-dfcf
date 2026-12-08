@@ -264,12 +264,14 @@ ls logs/ai_digest/2026-11-17/                                      # 按发起�
 
 | 命令 | 说明 |
 |---|---|
-| `python backfill_kline.py` | 收盘后回填推荐历史票的缺失 K 线，重算 `next_day_pct` |
+| `python backfill_kline.py` | 收盘后回填推荐历史票的缺失 K 线，重算 `next_day_pct`（**每日收盘后必跑**：主循环只定稿今日 bar，不补历史缺口；漏跑会让掉榜票次日 K 线永久缺失、标签空洞） |
 | `python backfill_kline.py --dry-run --days 120` | 只统计缺失，不调 API 不写库 |
+| `python backfill_kline.py --days 400` | 修数/迁移用：回溯 400 天补老票缺口（2026-12-08 一次补 4482 根 K 线） |
 | `python backfill_market_index.py` | 回填 `market_index_log` 历史（默认 200 天） |
 | `python backfill_market_index.py --dry-run --overwrite-live` | 预演 / 覆盖被冻结的基准值 |
 | `python repair_kline.py --since 2026-10-01` | 修 `daily_kline` 里的非法 bar（默认 dry-run） |
-| `python diag_health.py` | 只读体检：数据新鲜度 / 质量日志 / 近5日推荐量 / 库体积与留存提示（`--db` 换库） |
+| `python diag_health.py` | 只读体检：数据新鲜度 / 质量日志 / 近5日推荐量 / 次日标签空洞率（>2% 提示回填断供）/ 库体积与留存提示（`--db` 换库） |
+| `python scripts/verify_label_integrity.py` | 只读自检：标签与次日 K 线一致性 / 前视泄漏 / 按月空洞率（exit 1=有疑问） |
 | `python diag_capture.py` | 榜单捕获率诊断（当日收盘 ≥7% 的票有没有被抓住） |
 | `python leaderboard_obs.py --days 7` | 飙升榜/热搜榜成分与排名分布时间序列 |
 | `python query_today.py --date 2026-11-03` | 查指定日推荐 |
@@ -346,7 +348,9 @@ n=30 起才标 drift；本脚本只提供复核证据，改先验仍需按 AGENT
 
 | 脚本 | 用途 |
 |---|---|
-| `scripts/cs_pick_replay.py` | 横截面「今日优选池」准入判据回放（只读，同款语义隔离；`--date D` 看单日池成员 · `--min-rel` `--max-vol` 换阈值试算） |
+| `scripts/pick_ledger.py` | **今日优选每日对账单**：每天最后一轮(14:57)推哪 3 只→买入价→当日/次日真实收益，写 `logs/pick_ledger.csv` 供周复盘；⚠ 与"全天每轮回放+1.47%"口径不同（每轮买入实盘做不到） |
+| `scripts/pick_timing_probe.py` | **买入时点探针**：同一批规则在不同时点(10:30~14:57)买入的当日/次日收益，回答"哪个时点买才有用"（15天回放：越早越好、次日卖全亏） |
+| `scripts/cs_pick_replay.py` | 横截面「今日优选池」准入判据回放（只读；`--date D` 看单日池成员 · `--min-seen` `--max-pct` `--top-n` 换阈值试算） |
 | `scripts/profit_ledger.py` | 收益账本：按某规则买入实际拿到多少（扣真实成本） |
 | `scripts/ann_event_backtest.py` | 公告事件的历史样本外检验（v1 主线 / 榜外段可切换 · 关键词表 2026-11-11 扩充 · 配对 bootstrap + 逐日符号检验 + jackknife） |
 | `scripts/ann_cache_sync.py` | 公告缓存同步（m025）：候选票批量多码 1 请求 / 全市场按日回填 / 旧 JSON 迁移；取数失败**不推进水位** |

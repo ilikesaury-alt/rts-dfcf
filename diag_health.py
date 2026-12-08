@@ -106,6 +106,34 @@ def print_db_size(conn: sqlite3.Connection, db_path: Path) -> None:
     )
 
 
+def print_label_gaps(conn: sqlite3.Connection) -> None:
+    """推荐次日标签空洞率（防 K 线断供复发）。
+
+    标签应由 backfill_kline.py 每日收盘后补齐；若某段时间的「已到期」标签大量
+    为空，说明回填链路断了（2026-12-08 曾因脚本从未自动跑 + 45 天窗口 bug
+    累积 564 行空洞）。只统计信号日 +5 自然日 < 今天的行（近期标签尚未到期不算）。
+    """
+    from datetime import date, timedelta
+
+    matured = (date.today() - timedelta(days=5)).isoformat()
+    print("\n=== 次日标签空洞率（防回填断供）===")
+    rows = conn.execute(
+        "SELECT substr(date,1,7) m, COUNT(*) n, "
+        "SUM(CASE WHEN next_day_pct IS NULL THEN 1 ELSE 0 END) empty "
+        "FROM recommendations WHERE date <= ? GROUP BY m ORDER BY m",
+        (matured,),
+    ).fetchall()
+    flagged = False
+    for r in rows:
+        pct = (r["empty"] or 0) / r["n"] * 100 if r["n"] else 0.0
+        mark = "  <== 回填可能断了" if pct > 2.0 else ""
+        if pct > 2.0:
+            flagged = True
+        print(f"  {r['m']}: 空 {r['empty']}/{r['n']} = {pct:.1f}%{mark}")
+    if flagged:
+        print("  [!] 空洞率>2%：跑 python backfill_kline.py --days 400 补齐后重算")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--db", default=str(DB), help="SQLite 路径（默认仓库根 scanner.db）")
@@ -118,6 +146,7 @@ def main(argv: list[str] | None = None) -> int:
         print_quality(conn)
         print_category_counts(conn)
         print_daily_totals(conn)
+        print_label_gaps(conn)
         print_db_size(conn, db_path)
     finally:
         conn.close()

@@ -182,14 +182,17 @@ def backfill(dry_run: bool = False, days: int = 60, verbose: bool = True) -> dic
         # 第三步：重算 outcomes
         if verbose:
             print("[backfill] 重算 recommendations.next_day_pct/fwd_3d/fwd_5d ...")
-        stats["outcomes_updated"] = backfill_outcomes(conn, dry_run=False)
+        # since_days=0：本脚本是修数/迁移工具，必须全量重算。默认 45 天窗口是给
+        # 实时扫描主循环用的（历史行 K 线早已定稿）；若沿用它会让窗口外补齐的
+        # 老 K 线永远填不回标签（2026-12-08 实测：125 行老标签因此长期空洞）。
+        stats["outcomes_updated"] = backfill_outcomes(conn, dry_run=False, since_days=0)
         if verbose:
             print(f"[backfill] 重算 {stats['outcomes_updated']} 条 recommendations")
 
         # 落选票 outcome 回填（Phase 1 观测闭环：硬过滤审计，避免幸存者偏差）
         if verbose:
             print("[backfill] 重算 scan_rejections.next_day_pct/fwd_3d/nd10_pct ...")
-        stats["rejection_outcomes_updated"] = backfill_rejection_outcomes(conn, dry_run=False)
+        stats["rejection_outcomes_updated"] = backfill_rejection_outcomes(conn, dry_run=False, since_days=0)
         if verbose:
             print(f"[backfill] 重算 {stats['rejection_outcomes_updated']} 条 scan_rejections")
 

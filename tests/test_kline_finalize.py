@@ -204,3 +204,36 @@ class TestBackfillSelectRowsToWrite:
         rows = backfill_kline._select_rows_to_write(kline, missing, today)
 
         assert [r["date"] for r in rows] == ["2026-08-14"]
+
+
+class TestBackfillFullRecalc:
+    """回填脚本是修数工具，必须全量重算（since_days=0）。
+
+    2026-12-08：脚本默认 using 45 天窗口，导致窗口外补齐的老 K 线永远填不回
+    标签（125 行老标签长期空洞）。守护两处调用都显式传 since_days=0。
+    """
+
+    def test_both_outcome_backfills_use_full_window(self, monkeypatch):
+        captured = []
+
+        def fake_outcomes(conn, dry_run=False, since_days=None):
+            captured.append(("recommendations", since_days))
+            return 0
+
+        def fake_rejections(conn, dry_run=False, since_days=None):
+            captured.append(("scan_rejections", since_days))
+            return 0
+
+        monkeypatch.setattr(backfill_kline, "backfill_outcomes", fake_outcomes)
+        monkeypatch.setattr(backfill_kline, "backfill_rejection_outcomes", fake_rejections)
+        # 给一只推荐票，但让缺口集合为空 → 跳过 API 拉取，直接走到重算步
+        monkeypatch.setattr(
+            backfill_kline, "_get_recommended_symbols",
+            lambda conn: {"300999": ["2026-05-28"]},
+        )
+        monkeypatch.setattr(backfill_kline, "_get_existing_kline_dates", lambda conn, sym: set())
+        monkeypatch.setattr(backfill_kline, "_expected_date_range", lambda rec_dates, days: set())
+
+        backfill_kline.backfill(dry_run=False, verbose=False)
+
+        assert captured == [("recommendations", 0), ("scan_rejections", 0)]

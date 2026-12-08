@@ -80,6 +80,9 @@ python -m scanner.hot_watch --offline-demo   # 12 条内置样本逐条核对，
 **退池类别**（`comeback` 0.028 / `pool_pick` 0.021，均低于默认 0.078）已从先验表删除、
 注册表保留条目只翻 `live_produced=False`（`pullback` 同理，勿删）。守卫
 `test_retired_categories_are_absent_from_prior_table`；表外类别在 push_gate 必判 C 档。
+🔴 **用户 2026-12-08 定稿真实口径 =「盘中买→当日收盘」**（次日卖是执行层）。⚠ 主线 recommendations 在该口径下**所有现役类别均负期望**（追飙升榜=盘中追高），**别把「类别·先验」列直接换成日内收益**——它会变成一片负数且不再是"类别好坏"。用户决策：不建验证框架，只对账——见下方两条。
+🔴 **+1.47% 是「全天每轮」口径的幻觉**（一天 450 次机会里事后挑，实盘做不到）；`scripts/pick_ledger.py` 按**每天最后一轮 14:57**（你实际看到的版本）对账：当日均 **−0.01%**、次日均 **−2.21%**（n=45）。引用日内收益必须标明"每轮"还是"最后一轮"，不得混用。
+🔴 **买得越早越好、次日卖全亏**（`scripts/pick_timing_probe.py`，15天回放）：当日均 10:30 +4.51%/11:30 +2.00% → 14:57 +0.04%；次日收益所有时点均负（−1.74%~−3.04%）。「盘中买→次日卖」在回放里**没有任何时点能赚次日钱**；只有"早买+当日收盘卖"有正收益，但 10:30 样本仅 8（多来自粘性跨日票），稳健性存疑。
 
 ## 单源纪律（改前必读）
 
@@ -101,6 +104,7 @@ python -m scanner.hot_watch --offline-demo   # 12 条内置样本逐条核对，
 
 ## 硬规则 / 易踩坑
 
+- **每日收盘后必跑 `python backfill_kline.py --days 400`**：主循环只定稿今日 bar、不补历史缺口；掉榜票次日 K 线永久缺失 → 标签空洞（2026-12-08 累积 564 行，根因是脚本从未自动跑 + 默认 45 天窗口 bug，已修为全量重算）。`diag_health.py` 看空洞率、`scripts/verify_label_integrity.py` 查前视。
 - **公告缓存读侧必须 `notice_date <= signal_date`**（`scanner/announcement_cache.py`，m025）：缓存天然含未来公告，不过滤即前视；水位失败不推进、缺水位/过期须告警，别把「没取到」读成「没有公告」。
 - **WAL 库备份不能 `cp`**：必须 `sqlite3` Online Backup API（`src.backup(dst)`）或先
   `PRAGMA wal_checkpoint(TRUNCATE)`；**备份后必须校验行数**。
@@ -265,7 +269,7 @@ scanner/
   crosssection.py           # 创业板全集横截面观察层（≡ 段；并列层，见上节）
   crosssection_view.py      # ≡ 段纯渲染/排序投影（画像/分节/列/两道展示闸，三出口共用）
   crosssection_store.py     # ≡ 段落库/次日标签/离线读（不持进程内状态）
-  crosssection_daily.py     # ≡ 段日级组：「今日优选池」（首次满足冻结·准入不排名）
+  crosssection_daily.py     # ≡ 段日级组：「今日优选池」（每轮现算·准入不排名·不落库）
   mainboard_launch_watch.py # 主板连扳启动点观察区（◆ 段；纯展示、不写库、不进飞书；形态标签7类+启动判据2条）
   announcement_cache.py     # 公告缓存单源（m025）：读侧无前视 + 水位；替掉按票冻结的 12MB JSON
   announcement_prefetch.py  # 候选票公告预取（m025 写侧·主循环旁路）：daemon 线程 + 按票/整批节流
