@@ -49,6 +49,7 @@ from scanner.pipeline import (
     split_and_sort_categories,
 )
 from scanner.rank_trend import update_rank_history
+from scanner.round_profiler import stage as _prof_stage
 from scanner.sector import get_sector_clusters
 from scanner.trading_session import is_trading_time
 from scanner.utils import EXTERNAL_FAILURES
@@ -114,6 +115,7 @@ def scan_with_raw(raw: list[dict], conn: sqlite3.Connection, adapter) -> ScanRes
     stale_syms = [sym for sym, c in session_state.today_pool.items() if c.is_stale]
     mc_syms = list({s.symbol for s in gem_stocks} | set(stale_syms))
     market_caps = adapter.fetch_market_caps_batch(mc_syms) if mc_syms else {}
+    _prof_stage("sw_marketcap")
     # 市值缓存兜底（2026-08-20）：批量查询全失败时回退陈旧缓存，避免 小而美 规则
     # 整轮静默失效。fetch 成功即落库；全失败按"盘中限当日、非交易放宽到 N 天"取陈旧值。
     used_stale_mc = False
@@ -152,6 +154,7 @@ def scan_with_raw(raw: list[dict], conn: sqlite3.Connection, adapter) -> ScanRes
     kline_deadline = now_beijing().timestamp() + KLINE_FETCH_DEADLINE
     quality_stats: dict = {}
     klines = fetch_all_klines(conn, adapter, gem_stocks_filtered, deadline=kline_deadline, stats=quality_stats)
+    _prof_stage("sw_kline")
 
     clusters = get_sector_clusters(gem_stocks_filtered)
 
@@ -203,6 +206,7 @@ def scan_with_raw(raw: list[dict], conn: sqlite3.Connection, adapter) -> ScanRes
         from scanner.market_extra import collect_market_extra
 
         market_extra = collect_market_extra(conn, [c.stock.symbol for c in all_candidates])
+        _prof_stage("sw_market_extra")
     except EXTERNAL_FAILURES as e:
         print(f"  [!] 行情增强数据收集失败（忽略，不影响扫描）: {e}")
 
@@ -214,6 +218,7 @@ def scan_with_raw(raw: list[dict], conn: sqlite3.Connection, adapter) -> ScanRes
         from scanner.fundamentals import collect_fund_risk
 
         fund_risk = collect_fund_risk(conn, [c.stock.symbol for c in all_candidates])
+        _prof_stage("sw_fund_risk")
         if fund_risk:
             names = "、".join(
                 f"{c.stock.name}({c.stock.symbol})" for c in all_candidates if c.stock.symbol in fund_risk
@@ -260,6 +265,7 @@ def scan_with_raw(raw: list[dict], conn: sqlite3.Connection, adapter) -> ScanRes
             )
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
+        _prof_stage("sw_parallel_fetch")
 
     # 分时趋势摘要写入候选维度（盘中操作纪律 rule 3/5/7 数据源，纯展示不参与评分）
     attach_minute_trends(all_candidates, minute_trends)
@@ -346,6 +352,7 @@ def scan_with_raw(raw: list[dict], conn: sqlite3.Connection, adapter) -> ScanRes
             [c.stock.symbol for c in all_candidates],
             gem_stocks_filtered,
         )
+        _prof_stage("sw_driving_concept")
         for c in all_candidates:
             c.driving_concept = driving_map.get(c.stock.symbol, "")
     except EXTERNAL_FAILURES as e:

@@ -104,6 +104,9 @@ class ResearchContext:
     _lock: Any = field(default=None, repr=False)  # threading.Lock（惰性建，避免模块级依赖）
     _tl: Any = field(default=None, repr=False)  # threading.local：每线程一条连接
     _db_path: str | None = field(default=None, repr=False)  # None=未探测；""=非文件库
+    # session 独立锁：**不能**复用 _lock —— cached() 持 _lock 调 producer，
+    # 而 producer 内部会 get_session()（如 get_realtime_quote）⇒ 可重入死锁。
+    _session_lock: Any = field(default=None, repr=False)
 
     def get_session(self) -> Any:
         """懒加载雪球 session（工具需要原始 session 的：报价 / 榜单 / K 线）。
@@ -112,11 +115,23 @@ class ResearchContext:
         没有公开的 session 属性（内部是 `_get_session()`），从外部取会 `AttributeError`
         —— 2026-11-03 实测踩到（`FallbackAdapter object has no attribute 'session'`）。
         这里直接用 `api.make_session()`，与主循环同一条握手路径。
+
+        ⚡ 并发安全（2026-12-09）：同轮多个工具并行调用时，若各自看到 `session is None`
+        就都会握手一次（`make_session` 实测 2.8~3.2s/次）⇒ demo 首轮 5 工具并行
+        实测握手 6 次、耗时 9.4s（NOT 最慢工具的 3.8s）。用 double-check 锁保证
+        一次调研只握手一次 —— 所有工具拿到同一个已握手 session，与串行行为一致，
+        零口径变化。`_locks()` 的锁与 `_cache` 共用（本来就是同款一次性懒建）。
         """
         if self.session is None:
-            from scanner.api import make_session
+            if self._session_lock is None:
+                import threading
 
-            self.session = make_session()
+                object.__setattr__(self, "_session_lock", threading.Lock())
+            with self._session_lock:
+                if self.session is None:  # double-check：等锁期间可能已被别的线程建好
+                    from scanner.api import make_session
+
+                    self.session = make_session()
         return self.session
 
     def _locks(self) -> Any:

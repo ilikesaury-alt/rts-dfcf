@@ -1584,3 +1584,62 @@ def test_freshness_marks_stale_print_snapshot(monkeypatch):
     out = cli._freshness("11:29:49")
     assert "数据 40 分钟前" in out and "非实时" in out
     assert cli._freshness("") == ""
+
+
+def test_research_context_session_handshake_once_under_concurrency(monkeypatch):
+    """同轮多工具并行时雪球 session 只能握手一次（否则 5×3s 握手叠加拖慢整轮）。
+
+    回归 2026-12-09 修复：get_session 原无锁，6 线程并发各自握手 6 次。
+    且 session 必须用**独立锁**（不能复用 _lock）—— cached() 持 _lock 调
+    producer，而 producer 内部会 get_session()，共用会可重入死锁。
+    """
+    import threading
+    import time
+
+    import scanner.ai_digest.research as R
+
+    calls: list[int] = []
+    calls_lock = threading.Lock()
+
+    def _fake_make_session():
+        with calls_lock:
+            calls.append(1)
+        time.sleep(0.05)  # 放大握手窗口，确保竞态若存在一定被触发
+        return object()
+
+    monkeypatch.setattr("scanner.api.make_session", _fake_make_session)
+    conn = sqlite3.connect(":memory:")
+    ctx = R.ResearchContext(conn=conn)
+    barrier = threading.Barrier(6)
+
+    def _worker():
+        barrier.wait()
+        ctx.get_session()
+
+    try:
+        threads = [threading.Thread(target=_worker) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=5)
+        assert all(not t.is_alive() for t in threads), "get_session 并发死锁"
+        assert len(calls) == 1, f"握手应只 1 次，实际 {len(calls)} 次"
+        # 所有线程拿到同一个 session 对象
+        assert ctx.get_session() is ctx.session
+    finally:
+        conn.close()
+
+
+def test_research_context_cached_producer_can_call_get_session(monkeypatch):
+    """cached() producer 内调 get_session 不得死锁（session 独立锁守卫）。"""
+    import scanner.ai_digest.research as R
+
+    monkeypatch.setattr("scanner.api.make_session", lambda: object())
+    conn = sqlite3.connect(":memory:")
+    ctx = R.ResearchContext(conn=conn)
+    try:
+        # 若 session 复用 _lock，这里 producer 内 get_session 会可重入死锁
+        result = ctx.cached("k", lambda: "ok" if ctx.get_session() is not None else "bad")
+        assert result == "ok"
+    finally:
+        conn.close()

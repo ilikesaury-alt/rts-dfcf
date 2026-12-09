@@ -57,6 +57,38 @@ _fund_risk_lock = threading.Lock()
 _ths_progress: dict[str, dict] = {}
 _ths_progress_lock = threading.Lock()
 
+# ── 冷启动预热（性能，2026-12-09）──────────────────────────────────────────
+# 首轮问财/THS 拉取实测 17.8s（THS 估值增量预算 25s + 失败降级问财再等），
+# 同步阻塞在 scan_with_raw 里 ⇒ 首屏慢 ~50s（见 logs/round_profile.jsonl）。
+# 本模块状态和缓存全是线程安全的（_fund_risk_lock / _ths_progress_lock），
+# 且 fetch_fund_risk_map 不碰 conn ⇒ 可在 daemon 线程预热，结果写进同一缓存。
+# 宽限期内 collect_fund_risk 若缓存未就绪就直接 fail-open（本模块既有语义：
+# 财务风险只做排除式过滤、失败不误杀），不阻塞主循环等预热。
+# 未调 start_fund_risk_warmup 时 _warmup_until=0 ⇒ 行为与改前逐字节一致（测试零影响）。
+_warmup_until = 0.0  # 预热宽限期截止时刻（time.time）；期内缓存空则跳过同步拉取
+
+
+def start_fund_risk_warmup() -> None:
+    """起后台 daemon 线程预热当日财务风险缓存。主循环启动时调一次。
+
+    幂等：重复调用只设宽限期、不重复起线程。预热线程内部走完整的
+    fetch_fund_risk_map（THS 增量 + 问财兜底），结果落 _fund_risk_cache，
+    后续扫描轮自然命中。异常在 fetch_fund_risk_map 内部已全部吞掉。
+    """
+    global _warmup_until
+    if not ENABLE_FUND_RISK:
+        return
+    _warmup_until = time.time() + FUND_RISK_FETCH_TIMEOUT + FUND_RISK_FAIL_TTL_SEC
+
+    def _warm() -> None:
+        try:
+            fetch_fund_risk_map()
+        except Exception as e:  # noqa: BLE001  后台预热线程兜底，绝不外抛
+            logger.warning("财务风险预热线程异常（不影响主循环）: %s: %s", type(e).__name__, e)
+
+    t = threading.Thread(target=_warm, name="fund-risk-warmup", daemon=True)
+    t.start()
+
 _logged_missing = False  # pywencai 未安装告警只打一次，避免每轮刷屏
 
 # THS 主源静默失败点的告警节流：{reason: 上次告警时刻}。
@@ -322,6 +354,10 @@ def collect_fund_risk(conn, symbols: list[str]) -> dict[str, str]:
     if not ENABLE_FUND_RISK:
         return {}
     if not symbols:
+        return {}
+    # 冷启动预热宽限期：后台线程正在拉，缓存还没好 ⇒ 本轮 fail-open 跳过，
+    # 不阻塞主循环等 17.8s。预热完成后缓存命中，下轮照常过滤（见 start_fund_risk_warmup）。
+    if time.time() < _warmup_until and _cache_get() is None:
         return {}
     uniq = list(dict.fromkeys(symbols))
     fetched = fetch_fund_risk_map()

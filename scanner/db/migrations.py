@@ -834,6 +834,34 @@ def _up_crosssection_act_days(conn: sqlite3.Connection) -> None:
     )
 
 
+def _check_market_extra_date_index(conn: sqlite3.Connection) -> bool:
+    # 测试 mini schema 的 market_extra_cache 可能没有 updated 列 ⇒ 视为无需该索引。
+    return _has_column(conn, "market_extra_cache", "updated") and _has_index(
+        conn, "idx_mec_type_date_updated"
+    )
+
+
+def _up_market_extra_date_index(conn: sqlite3.Connection) -> None:
+    """m031（2026-12-09）：market_extra_cache 复合索引 (data_type, date, updated)。
+
+    用途：`volume_bias.reference_dates` 每轮按 `data_type='fund_flow' AND date<?`
+    分组取各日 `MAX(updated)`。原有索引 `idx_mec_type_sym_date(data_type, symbol, date)`
+    前缀不匹配 GROUP BY date ⇒ 退化为「全表扫描 + TEMP B-TREE 排序」，实测
+    2.5 万行表单次 3.1~4.2s（量比去偏每轮都跑，慢轮埋点 ob_snapshot 3~6s）。
+    本索引让该查询走 COVERING INDEX（data_type=? AND date<?），实测 3 次
+    13.3s → 0.000s。纯索引、不改任何查询语义或口径。
+
+    ⚠ `CREATE INDEX IF NOT EXISTS` ⇒ 可重复执行；表大时建索引需短暂写锁。
+    ⚠ 表不存在时跳过（表由 schema.init_db 建，不是迁移建的）。
+    """
+    if not _has_column(conn, "market_extra_cache", "updated"):
+        return  # 残缺/测试 mini schema：缺列则无处建索引，跳过（非生产库）
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_mec_type_date_updated "
+        "ON market_extra_cache(data_type, date, updated)"
+    )
+
+
 # ── 迁移总表（顺序即执行顺序；只在末尾追加）──
 MIGRATIONS: list[Migration] = [
     add_column(
@@ -1024,6 +1052,12 @@ MIGRATIONS: list[Migration] = [
         desc="crosssection_signal 补跨日活跃维度 act_days_10（近 N 交易日在 p95+ 出现的天数）+ 重建语义视图",
         check=_check_crosssection_act_days,
         up=_up_crosssection_act_days,
+    ),
+    Migration(
+        id="m031_market_extra_date_index",
+        desc="market_extra_cache 索引 (data_type, date, updated)：量比去偏 reference_dates 的 GROUP BY date 从全表扫描降为覆盖索引",
+        check=_check_market_extra_date_index,
+        up=_up_market_extra_date_index,
     ),
 ]
 

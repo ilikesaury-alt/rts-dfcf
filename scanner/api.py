@@ -717,27 +717,35 @@ def fetch_hot_quotes_batch(session: requests.Session, symbols: list[str], batch_
     2 个请求即可覆盖 100 只候选——替代原 rts-xueqiu 逐票 quote.json（60+ 请求/轮，
     实测 21s+，会显著拖长主线 60s 刷新节拍）。
 
+    ⚡ 批次并发（性能）：原先串行 for 循环拉 N 批（实测 offboard 100 票 = 2 批
+    串行 ~3.4s，占单轮墙钟 ~45%）。改为 ThreadPoolExecutor 并发拉全部批次——
+    输入输出完全不变（结果仍合并成一个 dict，键为 symbol、顺序无关），仅把
+    网络等待重叠。请求速率仍由全局 `_throttle`（0.15s 锁内占槽）严格限流，
+    session 重建由 `_session_refresh_lock` 保护——并发安全（项目 parallel_fetch
+    早已用 6 线程并发调同一 adapter，同款先例）。
+
     fail-open：单批失败跳过该批（不影响其余批次），全失败返回空 dict 由调用方降级。
     """
     if not symbols:
         return {}
 
-    result: dict[str, dict] = {}
-    for i in range(0, len(symbols), batch_size):
-        batch = symbols[i : i + batch_size]
+    batches = [symbols[i : i + batch_size] for i in range(0, len(symbols), batch_size)]
+
+    def _fetch_batch(batch: list[str]) -> dict[str, dict]:
         url = f"https://stock.xueqiu.com/v5/stock/batch/quote.json?symbol={','.join(batch)}"
         try:
             resp = _request_with_retry(session, url)
             payload = resp.json()
         except EXTERNAL_FAILURES as e:
-            logger.warning("hot_watch 批量行情补全失败(批次%d): %s", i // batch_size + 1, e)
-            continue
+            logger.warning("hot_watch 批量行情补全失败(批次 %s): %s", ",".join(batch[:3]), e)
+            return {}
 
         data = payload.get("data") if isinstance(payload, dict) else None
         items = (data or {}).get("items") if isinstance(data, dict) else None
         if items is None and isinstance(data, dict):
             # {symbol: {"quote": {...}}} 形态：规整为 items 统一处理
             items = [{"quote": v.get("quote", v)} for v in data.values() if isinstance(v, dict)]
+        out: dict[str, dict] = {}
         for item in items or []:
             if not isinstance(item, dict):
                 continue
@@ -747,7 +755,20 @@ def fetch_hot_quotes_batch(session: requests.Session, symbols: list[str], batch_
             sym = str(q.get("symbol") or "")
             if not sym:
                 continue
-            result[sym] = {k: q.get(k) for k in _HOT_QUOTE_FIELDS}
+            out[sym] = {k: q.get(k) for k in _HOT_QUOTE_FIELDS}
+        return out
+
+    result: dict[str, dict] = {}
+    # 并发度 = 批次数（上限 8，避免极端入参开过多线程）；限流仍由 _throttle 把关。
+    if len(batches) <= 1:
+        partials = [_fetch_batch(batches[0])] if batches else []
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(8, len(batches))) as pool:
+            partials = list(pool.map(_fetch_batch, batches))
+    for part in partials:
+        result.update(part)
 
     if not result:
         logger.warning("hot_watch 批量行情补全返回空（全部批次失败）")

@@ -200,6 +200,7 @@ class TestMigrationCatalog:
             "m028_crosssection_archive",
             "m029_crosssection_views",
             "m030_crosssection_act_days",
+            "m031_market_extra_date_index",
         ]
 
     def test_every_migration_has_desc(self):

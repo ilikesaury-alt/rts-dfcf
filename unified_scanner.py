@@ -65,6 +65,7 @@ from scanner.database import (
 )
 from scanner.display import display
 from scanner.feishu import crosssection_has_content, push_feishu
+from scanner.fundamentals import start_fund_risk_warmup
 from scanner.historical_watch import run_historical_watch
 from scanner.hot_watch import run_hot_watch
 from scanner.log_utils import log_results
@@ -74,6 +75,7 @@ from scanner.onboard_anomaly import run_onboard_anomaly
 from scanner.orchestrator import scan_with_raw
 from scanner.panel_md import save_panel_round
 from scanner.ranking_snapshot import persist_ranking_snapshot
+from scanner.round_profiler import RoundProfiler, profiler_enabled
 from scanner.single_instance import SingleInstanceError, SingleInstanceLock, stop_existing_scanners
 from scanner.terminal_copy import capture_stdout, hotkey_hint, install_hotkey
 from scanner.trading_session import (
@@ -470,6 +472,9 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
     """单进程扫描循环。"""
     conn = init_db()
     adapter = get_adapter()
+    # 财务风险冷启动预热（性能）：首轮问财/THS 拉取实测 17.8s，挪到后台线程；
+    # 宽限期内主循环 fail-open 跳过该过滤（既有语义），预热完成后自然命中缓存。
+    start_fund_risk_warmup()
 
     print(f"  雪球飙升榜扫描器  |  每{interval}s刷新  |  DB: {DB_PATH}")
     print(f"  新面孔: 过去{NEW_FACE_LOOKBACK_DAYS}天未出现 = 新  |  交易时段: 09:30-11:30 / 13:00-15:00")
@@ -532,6 +537,8 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
     # 进程内单调轮号：仅供面板**展示**与幂等覆盖列，任何「取最新一轮」的判定都用
     # (date, time) —— 重启后 seq 重排会读到旧轮（design §5.1 复核修 2）。
     round_seq = 0
+    # 分阶段计时（RTS_ROUND_PROFILE=1 才生效，默认关闭零开销）：纯观测、不改口径。
+    _prof = RoundProfiler(enabled=profiler_enabled())
 
     try:
         while True:
@@ -543,6 +550,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                 # 本轮起始时刻（2026-09-11）：交易分支末尾的倒计时据此扣除本轮
                 # 扫描耗时，使实际刷新周期稳定在 interval 秒，而非 interval+耗时。
                 _round_started = time.monotonic()
+                _prof.start()
                 now = now_beijing()
                 if not is_trading_time(now):
                     # 连接自愈前置（2026-09-04 审查修复）：非交易分支此前直接用 conn，
@@ -576,11 +584,14 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                 conn = _ensure_conn(conn)
 
                 xq_raw = adapter.fetch_biaosheng()
+                _prof.mark("biaosheng")
                 # 横截面观察层（2026-11-13）：放在榜单熔断判断**之前** —— 即使雪球
                 # 榜空（`continue` 跳过整轮），东财创业板全集的快照与信号仍要记，
                 # 这样本层与飙升榜真正解耦。异常已在接线点内 fail-open。
                 _observe_crosssection(conn, adapter, xq_raw or [])
+                _prof.mark("crosssection")
                 _observe_mainboard_launch(conn, adapter, xq_raw or [])
+                _prof.mark("mainboard")
                 if not xq_raw:
                     print("\r  [!] 飙升榜数据为空，等待刷新...", end="", flush=True)
                     time.sleep(interval)
@@ -601,6 +612,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                     print(f"  [!] 榜单可观测性落库失败: {e}")
 
                 res = scan_with_raw(xq_raw, conn, adapter)
+                _prof.mark("scan_with_raw")
                 new_faces = res.new_faces
                 momentum = res.momentum
                 rebound_list = res.rebound
@@ -632,6 +644,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                     today_syms = {r["symbol"] for r in today_recs}
                     if today_syms:
                         extra = adapter.fetch_market_caps_batch(list(today_syms))
+                        _prof.mark("relive_quotes")
                         for sym, d in extra.items():
                             # 行情降级条目（current<=0，如停牌/字段缺失被强转 0）不入
                             # live_quotes：0.00% 会被 mark_reversed 误当"已转负"、被
@@ -669,6 +682,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                 if HOT_WATCH_ENABLED:
                     try:
                         hot_rows = run_hot_watch(adapter, conn, xq_raw, top_n=HOT_DISPLAY_TOP)
+                        _prof.mark("hot_watch")
                     except EXTERNAL_FAILURES as e:
                         # 本区是独立观察维度，外部取数失败不拖累主线；编程错误冒泡到主循环
                         print(f"  [!] 沪深飙升区跳过: {type(e).__name__}: {e}")
@@ -699,6 +713,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                             top_n=OFFBOARD_DISPLAY_TOP,
                             bias_out=_bias_box,
                         )
+                        _prof.mark("offboard")
                     except EXTERNAL_FAILURES as e:
                         print(f"  [!] 飙升榜外段跳过: {type(e).__name__}: {e}")
                         _log_exception("offboard_watch 独立区异常", e)
@@ -725,6 +740,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                             # 复用榜外段本轮算出的 k（榜外段没跑则退回本段自算）
                             bias=_bias_box[0] if _bias_box else _BIAS_UNSET_FROM_MAIN,
                         )
+                        _prof.mark("onboard")
                     except EXTERNAL_FAILURES as e:
                         print(f"  [!] 榜内异动段跳过: {type(e).__name__}: {e}")
                         _log_exception("onboard_anomaly 独立区异常", e)
@@ -752,6 +768,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                             exclude_symbols=today_syms,
                             top_n=HIST_DISPLAY_TOP,
                         )
+                        _prof.mark("historical")
                     except EXTERNAL_FAILURES as e:
                         print(f"  [!] 前日v1回捞区跳过: {type(e).__name__}: {e}")
                         _log_exception("historical_watch 独立区异常", e)
@@ -780,6 +797,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
 
                 # 真实市场指数（创业板指 pct）：供市况标签与板块建议，缓存命中无额外请求。
                 _market_pct = adapter.fetch_market_index()
+                _prof.mark("pre_display")
                 # 面板文本采集（tee stdout）：渲染时把「打印出去的东西」原样记下来，
                 # 供按 c 复制用（不重渲染、不重算 ⇒ 复制到的与屏幕所见逐字一致）。
                 with capture_stdout():
@@ -813,6 +831,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                             print(mainboard_launch_watch.format_terminal_block())
                         except EXTERNAL_FAILURES as e:
                             logger.warning("主板启动点块渲染跳过（不影响主循环）: %s: %s", type(e).__name__, e)
+                _prof.mark("display")
                 # 快照本轮榜单排名供下一轮展示排名变化（上一轮为 None 时显示纯名次）。
                 last_ranks = dict(current_rank_map)
                 # 面板逐轮存档（<LOG_DIR>/panel_md/股票池.md；fail-open，纯展示层）：
@@ -905,6 +924,8 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                         print(f"  📊 回填 {n} 条收益数据", end="", flush=True)
                 except Exception as e:
                     print(f"    [!] 回填失败: {type(e).__name__}: {e}", flush=True)
+                _prof.mark("tail")
+                _prof.finish()
 
                 # 倒计时扣减本轮已耗时（2026-09-11）：原实现从固定的 interval 起算，
                 # 实际周期 = interval + 本轮扫描耗时（含 K 线/分时/概念三阶段，随候选数

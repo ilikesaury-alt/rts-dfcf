@@ -165,6 +165,7 @@ from scanner.hot_watch import is_hot_universe
 from scanner.market_extra import collect_market_extra, fetch_fund_flow_rank
 from scanner.models import make_kline_bar
 from scanner.offboard_flow import load_flow_history, sum_main_net
+from scanner.round_profiler import stage as _prof_stage
 from scanner.trading_session import is_trading_day, trading_minutes_elapsed
 from scanner.trend_beauty import DAILY_BEAUTY_MIN_BARS
 from scanner.utils import EXTERNAL_FAILURES, accum_5d, is_st, to_float
@@ -1631,6 +1632,7 @@ def run_offboard_watch(
             logger.warning("B段实时资金流补拉失败（退化为快照 main_pct/vol_ratio）: %s", e)
             ff_map = {}
         _apply_live_fund_flow(snapshot, ff_map)
+    _prof_stage("ob_snapshot")
 
     # 🔴 量比去偏（2026-11-05）：把**上报量比**换算成「按当前进度折算的全天口径」。
     # 上报量比 = 当日累计量 ÷（近 5 日均每分钟量 × 已交易分钟数），开盘头几分钟的
@@ -1706,6 +1708,7 @@ def run_offboard_watch(
     # 实时资金流覆盖刷成新鲜值（f10 同口径），故此排序消费的是实时量比。
     prefilter.sort(key=lambda s: -(to_float(snapshot[s].get("vol_ratio"), 0.0) or 0.0))
     live_ok = _refresh_with_live_quotes(adapter, snapshot, prefilter[:OFFBOARD_LIVE_QUOTE_LIMIT])
+    _prof_stage("ob_quotes")
     if live_ok:
         # 覆盖后名称可能更新（`_apply_live_quote` 会刷 name），合并进names ——
         # 通用门的 ST 判定与展示都读它。
@@ -1732,6 +1735,7 @@ def run_offboard_watch(
         backfill_next_day(conn, adapter)
     except EXTERNAL_FAILURES as e:
         logger.warning("B段次日收益回填失败（不影响本轮）: %s", e)
+    _prof_stage("ob_backfill")
 
     # 拒绝留痕（2026-09-22 / 迁移 m017）：gate 段的 rejects 原先被 `_rejects` 丢弃、
     # 分层段的理由只写进 `c.reasons` 就地消失 ⇒ 只剩幸存者样本，任何阈值调整无从证伪。
@@ -1756,6 +1760,7 @@ def run_offboard_watch(
         # 补取额度优先给严格候选；留存票追加在额度之后（数量有 DWELL_MAX 封顶）。
         attempted = {c.symbol for c in cands[:OFFBOARD_KLINE_FETCH_LIMIT]} | {c.symbol for c in retained}
         klines = load_offboard_klines(conn, adapter, all_syms, fetch_symbols=attempted)
+    _prof_stage("ob_klines")
 
     passed: list[OffboardCandidate] = []
     tier_rejects: list[tuple[str, str]] = []
@@ -1795,6 +1800,7 @@ def run_offboard_watch(
     # 板块列（2026-09-22）：只对最终展示行取值 —— ②级 F10 补拉的量因此被压到
     # ≤ OFFBOARD_DISPLAY_TOP 只，且缓存命中时零请求（见 OFFBOARD_BOARD_FETCH 注释）。
     _attach_boards(top, conn)
+    _prof_stage("ob_board")
 
     # 终端打印快照（2026-11-03，m022）：落**这一轮实际要渲染的那几行**（含留存行）。
     # 与 `persist_round`（整日累加的过门账）刻意分开：AI 分析要的是「屏幕上最后显示
