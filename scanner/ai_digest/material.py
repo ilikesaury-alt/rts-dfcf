@@ -389,8 +389,11 @@ def render_material_items(m: OffboardMaterials) -> str:
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?")
 
 
-def unverified_numbers(text: str, user_prompt: str) -> list[str]:
-    """`text` 里出现、但 `user_prompt`（模型实际看到的素材）里找不到的数字（升序去重）。
+def unverified_numbers(text: str, reference_text: str) -> list[str]:
+    """`text` 里出现、但 `reference_text`（模型实际看到的一切文本）里找不到的数字。
+
+    `reference_text` 必须是**提示词全文 + 全部工具输出**：候选清单、本地特征块都在
+    提示词里，只传工具输出会把合法引用误判成编造（`_run_symbols` 曾踩过，2026-12-09 修）。
 
     非空 = 模型至少编了一个数 —— 输出侧必须把它**显式打出来**，而不是悄悄当没看见。
 
@@ -400,7 +403,7 @@ def unverified_numbers(text: str, user_prompt: str) -> list[str]:
     单位换算（元↔万↔亿）**不算容差**：那是模型自己做的算术，工具已直接给人读单位
     （`research._money`），模型照抄即可。
     """
-    material_values = sorted({float(s) for s in _NUM_RE.findall(user_prompt or "")})
+    material_values = sorted({float(s) for s in _NUM_RE.findall(reference_text or "")})
     out: set[str] = set()
     for token in _NUM_RE.findall(text or ""):
         try:

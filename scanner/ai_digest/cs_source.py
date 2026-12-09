@@ -26,6 +26,7 @@ from collections import defaultdict
 from typing import Any
 
 from scanner.ai_digest.panel import COLS_CROSSSECTION, PanelRegion, PanelSnapshot
+from scanner.ai_digest.source import _freshness
 from scanner.config_crosssection import CS_PCT_BAND_TOP, CS_PERSIST_MIN, CS_TOP_PERSIST
 from scanner.crosssection_view import (
     _GROUP_PERSIST,
@@ -56,6 +57,20 @@ def _num(v: Any) -> float | None:
 
 def _hhmm(seq: int) -> str:
     return f"{seq // 10000:02d}:{seq // 100 % 100:02d}"
+
+
+def _snapshot_caveat(day: str, hhmm: str, *, last_entry: bool = False) -> str:
+    """快照诚实性尾巴：数据龄期 + 现价/涨幅是当时快照值（三区 note 单源）。
+
+    note 经 `agent._region_lines` **原样进提示词**，是模型能看到的唯一新鲜度信息。
+    此前新鲜度只打在 CLI 的 `source_desc`（给人看），隔日快照在模型眼里没有时间戳。
+    """
+    age = _freshness(hhmm, day).removeprefix(" · ")
+    parts = [age] if age else []
+    if last_entry:
+        parts.append("该快照未必是最新轮")
+    parts.append("表内现价/涨幅/画像为快照当时值，非实时报价；实时值请自己调工具查")
+    return " · ".join(parts)
 
 
 def _load_rounds(
@@ -149,7 +164,8 @@ def build_cs_panel(
     note = (
         f"盘中快照 {day} {hhmm} · 只读 v_cs_intraday（无次日标签）· "
         f"在榜轮数降序取前 {limit} · **不是今日优选**（不套30轮/8%/资金闸）· "
-        f"画像单源 profile_text · 数据缺失处画像自动省略"
+        f"画像单源 profile_text · 数据缺失处画像自动省略 · "
+        f"{_snapshot_caveat(day, hhmm)}"
     )
     region = PanelRegion(
         title=f"横截面异动 · 盘中快照（在榜轮数降序 Top{limit}）",
@@ -232,7 +248,8 @@ def build_cs_persist_panel(
         f"持续判定 persist≥{CS_PERSIST_MIN}（_display_group 单源）{_top} · "
         f"跨轮持续=窗口内进入持续组的轮数，降序取前 {limit} · "
         f"当日轮次=最新轮累计 · 画像=最新轮快照（profile_text 单源）· "
-        f"**不是今日优选**（不套30轮/8%/资金闸）"
+        f"**不是今日优选**（不套30轮/8%/资金闸） · "
+        f"{_snapshot_caveat(day, hhmm)}"
     )
     region = PanelRegion(
         title=f"横截面异动 · 持续组跨轮（最近{len(win)}轮·持续次数降序{'·顶部' if top_only else ''} Top{limit}）",
@@ -331,7 +348,8 @@ def build_cs_terminal_panel(
         f"顶部轮数=pct≥{CS_PCT_BAND_TOP:g} 的轮次 · 两者跨轮取交集（不必同一轮）· "
         f"去重后按入组轮数降序取前 {limit}（不要求最新轮仍在榜）· "
         f"展示值=最后一次进组那轮快照，快照轮次如实标注（profile_text 单源）· "
-        f"**不是今日优选**（终端口径非优选口径）"
+        f"**不是今日优选**（终端口径非优选口径） · "
+        f"{_snapshot_caveat(day, hhmm, last_entry=True)}"
     )
     region = PanelRegion(
         title=f"横截面异动 · 终端持续组 ∩ 顶部（最近{len(win)}轮·入组次数降序 Top{limit}）",

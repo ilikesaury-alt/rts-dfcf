@@ -1381,17 +1381,35 @@ def build_tools() -> list[ToolSpec]:
     ]
 
 
-def run_tool(spec: ToolSpec, args: dict[str, Any], ctx: ResearchContext) -> str:
+class ToolOutput(str):
+    """带 `ok` 标记的工具输出文本。
+
+    `str` 子类 ⇒ 所有既有消费者（字符串比较、消息拼接、`_truncate`）零改动；
+    agent 侧用 `.ok` 取代「'失败' not in text[:40]」的字符串启发式。
+    """
+
+    ok: bool
+
+    def __new__(cls, text: str, ok: bool) -> "ToolOutput":
+        obj = super().__new__(cls, text)
+        obj.ok = ok
+        return obj
+
+
+def run_tool(spec: ToolSpec, args: dict[str, Any], ctx: ResearchContext) -> ToolOutput:
     """执行一个工具并返回给模型的文本（**永不抛异常** —— 失败要说人话）。"""
+    ok = True
     try:
         raw = spec.handler(args, ctx)
     except EXTERNAL_FAILURES as e:
         raw = f"工具 {spec.name} 查询失败：{type(e).__name__}（该数据本轮不可用）"
+        ok = False
     except (KeyError, TypeError, ValueError, AttributeError, IndexError) as e:
         # ⚠ 工具边界上**显式列出**常见数据形状错误，而不是「捕获所有异常」：
         #   一个工具挂掉不该让整轮调研作废（模型会看到「该工具不可用」并继续用别的），
         #   但也不能吞掉一切 —— 异常类型会写进返回文本。
         raw = f"工具 {spec.name} 数据形状异常：{type(e).__name__}（该数据本轮不可用）"
+        ok = False
     if not isinstance(raw, str):
         raw = json.dumps(raw, ensure_ascii=False, default=str)
-    return _truncate(raw)
+    return ToolOutput(_truncate(raw), ok)

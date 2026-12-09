@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from typing import TypedDict
+from typing import Any, TypedDict
+
+from scanner.config import now_beijing
 
 __all__ = [
     "BaselineStats",
@@ -33,6 +35,44 @@ __all__ = [
     "load_latest_view_offboard",
     "render_baseline_text",
 ]
+
+
+def _freshness(time_str: str, date_str: str = "", *, now: Any = None) -> str:
+    """快照时刻 → 「数据 X 分钟前 / 非实时」标注（CLI 与横截面 note 共用单源）。
+
+    用户要求输入是「最新的终端打印信息」：时刻必须可见，且午休主循环不刷 B 段时要
+    明说非实时，不能让几十分钟前的快照看起来像刚刚的行情。
+
+    ⚠ 必须带**日期**判定（2026-11-11 修）：此前只拿 `HH:MM:SS` 与当前时钟相减，
+    `max(0, ...)` 把跨日的负值吞成 0 ⇒ 昨天 14:55 的快照在「今天 13:59」被标成
+    「数据 0 分钟前」。而 `latest_print_snapshot` 是按 `date DESC` 取的，今天没跑扫描器
+    时它返回的就是昨天的快照 —— 正好落进这个假新鲜陷阱。
+
+    2026-12-08 起横截面 note 也复用本函数：此前新鲜度只打在 CLI 的 `source_desc`
+    （人看），模型在提示词里只看到 `date time`，隔日快照会被当成实时行情。
+    """
+    if not time_str or ":" not in time_str:
+        return ""
+    try:
+        parts = time_str.split(":")
+        # `PanelSnapshot.time`（横截面）是 HH:MM，终端打印快照是 HH:MM:SS —— 两者都要认，
+        # 否则横截面的 `source_desc` 静默拿到空串（2026-12-08 实测踩过）。
+        hh, mm, ss = (int(x) for x in (parts + ["0"] if len(parts) == 2 else parts))
+        current = now if now is not None else now_beijing()
+        if date_str:
+            from datetime import date as _date
+
+            y, mo, dd = (int(x) for x in date_str.split("-"))
+            snap_day = _date(y, mo, dd)
+            if snap_day != current.date():
+                # 跨日：不给「N 分钟前」，直接标日期，避免把隔夜快照读成实时。
+                days = (current.date() - snap_day).days
+                return f" · 快照为 {date_str} {time_str}（{days} 天前，非实时）"
+        age = max(0, (current.hour * 3600 + current.minute * 60 + current.second - (hh * 3600 + mm * 60 + ss)) // 60)
+        return f" · 数据 {age} 分钟前" + ("（非实时）" if age > 5 else "")
+    except (ValueError, TypeError):
+        return ""
+
 
 _COLUMNS = (
     "symbol",

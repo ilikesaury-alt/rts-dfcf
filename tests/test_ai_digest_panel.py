@@ -213,6 +213,12 @@ def test_panel_source_is_default_and_carries_all_columns(tmp_path, monkeypatch):
     # 不许回退到真实库：有面板就不该碰 DB 的榜外表。
     monkeypatch.setattr(cli, "resolve_db_path", lambda: str(tmp_path / "absent.db"))
     monkeypatch.setattr(cli, "connect_readonly", lambda _p: __import__("sqlite3").connect(":memory:"))
+    # `_resolve_rows` 已搬到 sources 模块：patch 目标跟着搬家。
+    monkeypatch.setattr("scanner.ai_digest.sources.resolve_db_path", lambda: str(tmp_path / "absent.db"))
+    monkeypatch.setattr(
+        "scanner.ai_digest.sources.connect_readonly",
+        lambda _p: __import__("sqlite3").connect(":memory:"),
+    )
 
     args = cli._parse_args(["--mode", "research"])
     info = cli._resolve_rows(args)

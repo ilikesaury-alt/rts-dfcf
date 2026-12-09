@@ -307,6 +307,7 @@ def _patch_post(monkeypatch, resp, sink):
         return resp
 
     monkeypatch.setattr(requests, "post", fake_post)
+    monkeypatch.setattr("scanner.ai_digest.llm._sleep", lambda _s: None)
 
 
 def _materials():
@@ -483,6 +484,7 @@ def test_panel_source_never_carries_crosssection(digest_db, monkeypatch, tmp_pat
     )
     monkeypatch.setattr(panel_mod, "parse_panel_md", lambda path: snap)
     monkeypatch.setattr(cli, "resolve_db_path", lambda: str(digest_db))
+    monkeypatch.setattr("scanner.ai_digest.sources.resolve_db_path", lambda: str(digest_db))
 
     args = cli._parse_args(["--source", "panel"])
     info = cli._resolve_rows(args)
@@ -618,6 +620,7 @@ def test_auto_source_prefers_newer_terminal_snapshot(digest_db, monkeypatch, tmp
     import scanner.config as cfgmod
 
     monkeypatch.setattr(cli, "resolve_db_path", lambda: str(digest_db))
+    monkeypatch.setattr("scanner.ai_digest.sources.resolve_db_path", lambda: str(digest_db))
     monkeypatch.setattr(cfgmod, "PANEL_MD_PATH", str(tmp_path / "nope.md"))
     args = cli._parse_args(["--demo"])
     args.demo = False

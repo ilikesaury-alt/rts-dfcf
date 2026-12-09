@@ -206,14 +206,14 @@ def _candidate_lines(candidates: list[dict[str, Any]]) -> list[str]:
 _SKIP_COLS = {"#", "代码", "名称"}
 
 
-def _region_lines(region: PanelRegion) -> list[str]:
+def _region_lines(region: PanelRegion, note_label: str = "本区口径（面板原文）") -> list[str]:
     """一个面板区 → 提示词行：**逐列原样**，不换算、不重排。"""
     cols = [c for c in region.columns if c not in _SKIP_COLS]
     lines = [
         f"【{region.title}】共 {len(region.rows)} 只；本区列：{' '.join(cols)}",
     ]
     if region.note:
-        lines.append(f"本区口径（面板原文）：{region.note}")
+        lines.append(f"{note_label}：{region.note}")
     for i, row in enumerate(region.rows, 1):
         # ⚠ 区名键不统一：B 段区用英文 `name`，横截面区用中文 `名称`
         #   （panel.py 解析 ≡ 区时按终端块的中文列名建行）。
@@ -258,7 +258,11 @@ def build_research_prompt(
             "横截面盘中快照", "横截面单轮盘中快照",
             "横截面持续组跨轮快照", "横截面终端持续组投影",
         )
-        _origin = origin if origin in _cs_origins else "终端面板最近一次打印的原文"
+        _is_cs = origin in _cs_origins
+        _origin = origin if _is_cs else "终端面板最近一次打印的原文"
+        # 横截面区是 v_cs_intraday 投影，不是股票池.md 面板原文 —— 标签如实写，
+        # 否则模型同时看到「终端面板原文」head 和「只读 v_cs_intraday」note 会矛盾。
+        _note_label = "本区口径（投影快照）" if _is_cs else "本区口径（面板原文）"
         head = [
             f"以下是{_origin}（{panel.date} {panel.time}），共 "
             f"{panel.total} 只，分 {len(panel.regions)} 个区。",
@@ -267,7 +271,7 @@ def build_research_prompt(
         ]
         body: list[str] = []
         for region in panel.regions:
-            body += _region_lines(region)
+            body += _region_lines(region, _note_label)
             body.append("")
         tail = [
             "上面每个区只给了终端**已经显示的字段**；其余数据（K线形态、资金流明细、"
@@ -548,7 +552,10 @@ def run_research(
                 file=sys.stderr,
             )
         for tc, name, args, out in zip(runnable, names, [j[1] for j in jobs], outputs, strict=True):
-            calls.append({"name": name, "args": args, "ok": bool(out) and "失败" not in out[:40]})
+            tool_ok = getattr(out, "ok", None)
+            if tool_ok is None:  # 测试/fake 返回纯 str 时退回旧启发式，不破坏既有 mock
+                tool_ok = bool(out) and "失败" not in out[:40]
+            calls.append({"name": name, "args": args, "ok": bool(tool_ok)})
             blob_parts.append(f"[{name}] {out}")
             messages.append({"role": "tool", "tool_call_id": tc.get("id") or name, "content": out})
 

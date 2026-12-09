@@ -314,6 +314,9 @@ scanner/
     panel.py                # 股票池.md 面板原文 → 结构化两区行（research 默认输入）
     archive.py              # 报告按日归档（纯文本、不回灌；--no-archive 关）
     cs_source.py            # 横截面→AI 素材：单轮快照/跨轮持续组/终端持续组∩顶部（crosssection/cs-persist/cs-terminal）
+    cli_input.py            # --symbols/--clipboard 输入解析（__main__ 拆出）
+    report.py               # 报告输出/归档编排（__main__ 拆出）
+    sources.py              # --source 候选源解析 + research 输入准备（__main__ 拆出）
   pipeline/                 # 主扫描通路阶段纯函数（改前必读包 docstring）
     pool.py / features.py / buckets.py / scoring.py / tactics.py
   db/

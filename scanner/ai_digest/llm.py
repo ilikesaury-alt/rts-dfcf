@@ -45,6 +45,15 @@ __all__ = [
 # 「服务不可用」（那是把慢误报成故障，最难查）。
 TIMEOUT_S = 180.0
 
+#: 瞬时故障重试：`temperature=0` + 无副作用 ⇒ 请求幂等，重试安全。
+#: research 一次要跑多轮 LLM 往返，任一 429/超时/CDN 524 都让整次调研作废；
+#: 只对 429 / 5xx / 网络错误退避重试，401/403 等确定性故障直接抛。
+_MAX_ATTEMPTS = 3
+_RETRY_BASE_S = 1.0
+
+#: 等待注入点：测试里 patch 成 no-op，避免既有失败路径测试真实 sleep。
+_sleep = time.sleep
+
 
 @dataclass(frozen=True)
 class MagpieConfig:
@@ -54,7 +63,15 @@ class MagpieConfig:
 
 
 class AIUpstreamError(RuntimeError):
-    """上游失败（网络/超时/非 2xx/返回体形状不对）。文案面向用户，不带上游内容。"""
+    """上游失败（网络/超时/非 2xx/返回体形状不对）。文案面向用户，不带上游内容。
+
+    `retryable=True` 表示瞬时故障，可由 `chat` 退避重试；凭据错误等确定性故障
+    保持 False，直接抛给 CLI 转退出码 2。
+    """
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 def magpie_config(env: Mapping[str, str] | None = None) -> MagpieConfig | None:
@@ -220,8 +237,37 @@ def chat(
     *,
     tools: list[dict[str, Any]] | None = None,
     timeout: float = TIMEOUT_S,
+    max_attempts: int = _MAX_ATTEMPTS,
 ) -> dict[str, Any]:
-    """底层聊天调用（支持 tool-calling）。
+    """底层聊天调用（支持 tool-calling、瞬时故障退避重试）。
+
+    重试必须幂等：`temperature=0` 且请求无副作用，重发同一批 messages 安全。
+    `max_attempts=1` 可关掉重试（测试确定性失败路径时用）。
+    """
+    attempts = max(1, max_attempts)
+    for attempt in range(1, attempts + 1):
+        try:
+            return _chat_once(cfg, messages, tools=tools, timeout=timeout)
+        except AIUpstreamError as e:
+            if not e.retryable or attempt >= attempts:
+                raise
+            delay = _RETRY_BASE_S * 2 ** (attempt - 1)
+            print(
+                f"[i] 模型服务瞬时故障（{e}），{delay:.0f}s 后重试（{attempt}/{attempts}）",
+                file=sys.stderr,
+            )
+            _sleep(delay)
+    raise AIUpstreamError("模型服务重试耗尽")  # pragma: no cover - 循环必返回或抛
+
+
+def _chat_once(
+    cfg: MagpieConfig,
+    messages: list[dict[str, Any]],
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    timeout: float = TIMEOUT_S,
+) -> dict[str, Any]:
+    """单次聊天调用（支持 tool-calling）。
 
     → `{"content": str|None, "tool_calls": [{"id","name","arguments"}]}`。
 
@@ -255,14 +301,19 @@ def chat(
             stream=True,
         )
     except EXTERNAL_FAILURES as e:
-        raise AIUpstreamError(f"模型服务调用失败（{type(e).__name__}），请稍后重试。") from None
+        raise AIUpstreamError(
+            f"模型服务调用失败（{type(e).__name__}），请稍后重试。", retryable=True
+        ) from None
 
     if resp.status_code in (401, 403):
         raise AIUpstreamError("模型服务凭据无效（HTTP 401/403），请检查 MAGPIE_API_KEY。")
     if resp.status_code == 429:
-        raise AIUpstreamError("模型服务限流（HTTP 429），请稍后重试。")
+        raise AIUpstreamError("模型服务限流（HTTP 429），请稍后重试。", retryable=True)
     if resp.status_code != 200:
-        raise AIUpstreamError(f"模型服务返回 HTTP {resp.status_code}，请稍后重试。")
+        raise AIUpstreamError(
+            f"模型服务返回 HTTP {resp.status_code}，请稍后重试。",
+            retryable=resp.status_code >= 500,
+        )
 
     # ⚠ **必须走流式**（2026-11-03 实测）：非流式时同一个请求被上游 CDN 以
     #   **HTTP 524** 掐断（100s 无字节即断），而同一请求改流式只要 5s。
@@ -307,7 +358,9 @@ def chat(
                 if fn.get("arguments"):
                     slot["arguments"] += fn["arguments"]
     except EXTERNAL_FAILURES as e:
-        raise AIUpstreamError(f"模型服务流式读取中断（{type(e).__name__}），请稍后重试。") from None
+        raise AIUpstreamError(
+            f"模型服务流式读取中断（{type(e).__name__}），请稍后重试。", retryable=True
+        ) from None
 
     calls = [v for _k, v in sorted(calls_by_index.items())]
     content = "".join(content_parts) if content_parts else None

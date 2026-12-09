@@ -146,6 +146,9 @@ class TestDiscipline:
             "symbol", "name", "现价", "涨幅", "快照轮次", "入组轮数", "顶部轮数", "分节", "画像"
         }
         assert "快照轮次" in region.columns and "当日轮次" not in region.columns
+        # ③④：note 原样进提示词，模型必须看到数据龄期 + 快照历史值声明。
+        assert "非实时报价" in region.note
+        assert "未必是最新轮" in region.note
         prompt = build_research_prompt(
             [dict(r) for r in region.rows], "横截面终端持续组投影", panel=snap
         )
