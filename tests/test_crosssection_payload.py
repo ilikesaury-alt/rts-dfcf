@@ -54,7 +54,7 @@ def test_profile_text_is_same_string_as_terminal_block():
             "main_net": 4.213e7, "amount": 6.2e8,
         }
     )
-    assert row["profile"] == "启动·持续9轮·量价齐升·主力+4213万(占额6.8%)"
+    assert row["profile"] == "启动位置，持续9轮；量价齐升，主力+4213万(占额6.8%)"
     # 分节列已改为 pct 档位单源（2026-11-26）：无 pct_rank ⇒ 归「边缘」（不可判 ≠ 很强）
     assert row["section"] == "边缘"
 
@@ -64,7 +64,7 @@ def test_signal_row_tolerates_missing_fields():
     row = crosssection._signal_row({"symbol": "SZ300001"})
     assert row["symbol"] == "SZ300001"
     assert row["persist"] == 1
-    assert row["profile"] == "—·持续1轮·动向不明·资金—"
+    assert row["profile"] == "—位置，持续1轮；动向不明，资金—"
     assert row["section"] == "边缘"
 
 
@@ -272,14 +272,14 @@ def test_profile_flow_delta_is_optional_and_uses_actual_rounds() -> None:
         "main_net": 4.213e7, "amount": 6.2e8,
         "main_delta": 1.8e7, "main_delta_rounds": 5,
     }
-    assert crosssection.profile_text(base).endswith("·近5轮+1800万")
-    assert crosssection.profile_text({**base, "main_delta_rounds": 2}).endswith("·近2轮+1800万")
-    assert crosssection.profile_text({**base, "main_delta": -2.1e8}).endswith("·近5轮-2.1亿")
-    assert crosssection.profile_text({**base, "main_delta": 0.0}).endswith("·近5轮持平")
+    assert crosssection.profile_text(base).endswith("，近5轮+1800万")
+    assert crosssection.profile_text({**base, "main_delta_rounds": 2}).endswith("，近2轮+1800万")
+    assert crosssection.profile_text({**base, "main_delta": -2.1e8}).endswith("，近5轮-2.1亿")
+    assert crosssection.profile_text({**base, "main_delta": 0.0}).endswith("，近5轮持平")
     # 缺增量 / 缺轮距 ⇒ 整段省略（不硬凑「近0轮—」）
-    assert "·近" not in crosssection.profile_text({**base, "main_delta": None})
-    assert "·近" not in crosssection.profile_text({**base, "main_delta_rounds": None})
-    assert "·近" not in crosssection.profile_text({**base, "main_delta": float("nan")})
+    assert "，近" not in crosssection.profile_text({**base, "main_delta": None})
+    assert "，近" not in crosssection.profile_text({**base, "main_delta_rounds": None})
+    assert "，近" not in crosssection.profile_text({**base, "main_delta": float("nan")})
 
 
 def test_profile_reentry_marker_is_display_only() -> None:
@@ -293,24 +293,24 @@ def test_profile_reentry_marker_is_display_only() -> None:
     from scanner.config import CS_REENTRY_MARK_MIN
 
     n = CS_REENTRY_MARK_MIN
-    assert crosssection.profile_text({**base, "reentries": n}).endswith(f"·重进{n}次")
+    assert crosssection.profile_text({**base, "reentries": n}).endswith(f"，重进{n}次")
     # 增量尾段与重进尾段可共存（顺序固定：增量在前，重进在后）。
     with_both = crosssection.profile_text(
         {**base, "main_delta": 1.8e7, "main_delta_rounds": 5, "reentries": n}
     )
-    assert with_both.endswith(f"·近5轮+1800万·重进{n}次")
+    assert with_both.endswith(f"，近5轮+1800万，重进{n}次")
 
 
 def test_ai_panel_row_regex_accepts_flow_delta_and_old_four_segments() -> None:
     """面板素材解析：新五段行拆出增量，旧四段行仍可解析（不静默丢行）。"""
     from scanner.ai_digest.panel import _CROSSSECTION_ROW_RE
 
-    new = "  1. SZ300001 火箭 10.55 +5.50% | 启动·持续9轮·量价齐升·主力+4213万(占额6.8%)·近5轮+1800万"
-    old = "  2. SZ300002 稳A 10.00 +0.30% | 蓄势·持续6轮·稳步走强·资金—"
-    reentry = "  3. SZ300003 回锅 10.00 +0.30% | 蓄势·持续9轮·动向不明·资金—·重进2次"
+    new = "  1. SZ300001 火箭 10.55 +5.50% | 启动位置，持续9轮；量价齐升，主力+4213万(占额6.8%)，近5轮+1800万"
+    old = "  2. SZ300002 稳A 10.00 +0.30% | 蓄势·持续6轮·稳步走强·资金—"  # 旧格式存量面板仍须认
+    reentry = "  3. SZ300003 回锅 10.00 +0.30% | 蓄势位置，持续9轮；动向不明，资金—，重进2次"
     both = (
-        "  4. SZ300004 双尾 10.00 +0.30% | 启动·持续9轮·量价齐升·主力+4213万(占额6.8%)"
-        "·近5轮+1800万·重进3次"
+        "  4. SZ300004 双尾 10.00 +0.30% | 启动位置，持续9轮；量价齐升，主力+4213万(占额6.8%)"
+        "，近5轮+1800万，重进3次"
     )
     m = _CROSSSECTION_ROW_RE.match(new)
     assert m is not None

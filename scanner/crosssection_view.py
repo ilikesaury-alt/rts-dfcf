@@ -276,9 +276,11 @@ def _act_band_ok(s: Mapping[str, Any]) -> bool:
 def profile_text(s: Mapping[str, Any]) -> str:
     """单条信号 → **中文画像串**（终端 `≡` 行、面板 `画像` 列、AI 素材三出口同源）。
 
-    格式：`位置·持续N轮·活跃N天·相对强度·动向·主力资金(占额X%)·近K轮新增净额·重进M次`，如
-    `启动·持续8轮·活跃3天·领涨+2.3%·量价齐升·主力+4213万(占额6.8%)·近5轮+1800万·重进2次`。
-    后三段可选（增量/轮距/重进次数缺失或低于阈值时不追加），保留旧四段画像的兼容性。
+    格式（2026-12-09 自然语言化）：`位置位置，持续N轮，活跃N天，相对强度；动向，主力资金(占额X%)，近K轮新增净额，重进M次`，如
+    `启动位置，持续8轮，活跃3天，领涨+2.3%；量价齐升，主力+4213万(占额6.8%)，近5轮+1800万，重进2次`。
+    与旧版「A·B·C」标签串**信息完全相同**，只把分隔符换成中文标点、位置档补「位置」二字，
+    读起来像一句人话（对齐 AI 报告的描述风格）。后三段可选（增量/轮距/重进次数缺失或
+    低于阈值时不追加），缺值整段省略（不留空位/双标点）。
 
     **跨日活跃段**（2026-12-08 新增）：该票近 N 个交易日在本层 p95+ 出现的天数
     （`act_days_10`，不含当日）。回答「最近几日市场认不认它」—— 用户要的
@@ -297,25 +299,41 @@ def profile_text(s: Mapping[str, Any]) -> str:
     `_fmt_reentry`/`_fmt_rel`/`_fmt_act` —— 不在终端/前端/提示词里重拼。
     """
     persist = int(s.get("persist") or 1)
-    rel = _fmt_rel(s)
-    # 相对强度段可缺（`mkt_median` 缺失）⇒ 整段省略，不留空位/双分隔符。
-    head = f"{_pos_tier(s.get('percent'))}·持续{persist}轮"
+    # 自然语言连接（2026-12-09）：把旧的「A·B·C」标签串改成中文标点短语，
+    # 信息一个不少（每段仍由下方单源函数产出），只是读起来像一句话。
+    # 缺值段照旧整段省略（不留空位/双标点）。
+    #   · 位置 + 持续 + 活跃 + 掉榜 = 前半句（同一状态，逗号并列）
+    #   · 相对强度 / 动向 / 资金 = 后半句（证据，分号递进）
+    #   · 近N轮增量 / 重进次数 = 尾句（补充历史）
+    first = f"{_pos_tier(s.get('percent'))}位置，持续{persist}轮"
     act = _fmt_act(s)
     if act:
-        head = f"{head}·{act}"
-    if rel:
-        head = f"{head}·{rel}"
+        first = f"{first}，{act}"
     stale = _fmt_stale(s)
     if stale:
-        head = f"{head}·{stale}"
-    return (
-        f"{head}"
-        f"·{_motion(s.get('consistency'), s.get('volume_price'))}"
-        f"·{_fmt_main_net(s.get('main_net'))}"
-        f"{_fmt_main_pct(s.get('main_net'), s.get('amount'))}"
-        f"{_fmt_main_delta(s.get('main_delta'), s.get('main_delta_rounds'))}"
-        f"{_fmt_reentry(s.get('reentries'))}"
+        first = f"{first}，{stale}"
+
+    evidence: list[str] = []
+    rel = _fmt_rel(s)  # 相对强度段可缺（mkt_median 缺失）⇒ 省略
+    if rel:
+        evidence.append(rel)
+    evidence.append(_motion(s.get("consistency"), s.get("volume_price")))
+    evidence.append(
+        f"{_fmt_main_net(s.get('main_net'))}{_fmt_main_pct(s.get('main_net'), s.get('amount'))}"
     )
+
+    tail: list[str] = []
+    delta = _fmt_main_delta(s.get("main_delta"), s.get("main_delta_rounds"))
+    if delta:
+        tail.append(delta.lstrip("·"))
+    reentry = _fmt_reentry(s.get("reentries"))
+    if reentry:
+        tail.append(reentry.lstrip("·"))
+
+    out = first + "；" + "，".join(evidence)
+    if tail:
+        out += "，" + "，".join(tail)
+    return out
 
 
 def _section(s: Mapping[str, Any]) -> str:

@@ -782,7 +782,7 @@ class TestActDays:
                 "main_net": 4.213e7}
         assert "活跃" not in cs_view.profile_text(base)
         assert "活跃" not in cs_view.profile_text({**base, "act_days_10": None})
-        assert cs_view.profile_text({**base, "act_days_10": 4}).startswith("启动·持续70轮·活跃4天")
+        assert cs_view.profile_text({**base, "act_days_10": 4}).startswith("启动位置，持续70轮，活跃4天")
         assert "活跃0天" in cs_view.profile_text({**base, "act_days_10": 0})
 
 
@@ -805,8 +805,8 @@ class TestTerminalBlockShowsJudgement:
         # 摘要文字不得常驻：图例/排序/闸注一律不出现在终端块里。
         for legend in ("画像：位置", "排序：持续 > 新进", "展示资金闸：", "展示涨幅闸："):
             assert legend not in block, f"图例已移出终端（应只在 docs / 面板 note）：{legend}"
-        # 判据仍在：每条信号带画像串（位置档·持续N轮·动向·资金）。
-        assert "·持续" in block
+        # 判据仍在：每条信号带画像串（位置档，持续N轮；动向，资金）。
+        assert "位置，持续" in block
 
     def test_header_carries_gate_cut_counts(self, monkeypatch, db):
         """闸剔除数必须留在首行：精简文字不能变成「静默少票」。"""
