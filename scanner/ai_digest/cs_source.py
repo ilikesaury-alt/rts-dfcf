@@ -1,21 +1,17 @@
 """横截面 → AI 调研素材（盘中口径，只读视图）。
 
-用户 2026-12-07 决策：从横截面选 10 条交给 AI 模块分析。
-口径：**在榜轮数降序**（日内「此刻买入」口径，与今日优选一致）+ **完整盘中画像**。
+2026-12-10 用户决策：只留两个入口 —— `cs-terminal`（终端持续组投影）与
+`cs-pick`（终端今日优选回放，默认 10 只）；旧的 `crosssection`（单轮 Top10
+快照）与 `cs-persist`（跨轮持续组）已删除。
 
 设计要点：
   - 只读 `v_cs_intraday`（SQL 层物理无 `next_day_pct`，前视不可能）；
-  - 在榜轮数 = 当日累计进 p95+ 的轮次数（m032 起优先读落库的进程内计数，
-    与终端同源；NULL 老行回退逐轮数行数，与 `cs_pick_replay.build_rounds` 同款）；
   - `persist` 2026-12-10 起落库（m032：进程内过滤前计数，与终端同源）：逐行
     优先读落库值，NULL 老行回退原「数行数」口径；`consistency` / `volume_price` /
     `mkt_median` 不落库 ⇒ 按 `crosssection_view` 的**单源函数**当轮派生，
     画像串只调 `profile_text`，不在本模块重拼；
   - `amount` / `main_delta` / 重进次数不落库 ⇒ 画像对应可选段自动省略（fail-open）；
   - 输出 `PanelSnapshot` 交 `agent.build_research_prompt` —— 幻觉巡检基准天然同源。
-
-**不是**今日优选：不套 30 轮门槛 / 8% 涨幅闸 / 资金闸。它是「取轮数最高的 10 只
-盘中快照给 AI 看」，够不够格由 AI 结合自己查到的数据判断。提示词里会写明这点。
 """
 
 from __future__ import annotations
@@ -28,7 +24,14 @@ from typing import Any
 
 from scanner.ai_digest.panel import COLS_CROSSSECTION, PanelRegion, PanelSnapshot
 from scanner.ai_digest.source import _freshness
-from scanner.config_crosssection import CS_PCT_BAND_TOP, CS_PERSIST_MIN, CS_TOP_PERSIST
+from scanner.config_crosssection import (
+    CS_PCT_BAND_TOP,
+    CS_PERSIST_MIN,
+    CS_PICK_MAX_N,
+    CS_PICK_STICKY_ROUNDS,
+    CS_TOP_PERSIST,
+)
+from scanner.crosssection_daily import pick_note, select_pick
 from scanner.crosssection_store import stored_persist
 from scanner.crosssection_view import (
     _GROUP_PERSIST,
@@ -49,6 +52,10 @@ INTRADAY_COLS = (
     "date, round_seq, symbol, name, price, percent, speed_1, speed_3, speed_5, "
     "amount_surge, vol_ratio, pct_rank, main_net, act_days_10, persist"
 )
+
+#: AI 侧今日优选默认取 10 只（终端只展示 CS_PICK_MAX_N=5）—— 2026-12-10 用户决策。
+#: 复用的是终端的准入/排序口径，不是终端展示条数；`--limit` 可覆盖。
+CS_PICK_AI_DEFAULT = 10
 
 
 def _num(v: Any) -> float | None:
@@ -133,138 +140,6 @@ def _row(d: dict[str, Any]) -> dict[str, Any]:
 def _median_pct(rows: list[dict[str, Any]]) -> float | None:
     pcts = [float(r["percent"]) for r in rows if _num(r.get("percent")) is not None]
     return statistics.median(pcts) if pcts else None
-
-
-def build_cs_panel(
-    conn: sqlite3.Connection,
-    limit: int = 10,
-    *,
-    date: str | None = None,
-) -> PanelSnapshot:
-    """最新一轮的横截面盘中快照 → 按在榜轮数降序取前 `limit` 只的 PanelSnapshot。
-
-    `date` 给定时只取该日；不给则取库里最新交易日、`round_seq` 最大的一轮。
-    无数据返回空 regions（调用方照常提示「无信号」，不抛异常）。
-    """
-    day, rounds = _load_rounds(conn, date)
-    if not rounds:
-        return PanelSnapshot(date=date or "（无数据）", time="", regions=())
-    seq = max(rounds)
-
-    # 当日逐轮累加（每轮每行 = 一次进 p95+），与回放/实盘同口径。
-    persist: dict[str, int] = defaultdict(int)
-    for s in sorted(rounds):
-        for r in rounds[s]:
-            persist[str(r["symbol"])] += 1
-
-    current = rounds[seq]
-    cands = [
-        _derive(r, stored_persist(r, persist[str(r["symbol"])]), _median_pct(current))
-        for r in current
-    ]
-    cands.sort(key=lambda d: (-int(d["persist"]), str(d["symbol"])))
-    selected = cands[: max(0, limit)]
-
-    hhmm = _hhmm(seq)
-    note = (
-        f"盘中快照 {day} {hhmm} · 只读 v_cs_intraday（无次日标签）· "
-        f"在榜轮数降序取前 {limit}（m032 起优先读落库进程内计数，老行回退数行数）· "
-        f"**不是今日优选**（不套30轮/8%/资金闸）· "
-        f"画像单源 profile_text · 数据缺失处画像自动省略 · "
-        f"{_snapshot_caveat(day, hhmm)}"
-    )
-    region = PanelRegion(
-        title=f"横截面异动 · 盘中快照（在榜轮数降序 Top{limit}）",
-        columns=COLS_CROSSSECTION,
-        rows=tuple(_row(d) for d in selected),
-        note=note,
-    )
-    return PanelSnapshot(date=day, time=hhmm, regions=(region,))
-
-
-#: 跨轮持续区的列：在 COLS_CROSSSECTION 基础上把「轮次」拆成当日累计 + 窗口持续次数。
-COLS_CS_PERSIST: tuple[str, ...] = (
-    "代码", "名称", "现价", "涨幅", "当日轮次", "跨轮持续", "分节", "画像",
-)
-
-
-def build_cs_persist_panel(
-    conn: sqlite3.Connection,
-    limit: int = 10,
-    *,
-    rounds: int = 10,
-    top_only: bool = True,
-    date: str | None = None,
-) -> PanelSnapshot:
-    """最近 `rounds` 轮的**持续组**跨轮聚合 → 按持续次数降序取前 `limit` 只。
-
-    与 `build_cs_panel`（单轮快照）并列：本入口回答「最近几轮谁一直在」，
-    用**跨轮持续次数**分辨真稳定和单轮噪声（实测 317 只里 144 只只出现 1 轮）。
-
-    - 持续判定单源：`_display_group({"persist": k}) == _GROUP_PERSIST`（k≥CS_PERSIST_MIN）；
-    - persist 优先读落库进程内计数（m032，与终端同源），NULL 老行回退逐轮数行数；
-    - 「跨轮持续」= 窗口内进入持续组的轮数；「当日轮次」= 最新一轮的累计 persist；
-    - 画像取**最新一轮**的当轮快照（profile_text 单源），不拼历史；
-    - `top_only=True`（2026-12-07 用户决策）：再要求**最新一轮** pct_rank≥
-      `CS_PCT_BAND_TOP`（0.99，用 `_pct_band` 单源判定）—— 与现价/涨幅/画像
-      同一时刻。今日实测：进入过持续组 228 只 → 最新轮顶部 39 只。
-    """
-    day, all_rounds = _load_rounds(conn, date)
-    if not all_rounds:
-        return PanelSnapshot(date=date or "（无数据）", time="", regions=())
-    seqs = sorted(all_rounds)
-    seq = seqs[-1]
-    win = set(seqs[-max(1, rounds) :])
-
-    persist: dict[str, int] = defaultdict(int)
-    cross: dict[str, int] = defaultdict(int)  # 窗口内进入持续组的轮数
-    for s in seqs:
-        med = _median_pct(all_rounds[s])
-        for r in all_rounds[s]:
-            sym = str(r["symbol"])
-            persist[sym] += 1  # 老行回退用；新行由 stored_persist 直接读落库值
-            if s in win and _display_group({"persist": stored_persist(r, persist[sym])}) == _GROUP_PERSIST:
-                cross[sym] += 1
-
-    current = all_rounds[seq]
-    med = _median_pct(current)
-    latest: dict[str, dict[str, Any]] = {
-        str(r["symbol"]): _derive(r, stored_persist(r, persist[str(r["symbol"])]), med)
-        for r in current
-    }
-    # 顶部判定用单源 _pct_band（阈值 CS_PCT_BAND_TOP），且只判最新轮 —— 与展示值同一时刻。
-    ranked = [
-        sym for sym in cross
-        if sym in latest and (not top_only or _pct_band(latest[sym]) == "顶部")
-    ]
-    ranked.sort(key=lambda s: (-cross[s], -int(latest[s]["persist"]), s))
-    selected = ranked[: max(0, limit)]
-
-    rows: list[dict[str, Any]] = []
-    for sym in selected:
-        row = _row(latest[sym])
-        # 「轮次」在通用 _row 里是当日累计；这里拆成两列，口径写进列名。
-        row["当日轮次"] = row.pop("轮次")
-        row["跨轮持续"] = str(cross[sym])
-        rows.append(row)
-
-    hhmm = _hhmm(seq)
-    _top = f" ∧ 最新轮顶部(pct≥{CS_PCT_BAND_TOP:g})" if top_only else ""
-    note = (
-        f"最近 {len(win)} 轮持续组跨轮聚合 · 只读 v_cs_intraday（无次日标签）· "
-        f"持续判定 persist≥{CS_PERSIST_MIN}（_display_group 单源；轮次取落库进程内计数，老行回退数行数）{_top} · "
-        f"跨轮持续=窗口内进入持续组的轮数，降序取前 {limit} · "
-        f"当日轮次=最新轮累计 · 画像=最新轮快照（profile_text 单源）· "
-        f"**不是今日优选**（不套30轮/8%/资金闸） · "
-        f"{_snapshot_caveat(day, hhmm)}"
-    )
-    region = PanelRegion(
-        title=f"横截面异动 · 持续组跨轮（最近{len(win)}轮·持续次数降序{'·顶部' if top_only else ''} Top{limit}）",
-        columns=COLS_CS_PERSIST,
-        rows=tuple(rows),
-        note=note,
-    )
-    return PanelSnapshot(date=day, time=hhmm, regions=(region,))
 
 
 #: 终端持续组投影的列：入组/顶部轮数 + 快照轮次（展示值取自最后一次进组那轮）。
@@ -372,11 +247,84 @@ def build_cs_terminal_panel(
     return PanelSnapshot(date=day, time=hhmm, regions=(region,))
 
 
+def build_cs_pick_panel(
+    conn: sqlite3.Connection,
+    limit: int | None = None,
+    *,
+    date: str | None = None,
+) -> PanelSnapshot:
+    """**终端今日优选**的离线回放 → PanelSnapshot（准入/排序/截断全走生产单源）。
+
+    直接调 `crosssection_daily.select_pick`，阈值/排序/不足不硬凑全部复用，不在此
+    重写任何判据。⚠ 默认取 `CS_PICK_AI_DEFAULT`=10 只（终端只展示 `CS_PICK_MAX_N`=5）：
+    复用的是**准入与排序口径**，不是终端展示条数 —— AI 看的是同一口径下更长的名单。
+
+    粘性窗口（`CS_PICK_STICKY_ROUNDS=3`）是**进程内状态、未落库** ⇒ 从
+    `v_cs_intraday` 最近 N 轮重建：候选 = 当轮 p95+ ∪ 最近 N 轮内曾进 p95+ 的票，
+    后者用**最后一次在榜时**的快照并标 `pick_stale_rounds`（画像自动显示「掉榜N轮」）。
+    `persist` 走 `stored_persist`（m032 落库的进程内过滤前计数，与终端同源）。
+
+    ⚠ 回放 ≠ 同一对象：终端读的是进程内实时状态，这里读的是 DB 最后一次落库轮次；
+    盘中跑两者可能差几轮。收盘后跑逐行一致。
+    """
+    day, rounds = _load_rounds(conn, date)
+    if not rounds:
+        return PanelSnapshot(date=date or "（无数据）", time="", regions=())
+    seqs = sorted(rounds)
+    seq = seqs[-1]
+
+    # 与终端 `_build_pick_candidates` 同款：每轮每票 = 一次进 p95+；粘性记最后一次在榜。
+    persist: dict[str, int] = defaultdict(int)
+    sticky: dict[str, tuple[dict[str, Any], int]] = {}
+    for i, s in enumerate(seqs):
+        for r in rounds[s]:
+            sym = str(r["symbol"])
+            persist[sym] = stored_persist(r, persist[sym] + 1)
+            sticky[sym] = (r, i + 1)
+
+    current = rounds[seq]
+    cur_syms = {str(r["symbol"]) for r in current}
+    universe = set(cur_syms)
+    if CS_PICK_STICKY_ROUNDS > 0:
+        for j in range(max(0, len(seqs) - 1 - CS_PICK_STICKY_ROUNDS), len(seqs) - 1):
+            universe |= {str(r["symbol"]) for r in rounds[seqs[j]]}
+
+    med = _median_pct(current)
+    cands: list[dict[str, Any]] = []
+    for sym in universe:
+        last_row, seen_at = sticky.get(sym, (None, 0))
+        if last_row is None:
+            continue
+        d = _derive(last_row, persist[sym], med)
+        d["pick_stale_rounds"] = 0 if sym in cur_syms else (len(seqs) - seen_at)
+        cands.append(d)
+
+    # 🔴 准入 / 排序 / 截断 / 不足不硬凑全部复用生产单源，本模块不重写判据。
+    cap = limit if limit is not None else CS_PICK_AI_DEFAULT
+    selected = select_pick(cands, top_n=cap)
+
+    hhmm = _hhmm(seq)
+    note = (
+        f"终端今日优选离线回放 {day} {hhmm} · 只读 v_cs_intraday（无次日标签）· "
+        f"准入/排序/截断复用 crosssection_daily.select_pick（{pick_note()}）· "
+        f"候选=当轮 p95+ ∪ 最近{CS_PICK_STICKY_ROUNDS}轮粘性（掉榜票用最后一次在榜快照，画像标「掉榜N轮」）· "
+        f"轮次取落库进程内计数（m032 与终端同源，老行回退数行数）· "
+        f"AI 看最多 {cap} 只（终端展示 {CS_PICK_MAX_N} 只，口径同、条数不同）· "
+        f"{_snapshot_caveat(day, hhmm, last_entry=True)}"
+    )
+    region = PanelRegion(
+        title=f"横截面异动 · 今日优选回放（当轮 p95+ ∪ 粘性{CS_PICK_STICKY_ROUNDS}轮 · 最多{cap}只）",
+        columns=COLS_CROSSSECTION,
+        rows=tuple(_row(d) for d in selected),
+        note=note,
+    )
+    return PanelSnapshot(date=day, time=hhmm, regions=(region,))
+
+
 __all__ = [
-    "build_cs_panel",
-    "build_cs_persist_panel",
     "build_cs_terminal_panel",
-    "COLS_CS_PERSIST",
+    "build_cs_pick_panel",
     "COLS_CS_TERMINAL",
+    "CS_PICK_AI_DEFAULT",
     "INTRADAY_COLS",
 ]

@@ -255,8 +255,7 @@ def build_research_prompt(
         # 横截面快照不是面板原文（它是 v_cs_intraday 的投影，无次日标签）——
         # 措辞必须如实，否则模型会以为这批行来自股票池.md，进而相信不存在的列语义。
         _cs_origins = (
-            "横截面盘中快照", "横截面单轮盘中快照",
-            "横截面持续组跨轮快照", "横截面终端持续组投影",
+            "横截面终端持续组投影", "横截面今日优选回放",
         )
         _is_cs = origin in _cs_origins
         _origin = origin if _is_cs else "终端面板最近一次打印的原文"

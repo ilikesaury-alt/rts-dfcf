@@ -260,8 +260,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         prog="python -m scanner.ai_digest",
         description=(
             "AI 调研（手动触发）：默认 research=吃终端面板原文(v1 池选+沪深飙升)，"
-            "模型自己联网查数据后出首选/次选；--source crosssection=单轮盘中快照 Top10；"
-            "--source cs-persist=最近 N 轮持续组聚合；analyze/transcribe=榜外异动（B 段）的算账/纯转述"
+            "模型自己联网查数据后出首选/次选；--source cs-terminal=终端持续组投影；"
+            "--source cs-pick=终端今日优选回放（复用 select_pick，默认 10 只）；"
+            "analyze/transcribe=榜外异动（B 段）的算账/纯转述"
         ),
     )
     p.add_argument(
@@ -315,28 +316,21 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     p.add_argument(
         "--source",
-        choices=("auto", "panel", "print", "view", "log", "crosssection", "cs-persist", "cs-terminal"),
+        choices=("auto", "panel", "print", "view", "log", "cs-terminal", "cs-pick"),
         default="auto",
         help="auto/panel=终端面板原文（股票池.md：v1 池选 + 沪深飙升三段，保留全部列与各区口径）；"
         "print=终端最后一次打印的榜外行；view=桌面版 view_snapshot；log=launch_log 整日过门账；"
-        "crosssection=横截面单轮盘中快照 Top10（在榜轮数降序）；"
-        "cs-persist=横截面最近 N 轮持续组 ∧ 最新轮顶部聚合（默认 10 轮，--no-top 关顶部过滤）；"
-        "cs-terminal=进过终端持续组 ∧ 出现过顶部的跨轮投影（终端展示规则逐轮筛）。"
-        "三者均只读 v_cs_intraday·无次日标签·显式指定才出；面板源 ≡ 区仍剔除（2026-11-24 决策）",
+        "cs-terminal=进过终端持续组 ∧ 出现过顶部的跨轮投影（终端展示规则逐轮筛）；"
+        "cs-pick=终端今日优选回放（当轮 p95+ ∪ 粘性3轮，准入/排序/截断全走 select_pick 单源，"
+        "默认 10 只；终端只展示 5 只）。"
+        "两者均只读 v_cs_intraday·无次日标签·显式指定才出；面板源 ≡ 区仍剔除（2026-11-24 决策）",
     )
     p.add_argument("--date", help="信号日 YYYY-MM-DD（仅 log 源；默认取最新）")
     p.add_argument(
         "--rounds",
         type=int,
         default=10,
-        help="cs-persist 专属：看最近几轮的持续组（默认 10 轮 ≈ 10 分钟；其他源忽略）",
-    )
-    p.add_argument(
-        "--no-top",
-        dest="top_only",
-        action="store_false",
-        default=True,
-        help="cs-persist 专属：关闭「最新轮顶部(pct≥0.99)」过滤，看全部持续组票",
+        help="cs-terminal 专属：看最近几轮的持续组（默认 10 轮 ≈ 10 分钟；其他源忽略）",
     )
     p.add_argument(
         "--limit",
@@ -387,7 +381,7 @@ def main(argv: list[str] | None = None) -> int:
     mats = merge_materials(_parts)
     # 面板源的「共 N 只 / 本次 M 只」必须与**模型实际收到的**一致（`--limit` 按每区截断）。
     # 不能用 `build_materials` 的 `mats.symbols` —— 那是 B 段素材口径，面板行喂不进它。
-    if info["source"] in ("panel", "crosssection", "cs-persist", "cs-terminal") and info.get("panel") is not None:
+    if info["source"] in ("panel", "cs-terminal", "cs-pick") and info.get("panel") is not None:
         _panel = info["panel"]
         _lim2 = args.limit if args.limit and args.limit > 0 else None
         total = _panel.total
@@ -407,15 +401,11 @@ def main(argv: list[str] | None = None) -> int:
         f"（终端最后一次打印的行，顺序即屏幕顺序）{_freshness(info.get('time') or '', info['date'])}",
         "view": f"view_snapshot {info['date']} {info['time']}（桌面版快照 · 含留存行/实时值）",
         "log": f"offboard_launch_log {info['date']}（整日过门账 · 信号值冻结快照）",
-        "crosssection": f"横截面单轮快照 {info['date']} {info['time']}"
-        f"（v_cs_intraday · 在榜轮数降序 · 无次日标签 · 非今日优选）"
-        f"{_freshness(info.get('time') or '', info['date'])}",
-        "cs-persist": f"横截面持续组跨轮 {info['date']} {info['time']}"
-        f"（v_cs_intraday · 最近 {args.rounds} 轮 · 持续次数降序"
-        f"{' ∧ 最新轮顶部' if args.top_only else ''} · 无次日标签）"
-        f"{_freshness(info.get('time') or '', info['date'])}",
         "cs-terminal": f"横截面终端持续组∩顶部 {info['date']} {info['time']}"
         f"（v_cs_intraday · 最近 {args.rounds} 轮 · 终端展示规则逐轮筛 · 无次日标签）"
+        f"{_freshness(info.get('time') or '', info['date'])}",
+        "cs-pick": f"横截面今日优选回放 {info['date']} {info['time']}"
+        f"（v_cs_intraday · 当轮 p95+ ∪ 粘性3轮 · 复用 select_pick 准入/排序/截断 · 无次日标签）"
         f"{_freshness(info.get('time') or '', info['date'])}",
         "demo": "内置样例",
     }[info["source"]]
@@ -425,10 +415,8 @@ def main(argv: list[str] | None = None) -> int:
     # 提前到这里：归档文件与终端报告共用同一个标题（单一来源）。
     _research_title = {
         "panel": "终端面板 · AI 调研（v1 池选 + 沪深飙升）",
-        "crosssection": "横截面单轮快照 · AI 调研（在榜轮数降序 Top10）",
-        "cs-persist": f"横截面持续组 · AI 调研（最近{args.rounds}轮·持续次数降序"
-        f"{'·最新轮顶部' if args.top_only else ''}）",
         "cs-terminal": f"横截面终端持续组∩顶部 · AI 调研（最近{args.rounds}轮·终端展示规则）",
+        "cs-pick": "横截面今日优选回放 · AI 调研（复用 select_pick）",
     }.get(info["source"], "自选清单 · AI 调研")
     report_title = {
         "analyze": "榜外异动 · AI 综合分析",
@@ -438,7 +426,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.materials:
         print(f"模式 {args.mode} · 数据源 {source_desc} · 共 {total} 行 · 本次 {shown} 只")
-        if info["source"] in ("panel", "crosssection", "cs-persist", "cs-terminal") and args.mode == "research":
+        if info["source"] in ("panel", "cs-terminal", "cs-pick") and args.mode == "research":
             # 面板/横截面源下 `build_materials` 那套 B 段素材字段（tier/percent/vol_ratio…）是空的 ——
             # 面板列名与 B 段列名不是一套。这里直接打**模型真正会收到的提示词**，
             # 那才是「素材」在 research 模式下的含义。
@@ -677,11 +665,10 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print("模型看到的本地特征：未预加载（--no-prefetch-features）")
         if panel is not None:
-            if info["source"] in ("crosssection", "cs-persist", "cs-terminal"):
+            if info["source"] in ("cs-terminal", "cs-pick"):
                 _kind = {
                     "cs-terminal": "终端持续组∩顶部投影",
-                    "cs-persist": "持续组跨轮",
-                    "crosssection": "单轮快照",
+                    "cs-pick": "今日优选回放",
                 }[info["source"]]
                 print(
                     f"\n横截面{_kind}（模型输入，共 {total} 行）："

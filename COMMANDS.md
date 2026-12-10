@@ -143,13 +143,10 @@ python -m scanner.ai_digest --source print                         # 只看 B �
 python -m scanner.ai_digest --source view                          # 桌面版 view_snapshot
 python -m scanner.ai_digest --source log --date 2026-11-17         # B 段当日整日过门账
 python -m scanner.ai_digest --source print --materials             # 核对输入=终端最后打印行
-python -m scanner.ai_digest --source crosssection --materials      # 横截面盘中快照 Top10（在榜轮数降序·无次日标签）
-python -m scanner.ai_digest --source crosssection --limit 5        # 单轮快照：只喂前 5 只（默认 10）
-python -m scanner.ai_digest --source cs-persist --materials        # 跨轮持续组 ∧ 最新轮顶部 Top10（默认·零出网）
-python -m scanner.ai_digest --source cs-persist --rounds 5          # 只看最近 5 轮
-python -m scanner.ai_digest --source cs-persist --no-top --materials # 关顶部过滤，看全部持续组票
 python -m scanner.ai_digest --source cs-terminal --materials      # 进过终端持续组∩出现过顶部·去重Top10（展示值=最后进组那轮快照）
 python -m scanner.ai_digest --source cs-terminal --rounds 5        # 只看最近 5 轮
+python -m scanner.ai_digest --source cs-pick --materials           # 终端今日优选回放（复用 select_pick 准入/排序/截断，默认 10 只）
+python -m scanner.ai_digest --source cs-pick --limit 3             # 今日优选：只喂前 3 只（默认 10，终端只展示 5）
 
 # ④ 模式
 python -m scanner.ai_digest --mode analyze                         # B 段按历史分层命中率算账（不落库）
@@ -208,9 +205,9 @@ ls logs/ai_digest/2026-11-17/                                      # 按发起�
 ⚠ `--limit N` 是**每区截断**，不是选区域。
 
 `≡ 横截面异动` 是并列的展示/落库层，2026-11-24 起**不进入 AI 分析**：`ai_digest` 读面板
-的入口（`panel.load_panel_md`）会剔除该区，`--source crosssection` / `--source all` /
-`--exclude crosssection` 三个开关均已移除。观察层本身（终端/面板/看板/`crosssection_signal`）
-不受影响，详见 `docs/CROSSSECTION-TERMINAL-BLOCK.md`。
+的入口（`panel.load_panel_md`）会剔除该区；显式 `--source cs-terminal` / `cs-pick`
+可单独喂横截面投影，`--source all` / `--exclude crosssection` 不存在。观察层本身
+（终端/面板/看板/`crosssection_signal`）不受影响，详见 `docs/CROSSSECTION-TERMINAL-BLOCK.md`。
 
 ### 3.4 常用参数
 

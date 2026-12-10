@@ -3,13 +3,13 @@
 历史：该区曾作为第三个并列区并入 research 提示词与素材管线。现要求 AI 分析
 默认只看 `v1 池选` + `沪深飙升` 三段；终端/面板/看板仍照常展示该区。
 
-⚠ 2026-12-07 用户决策：新增**显式** `--source crosssection`（盘中快照 Top10），
-不进 auto 回退链、默认行为不变。本文件守的是「默认不喂」，不是「永不可用」。
+⚠ 2026-12-10 用户决策：`--source crosssection` / `cs-persist` 已删除；显式横截面入口
+只剩 `cs-terminal` 与 `cs-pick`。两者不进 auto 回退链、默认行为不变。
 
 守护三条：
 1. AI 读面板入口 `load_panel_md()` 必须剔除 `≡` 区（纯函数解析能力保留）。
 2. 默认面板源进提示词时不得带横截面专属说明（显式 crosssection 源除外）。
-3. CLI 拒绝 `--source all` 与 `--exclude`；`--source crosssection` 需显式指定才生效。
+3. CLI 拒绝 `--source all` / `--exclude` / 已删除的 `crosssection`，`cs-pick` 需显式指定。
 """
 
 from __future__ import annotations
@@ -75,9 +75,12 @@ def test_cli_rejects_removed_switches() -> None:
             cli._parse_args(argv)
 
 
-def test_cli_crosssection_is_explicit_only() -> None:
-    """2026-12-07：显式 --source crosssection 才可用，auto 默认仍走面板/B 段。"""
+def test_cli_cs_pick_is_explicit_only() -> None:
+    """2026-12-10：显式 --source cs-pick 才可用；旧 crosssection/cs-persist 已删。"""
     import scanner.ai_digest.__main__ as cli
 
-    assert cli._parse_args(["--source", "crosssection"]).source == "crosssection"
+    assert cli._parse_args(["--source", "cs-pick"]).source == "cs-pick"
+    for removed in ("crosssection", "cs-persist"):
+        with pytest.raises(SystemExit):
+            cli._parse_args(["--source", removed])
     assert cli._parse_args([]).source == "auto"

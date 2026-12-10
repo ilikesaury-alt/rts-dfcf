@@ -172,8 +172,9 @@ def _resolve_rows(args: argparse.Namespace) -> dict[str, Any]:
     但**默认永远优先屏幕上的那几只** —— 用户的口径就是「我看到什么就分析什么」。
 
     横截面层已于 2026-11-24 从 AI 分析整体剔除 —— `regions` 恒为单项（榜外异动段）；
-    唯一例外是显式 `--source crosssection`（单轮快照）/ `cs-persist`（跨轮持续组）/
-    `cs-terminal`（终端展示规则跨轮投影）（2026-12-07 用户决策），三者并列、各标注口径。
+    唯一例外是显式 `--source cs-terminal`（终端展示规则跨轮投影）/ `cs-pick`（终端
+    今日优选回放，准入/排序全走 `select_pick` 单源，默认 10 只）（2026-12-10 用户
+    决策：旧的 crosssection/cs-persist 两源已删除），两者并列、各标注口径。
     """
     if args.demo:
         demo_rows = [dict(r) for r in DEMO_ROWS]
@@ -187,22 +188,15 @@ def _resolve_rows(args: argparse.Namespace) -> dict[str, Any]:
         }
 
     conn = connect_readonly(resolve_db_path())
-    if args.source in ("crosssection", "cs-persist", "cs-terminal"):
-        from scanner.ai_digest.cs_source import (
-            build_cs_panel,
-            build_cs_persist_panel,
-            build_cs_terminal_panel,
-        )
+    if args.source in ("cs-terminal", "cs-pick"):
+        from scanner.ai_digest.cs_source import build_cs_pick_panel, build_cs_terminal_panel
 
         try:
-            if args.source == "cs-terminal":
-                snap = build_cs_terminal_panel(conn, limit=args.limit or 10, rounds=args.rounds)
-            elif args.source == "cs-persist":
-                snap = build_cs_persist_panel(
-                    conn, limit=args.limit or 10, rounds=args.rounds, top_only=args.top_only
-                )
+            if args.source == "cs-pick":
+                # 默认 None ⇒ 走 cs_source.CS_PICK_AI_DEFAULT=10；--limit 才收窄。
+                snap = build_cs_pick_panel(conn, limit=args.limit)
             else:
-                snap = build_cs_panel(conn, limit=args.limit or 10)
+                snap = build_cs_terminal_panel(conn, limit=args.limit or 10, rounds=args.rounds)
         finally:
             conn.close()
         rows = [dict(r) for reg in snap.regions for r in reg.rows]
@@ -230,9 +224,8 @@ def _resolve_rows(args: argparse.Namespace) -> dict[str, Any]:
 #: 必须与 `agent.build_research_prompt` 的 `_cs_origins` 白名单逐字一致，否则会被
 #: 静默改写成「终端面板最近一次打印的原文」—— cs-terminal 曾踩过（2026-12-08）。
 _RESEARCH_ORIGIN = {
-    "crosssection": "横截面单轮盘中快照",
-    "cs-persist": "横截面持续组跨轮快照",
     "cs-terminal": "横截面终端持续组投影",
+    "cs-pick": "横截面今日优选回放",
     "panel": "终端面板原文",
     "print": "终端面板原文",
     "view": "终端面板原文",

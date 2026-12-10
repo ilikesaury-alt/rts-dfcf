@@ -21,9 +21,8 @@ from scanner.ai_digest.panel import PanelRegion, PanelSnapshot
 @pytest.mark.parametrize(
     "source, expected",
     [
-        ("crosssection", "横截面单轮盘中快照"),
-        ("cs-persist", "横截面持续组跨轮快照"),
         ("cs-terminal", "横截面终端持续组投影"),
+        ("cs-pick", "横截面今日优选回放"),
     ],
 )
 def test_cs_origin_survives_prompt_builder(source: str, expected: str) -> None:

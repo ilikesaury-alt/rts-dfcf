@@ -456,10 +456,14 @@
 一切照旧；但从 2026-11-24 起**不进入 AI 分析**：`ai_digest` 读面板的唯一入口
 `panel.load_panel_md()` 会剔除 `≡` 区，AI 只看 `v1 池选` + `沪深飙升` 三段。
 
-`--source crosssection` / `--source all` / `--exclude crosssection` 三个开关、
-`crosssection_view.py` 素材层、`llm.SYSTEM_PROMPT_CROSSSECTION` / `..._MERGED`
-及 research 提示词里的横截面说明均已移除（反向守卫：
+`--source all` / `--exclude crosssection` 不存在；`llm.SYSTEM_PROMPT_CROSSSECTION` /
+`..._MERGED` 及 research 提示词里的横截面说明均已移除（反向守卫：
 `tests/test_ai_digest_no_crosssection.py`）。
 
+⚠ 2026-12-10 现状：显式 `--source cs-terminal`（终端持续组投影）/ `cs-pick`
+（今日优选回放，默认 10 只）可**单独**喂横截面投影，二者只读 `v_cs_intraday`、
+不进 auto 回退链、不改上面的默认口径；旧的 `--source crosssection`（单轮 Top10）
+与 `--source cs-persist`（跨轮持续组）已删除。
+
 ⚠ `panel.parse_panel_text` 仍保留 `≡` 区的解析能力（纯函数，不主动读文件），
-但生产链路上不再有消费者；不要据此认为横截面数据仍会喂给模型。
+但默认生产链路上不会再读它；不要据此认为横截面数据默认会喂给模型。
