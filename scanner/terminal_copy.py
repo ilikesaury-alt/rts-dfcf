@@ -32,6 +32,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 import subprocess
 import sys
@@ -326,10 +327,8 @@ def _handle_copy_request() -> None:
 
 def _say(msg: str) -> None:
     """往真实 stdout 打一行（管道已断时静默，不打断主循环）。"""
-    try:
+    with contextlib.suppress(OSError, ValueError):
         print(msg, flush=True)
-    except (OSError, ValueError):
-        pass
 
 
 def install_hotkey(*, force: bool = False) -> bool:

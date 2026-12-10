@@ -47,6 +47,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -414,10 +415,8 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             return
         if 0 < length <= MAX_BODY_BYTES:
-            try:
+            with contextlib.suppress(OSError):
                 self.rfile.read(length)
-            except OSError:
-                pass
 
     def _send_json(self, obj: Any, status: int = 200, *, token_header: bool = False) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")

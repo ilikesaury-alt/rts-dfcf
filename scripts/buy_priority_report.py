@@ -83,6 +83,7 @@ python scripts/buy_priority_report.py --ai 3               # 加 AI 深度复核
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sqlite3
 import statistics as st
@@ -1020,14 +1021,12 @@ def render(rows: list[dict], *, day: str, snap_ts: str, elapsed: float, n_cands:
                 dtb_rows = r.get("dtb") or []
                 if dtb_rows:
                     lt = dtb_rows[0]
-                    try:
+                    with contextlib.suppress(TypeError, ValueError):
                         out.append(
                             f"      龙虎榜 最近一次 {lt.get('date')}：当日{float(lt.get('change') or 0):+.2f}%"
                             f" → D1 {float(lt.get('d1') or 0):+.2f}% / D5 {float(lt.get('d5') or 0):+.2f}%"
                             f"（上榜{len(dtb_rows)}次）"
                         )
-                    except (TypeError, ValueError):
-                        pass
                 ok, bad = action_lines(r)
                 out.append(f"      ✅ 成立：{ok}")
                 out.append(f"      ❌ 失效：{bad}")

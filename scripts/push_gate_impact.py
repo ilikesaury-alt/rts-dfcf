@@ -17,6 +17,7 @@ scanner/config_push.py 的 docstring 里，改阈值前先跑本脚本看效果�
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sqlite3
 import sys
@@ -105,10 +106,8 @@ def main() -> int:
         kept, dropped = [], []
         for sym, r in last.items():
             bd = {}
-            try:
+            with contextlib.suppress(ValueError):
                 bd = json.loads(r["score_breakdown"] or "{}")
-            except ValueError:
-                pass
             ff = to_float(bd.get("fund_flow_main_pct"), default=None)
             accum = to_float(r["accumulated_pct"], default=None)
             # 否决（与 push_gate._veto_common 同式）
