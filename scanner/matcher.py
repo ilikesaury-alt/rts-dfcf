@@ -57,18 +57,6 @@ def _kline_today(klines_sym: list[dict], today: str) -> dict | None:
     return None
 
 
-def _prev_close(kline_today: dict) -> float | None:
-    """由当日 bar 反推昨收。"""
-    close = kline_today.get("close")
-    pct = kline_today.get("percent")
-    if not isinstance(close, (int, float)) or close <= 0:
-        return None
-    if not isinstance(pct, (int, float)):
-        return None
-    denom = 1.0 + pct / 100.0
-    return close / denom if denom != 0 else None
-
-
 # ── Chain A: 在榜回调观察 ──────────────────────────────────────────────
 
 

@@ -243,22 +243,6 @@ def _row_risk(entry) -> list[str]:
     return list(c.risk_flags) if c is not None and getattr(c, "risk_flags", None) else []
 
 
-def _to_score(value) -> int:
-    """评分转整数。
-
-    DB 的 score 列理论上是 INTEGER，但历史行可能为 NULL 或被上游写坏。转不出来按 0
-    处理——只影响卡片上的一个数字，不值得让整次推送失败。
-
-    只捕类型转换异常（TypeError/ValueError）：to_float 已用 math.isfinite 兜住
-    None/NaN/±inf/不可解析值，此处仅兜 int() 自身的残余边角；编程错误照旧冒泡
-    （AGENTS.md：不得裸 except Exception）。
-    """
-    try:
-        return int(to_float(value) or 0)
-    except (TypeError, ValueError):
-        return 0
-
-
 def _extract_row(entry, flow_pct_map) -> RowSnapshot:
     """从推荐行（entry + _candidate）按回退链收口成 RowSnapshot。"""
     c = entry.get("_candidate")

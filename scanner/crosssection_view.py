@@ -605,18 +605,6 @@ def _act_gate_text() -> str:
     return f"近期活跃{CS_PICK_ACT_MIN}~{CS_PICK_ACT_MAX}天"
 
 
-def _pick_gate_note(hidden_pick: int) -> str:
-    """今日优选池的人读说明（终端/网页共用单源，与 `_noise_gate_note` 同纪律）。"""
-    act = _act_gate_text()
-    act_part = f" ∧ {act}" if act else ""
-    return (
-        f"优选池稳档：在榜≥{CS_PICK_MIN_SEEN}轮（约{CS_PICK_MIN_SEEN}分钟，非脉冲）∧ "
-        f"涨幅<{CS_PICK_MAX_PCT:g}%（不追高）{act_part} ∧ "
-        f"主力净额≥{CS_PICK_MIN_MAIN_NET/1e4:g}万"
-        f"（本组剔 {hidden_pick} 只，仍落库）"
-    )
-
-
 def pick_display_row(s: Mapping[str, Any]) -> dict[str, Any]:
     """优选池行 → 与 `_signal_row` 同形的展示行（供面板下发）。
 

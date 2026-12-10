@@ -453,14 +453,6 @@ class RankingCheck:
         return not self.missing and not self.unknown and not self.duplicates
 
 
-def _resolve(token: str, by_digits: Mapping[str, str]) -> str | None:
-    """`300319` / `SZ300319` → 池内代码（裸码按数字部分匹配，容忍模型省前缀）。"""
-    t = token.upper()
-    if t in by_digits:
-        return by_digits[t]
-    return by_digits.get(t[2:] if len(t) == 8 else t)
-
-
 def parse_ranking(text: str, symbols: Sequence[str], names: Mapping[str, str] | None = None) -> RankingCheck:
     """解析模型的排序输出 → 覆盖度校验（确定性，无模型参与）。
 

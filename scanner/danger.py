@@ -24,8 +24,6 @@ prev_close 由当日 bar 的 close/(1+percent/100) 反推（KlineBar 无该字�
 fail-open：单票数据缺失只跳过对应信号，不影响整轮排雷。
 """
 
-import json
-
 from scanner.config import (
     DANGER_BIAS20_MAX,
     DANGER_KLINE_SOFT,
@@ -131,8 +129,3 @@ def evaluate_pool(
         fr = fund_risk.get(row.symbol)
         out[row.symbol] = check_danger(row, kline_today, me, fr)
     return out
-
-
-def danger_flags_json(flags: list[str]) -> str:
-    """危险信号列表序列化为 JSON 字符串（落库 pool_log.danger_flags）。"""
-    return json.dumps(flags, ensure_ascii=False)
