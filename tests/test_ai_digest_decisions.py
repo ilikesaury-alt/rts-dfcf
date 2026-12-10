@@ -179,3 +179,30 @@ def test_report_has_no_verdict_wording() -> None:
         for pat in patterns:
             m = re.search(pat, src)
             assert m is None, f"{fn.__name__} 出现裁决措辞：{m.group(0) if m else ''}"
+
+
+class TestAudit:
+    def test_flags_out_of_pool_duplicates_and_unmentioned(self) -> None:
+        text = "现在能买\nSZ300001 甲：x\n再等等\nSZ300001 甲：x\n不要碰\nSZ300999 乙：y\n"
+        ds = parse_decisions(text, keep_duplicates=True)
+        from scanner.ai_digest.decisions import audit_decisions
+
+        audit = audit_decisions(ds, ["SZ300001", "SZ300002"])
+        assert audit.out_of_pool == ("SZ300999",), audit
+        assert audit.duplicates == ("SZ300001",), audit
+        assert audit.unmentioned == ("SZ300002",), audit
+        assert audit.ok is False
+        assert "池外票" in audit.text() and "重复分组" in audit.text()
+
+    def test_clean_output_passes(self) -> None:
+        from scanner.ai_digest.decisions import audit_decisions
+
+        ds = parse_decisions("现在能买\n300001 甲：x\n", keep_duplicates=True)
+        audit = audit_decisions(ds, ["SZ300001"])
+        assert audit.ok is True and audit.unmentioned == ()
+
+    def test_default_parse_still_dedupes(self) -> None:
+        """对账去重（默认）与审计保留重复（keep_duplicates）必须是两条路径。"""
+        text = "现在能买\nSZ300001 甲：x\n再等等\nSZ300001 甲：x\n"
+        assert len(parse_decisions(text)) == 1
+        assert len(parse_decisions(text, keep_duplicates=True)) == 2

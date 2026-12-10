@@ -62,7 +62,7 @@ from scanner.ai_digest.cli_input import (  # noqa: F401 - re-export：测试与�
     extract_symbols_from_text,
     normalize_user_symbols,
 )
-from scanner.ai_digest.decisions import parse_decisions
+from scanner.ai_digest.decisions import audit_decisions, parse_decisions
 from scanner.ai_digest.guard import REFUSAL, is_redlined
 from scanner.ai_digest.material import (
     build_materials,
@@ -190,6 +190,10 @@ def _run_symbols(args: argparse.Namespace) -> int:
     # 幻觉巡检基准 = 模型实际收到的提示词 + 全部工具输出（与主流程一致）。
     unverified = unverified_numbers(result.text, user_prompt + "\n" + result.tool_output_blob)
 
+    audit = audit_decisions(parse_decisions(result.text, keep_duplicates=True), symbols)
+    if not audit.ok:
+        print(f"[!] 结构化检查：{audit.text()}", file=sys.stderr)
+
     # 与主流程同一个归档点：拿到模型输出就留档，json / 文本两出口只留一份。
     _archive_report(
         args,
@@ -222,6 +226,11 @@ def _run_symbols(args: argparse.Namespace) -> int:
                     {"symbol": d.symbol, "name": d.name, "group": d.group}
                     for d in parse_decisions(result.text)
                 ],
+                "decision_audit": {
+                    "out_of_pool": list(audit.out_of_pool),
+                    "duplicates": list(audit.duplicates),
+                    "unmentioned": list(audit.unmentioned),
+                },
                 "symbols": [{"symbol": s, "name": names.get(s, s)} for s in symbols],
             }
         )
@@ -559,6 +568,14 @@ def main(argv: list[str] | None = None) -> int:
         check_blob = build_messages(mats, args.mode, brief=args.brief)[1]["content"]
     unverified = unverified_numbers(text, check_blob)
 
+    # 结构校验（research）：池外票 / 重复分组 / 未覆盖 —— 确定性判定，不依赖模型。
+    audit = None
+    if args.mode == "research":
+        _pool = [str(r.get("symbol")) for r in rows_for_model if r.get("symbol")]
+        audit = audit_decisions(parse_decisions(text, keep_duplicates=True), _pool)
+        if not audit.ok:
+            print(f"[!] 结构化检查：{audit.text()}", file=sys.stderr)
+
     # 归档挂在「拿到模型输出 + 巡检完成」这一个点上，早于 json / brief / 长报告三处出口
     # ⇒ 每次跑完只留一份档案，且三种出口的档案内容同源。
     _archive_report(
@@ -604,6 +621,15 @@ def main(argv: list[str] | None = None) -> int:
                     ]
                     if args.mode == "research"
                     else []
+                ),
+                "decision_audit": (
+                    {
+                        "out_of_pool": list(audit.out_of_pool),
+                        "duplicates": list(audit.duplicates),
+                        "unmentioned": list(audit.unmentioned),
+                    }
+                    if audit is not None
+                    else None
                 ),
                 "materials": [{"id": i.id, "label": i.label, "value": i.value} for i in mats.items],
                 "missing": list(mats.missing),
