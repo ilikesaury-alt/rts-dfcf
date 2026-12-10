@@ -52,6 +52,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 from dataclasses import dataclass, field
@@ -774,10 +775,8 @@ def _safe_persist(conn, all_hits: Sequence[HotCandidate]) -> None:
         conn.commit()
     except EXTERNAL_FAILURES as e:
         logger.warning("hot_watch 连击落库失败（本轮结果不受影响）: %s", e)
-        try:
+        with contextlib.suppress(*EXTERNAL_FAILURES):
             conn.rollback()
-        except EXTERNAL_FAILURES:
-            pass
 
 
 # ── 独立运行 CLI（python -m scanner.hot_watch）───────────────────────────────

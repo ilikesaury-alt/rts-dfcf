@@ -30,6 +30,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -146,10 +147,8 @@ def sync_symbols(
         conn.commit()
     except sqlite3.Error as e:
         logger.warning("公告缓存落库失败（不影响调用方，下轮重试）: %s", e)
-        try:
+        with contextlib.suppress(sqlite3.Error):
             conn.rollback()
-        except sqlite3.Error:
-            pass
         return {"rows": 0, "waterline": None, "symbols": len(ordered), "failed": True}
     return {
         "rows": len(payload),
@@ -220,10 +219,8 @@ def sync_market_day(
         rows_out = len(payload)
     except sqlite3.Error as e:
         logger.warning("全市场公告落库失败: %s", e)
-        try:
+        with contextlib.suppress(sqlite3.Error):
             conn.rollback()
-        except sqlite3.Error:
-            pass
         return {"rows": 0, "waterline": None, "failed": True}
     return {"rows": rows_out, "waterline": day, "failed": False}
 
@@ -338,9 +335,7 @@ def migrate_legacy_json(conn: sqlite3.Connection, path: Path | str = LEGACY_CACH
         conn.commit()
     except sqlite3.Error as e:
         logger.warning("旧公告缓存迁移失败: %s", e)
-        try:
+        with contextlib.suppress(sqlite3.Error):
             conn.rollback()
-        except sqlite3.Error:
-            pass
         return {"rows": 0, "symbols": 0, "latest": None, "error": f"{type(e).__name__}: {e}"}
     return {"rows": len(payload), "symbols": len({r[0] for r in payload}), "latest": latest, "error": None}

@@ -13,6 +13,7 @@
 同一批数据源（同票同名），见两函数 docstring。
 """
 
+import contextlib
 import logging
 import threading
 import time
@@ -58,10 +59,8 @@ def _is_noise_board(name: str) -> bool:
 
 def fetch_stock_boards(symbol: str) -> list[str]:
     """拉取个股概念归属（东财 F10）。失败或全部为噪音时返回 []。"""
-    try:
+    with contextlib.suppress(*EXTERNAL_FAILURES):  # 外部依赖降级，非代码错误
         api._throttle()
-    except EXTERNAL_FAILURES:
-        pass  # 外部依赖降级，非代码错误
     url = f"https://emweb.securities.eastmoney.com/PC_HSF10/CoreConception/PageAjax?code={symbol}"
     try:
         resp = requests.get(url, headers=EASTMONEY_HEADERS, timeout=CONCEPT_API_TIMEOUT)

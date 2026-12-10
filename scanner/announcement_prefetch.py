@@ -50,6 +50,7 @@ A/C 段，会漏掉 AI 的主要分析对象。
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sqlite3
 import threading
@@ -150,10 +151,8 @@ def prefetch_symbols(
             try:
                 result = sync_symbols(own, ordered, days=window, fetcher=fetcher)
             finally:
-                try:
+                with contextlib.suppress(sqlite3.Error):  # 关闭失败无害（连接随线程结束回收）
                     own.close()
-                except sqlite3.Error:
-                    pass  # 关闭失败无害（连接随线程结束回收）
     except EXTERNAL_FAILURES as e:
         logger.warning("候选公告预取失败（扫描不受影响，下一个节流窗口重试）: %s", e)
         return {"rows": 0, "waterline": None, "symbols": len(ordered), "requested": len(ordered), "failed": True}

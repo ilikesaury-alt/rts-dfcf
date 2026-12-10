@@ -23,6 +23,7 @@
 健壮性：所有异常 fail-open 返回 {}，主扫描不受影响。
 """
 
+import contextlib
 import logging
 import re
 import threading
@@ -367,14 +368,12 @@ def collect_fund_risk(conn, symbols: list[str]) -> dict[str, str]:
     result = {sym: fetched[sym] for sym in uniq if sym in fetched}
     # DB 落库：重启/掉榜后展示层（stock_report）仍可读当日财务风险状态
     if result and conn is not None:
-        try:
+        with contextlib.suppress(*EXTERNAL_FAILURES):  # 外部依赖降级，非代码错误
             save_market_extra_cache(
                 conn,
                 {sym: {"reason": reason} for sym, reason in result.items()},
                 _DATA_TYPE,
             )
-        except EXTERNAL_FAILURES:
-            pass  # 外部依赖降级，非代码错误
     return result
 
 
