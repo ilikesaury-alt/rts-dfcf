@@ -26,7 +26,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Group as PanelGroup, Panel, Separator as PanelResizeHandle, useDefaultLayout } from "react-resizable-panels";
 
-import type { ColSpec, RegionsResponse, Row } from "./api/types";
+import type { RegionsResponse } from "./api/types";
 import GatePanel from "./components/GatePanel";
 import EmptyState from "./components/EmptyState";
 import RegionCard from "./components/RegionCard";
@@ -34,7 +34,7 @@ import Sidebar, { NAV_ITEMS, type NavCounts } from "./components/Sidebar";
 import StatusBar, { deriveStatus } from "./components/StatusBar";
 import { useSnapshot } from "./lib/useSnapshot";
 import { consumeOpener, goToList, useRoute } from "./lib/router";
-import type { Profile } from "./lib/cols";
+import { colsOf, csSegments, nameFor } from "./lib/appProjection";
 import { useUiState } from "./lib/uiState";
 import Stock from "./pages/Stock";
 import Tasks from "./pages/Tasks";
@@ -117,66 +117,6 @@ function csMouth(cs: NonNullable<RegionsResponse["regions"]["crosssection"]>): s
     ...(cs.pick_note ? [cs.pick_note] : []),
     "本层为并列观察层，与上升榜/主线/飞书口径解耦，不进任何回测口径",
   ].join(" · ");
-}
-
-function colsOf(snapshot: RegionsResponse, key: string): ColSpec[] {
-  return snapshot.regions.cols?.[key] ?? [];
-}
-
-/**
- * 横截面层的分段（终端 `≡` 块的同构投影；段序与终端一致）。
- *
- * ⚠ 单独抽成函数而不是内联在 JSX 里：内联的 `...(cond ? [{profile: "crosssection"}] : [])`
- * 会把 `profile` 拓宽成 `string`（TS 报 TS2322），故此处显式标注 `Profile`。
- */
-function csSegments(cs: NonNullable<RegionsResponse["regions"]["crosssection"]>): {
-  title: string;
-  note?: string;
-  rows: Row[];
-  profile: Profile;
-}[] {
-  const segs: { title: string; note?: string; rows: Row[]; profile: Profile }[] = [
-    {
-      title: `— 持续（当日 ≥${cs.persist_min ?? 0} 轮 · 先看这组）`,
-      rows: cs.groups?.persist ?? [],
-      profile: "crosssection",
-    },
-    {
-      title: "— 新进（本轮首现 · 单轮噪声高发，只看动静）",
-      rows: cs.groups?.new ?? [],
-      profile: "crosssection",
-    },
-  ];
-  if (cs.pick_enabled) {
-    segs.push({
-      title: "— 今日优选（在榜≥30轮·涨幅<8% · 按在榜降序 · 不足不硬凑）",
-      rows: cs.groups?.pick ?? [],
-      profile: "crosssection",
-    });
-  }
-  return segs;
-}
-
-/** 个股名称：从本轮快照的行集合里读展示名（纯展示读，不新增请求/不重算口径）。 */
-function nameFor(snapshot: RegionsResponse | null, symbol: string): string {
-  if (!snapshot) return "";
-  const r = snapshot.regions;
-  const all = [
-    ...r.main,
-    ...r.hist,
-    ...r.hot,
-    ...(r.onboard ?? []),
-    ...r.offboard,
-    ...r.gate.main,
-    ...r.gate.hist,
-    ...r.gate.hot,
-    ...r.gate.offboard,
-  ];
-  for (const row of all) {
-    const sym = (typeof row.symbol === "string" ? row.symbol : typeof row.code === "string" ? row.code : "") as string;
-    if (sym === symbol && typeof row.name === "string") return row.name;
-  }
-  return "";
 }
 
 type RegionListProps = {
