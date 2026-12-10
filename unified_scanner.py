@@ -10,6 +10,7 @@
   - 输出管道/终端异常时 stdout 降级到 devnull，不崩溃
 """
 
+import contextlib
 import logging
 import os
 import sqlite3
@@ -113,13 +114,11 @@ def _silence_stdout():
     if _STDOUT_SILENCED:
         return
     _STDOUT_SILENCED = True
-    try:
-        # open(..., encoding=...) 已返回 TextIOWrapper，不可再包一层（write 会收到 bytes）
-        # 注意：不关闭旧 stdout——pytest 等工具可能持有其引用
-        # （句柄需长期存活并赋给 sys.stdout，故不能用 with 上下文管理器）
+    # open(..., encoding=...) 已返回 TextIOWrapper，不可再包一层（write 会收到 bytes）
+    # 注意：不关闭旧 stdout——pytest 等工具可能持有其引用
+    # （句柄需长期存活并赋给 sys.stdout，故不能用 with 管理文件对象）
+    with contextlib.suppress(OSError):  # 静音失败无补救手段；仅捕获 I/O 异常
         sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
-    except OSError:
-        pass  # 静音失败无补救手段；仅捕获 I/O 异常，不吞代码 bug
 
 
 def _log_exception(message: str, exc: BaseException | None = None):
@@ -162,10 +161,9 @@ def _ensure_conn(conn):
         conn.rollback()
         return conn
     except sqlite3.Error:
-        try:
+        # 关闭失败无害，下一步即重建连接
+        with contextlib.suppress(sqlite3.Error):
             conn.close()
-        except sqlite3.Error:
-            pass  # 关闭失败无害，下一步即重建连接
         print("  [!] 数据库连接异常，已重建")
         return init_db()
 
@@ -975,10 +973,8 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                 tasks_server.stop_server()
             except Exception as e:
                 _log_exception("停止任务服务失败", e)
-        try:
+        with contextlib.suppress(sqlite3.Error):
             conn.close()
-        except sqlite3.Error:
-            pass
 
 
 def main() -> int:

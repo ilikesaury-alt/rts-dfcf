@@ -31,6 +31,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 from pathlib import Path
@@ -155,10 +156,8 @@ class SingleInstanceLock:
             self._lock_fd(fd)
         except OSError:
             # 被占用（或任何加锁失败）—— 关掉 fd，视为未取得。
-            try:
+            with contextlib.suppress(OSError):
                 os.close(fd)
-            except OSError:
-                pass
             return False
 
         self._fd = fd
@@ -193,11 +192,9 @@ class SingleInstanceLock:
 
     def _write_pid(self) -> None:
         """把持有者 PID 写进独立文件。仅供提示，失败不影响互斥正确性。"""
-        try:
+        with contextlib.suppress(OSError):
             self.pid_path.parent.mkdir(parents=True, exist_ok=True)
             self.pid_path.write_text(str(os.getpid()), encoding="utf-8")
-        except OSError:
-            pass
 
     # ------------------------------------------------------------------ 释放
 
@@ -208,19 +205,13 @@ class SingleInstanceLock:
             return
         self._fd = None
         try:
-            try:
+            with contextlib.suppress(OSError):
                 self._unlock_fd(fd)
-            except OSError:
-                pass
         finally:
-            try:
+            with contextlib.suppress(OSError):
                 os.close(fd)
-            except OSError:
-                pass
-            try:
+            with contextlib.suppress(OSError):
                 self.pid_path.unlink()
-            except OSError:
-                pass
 
     # ------------------------------------------------------------------ 提示
 

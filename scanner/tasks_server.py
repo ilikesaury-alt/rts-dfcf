@@ -41,6 +41,7 @@ exit code 原样保留、不重试；超时 `terminate()`→5s→`kill()`；历�
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
@@ -500,29 +501,21 @@ class TaskSupervisor:
         try:
             proc.wait(timeout=_KILL_GRACE)
         except subprocess.TimeoutExpired:
-            try:
+            with contextlib.suppress(OSError):
                 proc.kill()
-            except OSError:
-                pass
-            try:
+            with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=_KILL_GRACE)
-            except subprocess.TimeoutExpired:
-                pass
 
     @staticmethod
     def _close_files(task: _TaskState) -> None:
         if task._stdout is not None:
-            try:
+            with contextlib.suppress(OSError):
                 task._stdout.close()
-            except OSError:
-                pass
         task._stdout = None
 
     def _drop_from_queue(self, task_id: str) -> None:
-        try:
+        with contextlib.suppress(ValueError):
             self._order.remove(task_id)
-        except ValueError:
-            pass
 
     def _prune_history(self) -> None:
         """只保留最近 MAX_HISTORY 条**终态**任务；running/queued 一律不动。"""
