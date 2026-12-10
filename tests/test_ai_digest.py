@@ -1696,3 +1696,43 @@ def test_baseline_stats_respect_as_of(digest_db) -> None:
         assert load_baseline_stats(conn)["n"] == base + 3  # 不给 as_of ⇒ 全量
     finally:
         conn.close()
+
+
+def test_snapshot_age_minutes_refuses_to_treat_overnight_as_fresh() -> None:
+    """跨日快照不得折算成 0 分钟（2026-11-11 的假新鲜教训）。"""
+    from datetime import datetime
+
+    from scanner.ai_digest.source import _freshness, snapshot_age_minutes
+    from scanner.config import BEIJING_TZ
+
+    now = datetime(2026, 12, 10, 13, 59, tzinfo=BEIJING_TZ)
+    assert snapshot_age_minutes("2026-12-10", "13:00", now=now) == 59
+    # 与文本版同口径：数值改了文案没改就是漂移。
+    assert "59 分钟前" in _freshness("13:00", "2026-12-10", now=now)
+    assert snapshot_age_minutes("2026-12-10", "14:00", now=now) == 0  # 未来时刻不报负
+    assert (snapshot_age_minutes("2026-12-09", "14:55", now=now) or 0) > 1380
+    assert snapshot_age_minutes("2026-12-10", "", now=now) is None  # 没时刻 ≠ 刚刚
+    assert snapshot_age_minutes("not-a-date", "13:00", now=now) is None
+
+
+def test_max_age_gate_blocks_stale_snapshot(monkeypatch, capsys) -> None:
+    """`--max-age-min` 命中即退出 3，且在调用模型之前。"""
+    import scanner.ai_digest.__main__ as cli
+
+    monkeypatch.setattr(cli, "_load_env", lambda: None)
+    monkeypatch.setattr(
+        cli,
+        "_resolve_rows",
+        lambda args: {
+            "date": "2020-01-01",
+            "rows": [],
+            "source": "panel",
+            "time": "14:00",
+            "market": None,
+            "baseline": "",
+            "panel": None,
+        },
+    )
+    code = cli.main(["--source", "panel", "--max-age-min", "1"])
+    assert code == 3
+    assert "已过期" in capsys.readouterr().err

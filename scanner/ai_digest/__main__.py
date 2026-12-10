@@ -83,6 +83,7 @@ from scanner.ai_digest.report import (
 from scanner.ai_digest.source import (
     OffboardSourceError,
     connect_readonly,
+    snapshot_age_minutes,
 )
 from scanner.ai_digest.source import _freshness as _source_freshness
 from scanner.ai_digest.sources import (  # noqa: F401 - re-export：测试与 CLI 入口沿用 __main__ 路径
@@ -333,6 +334,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "（次数预算拦不住单轮 157s 的抖动）",
     )
     p.add_argument(
+        "--max-age-min",
+        type=float,
+        default=0.0,
+        help="数据源硬时效闸（分钟，默认 0=关闭）：快照超过该年龄直接退出 3，"
+        "不再给判断。log 整日账没有时刻，不参与判定",
+    )
+    p.add_argument(
         "--no-prefetch-features",
         dest="prefetch_features",
         action="store_false",
@@ -385,6 +393,18 @@ def main(argv: list[str] | None = None) -> int:
     except OffboardSourceError as e:
         print(f"[!] {e}")
         return 4
+
+    # 硬时效闸（研究模式、非 --materials/--demo）：行情已变就别再给「现在」的判断。
+    # log 整日账没有时刻（time=""）⇒ 不参与，避免把刻意的历史回放挡掉。
+    if args.mode == "research" and not args.materials and not args.demo and args.max_age_min > 0:
+        age = snapshot_age_minutes(str(info.get("date") or ""), str(info.get("time") or ""))
+        if age is not None and age > args.max_age_min:
+            print(
+                f"[!] 数据源已过期：{age:.0f} 分钟前（阈值 {args.max_age_min:g} 分钟）—— "
+                "行情已变，不据此给判断。可 `--max-age-min 0` 关闭，或先跑一轮扫描器。",
+                file=sys.stderr,
+            )
+            return 3
 
     # 素材：横截面层已从 AI 分析剔除（2026-11-24），仅剩榜外段单区。
     _lim = args.limit if args.limit and args.limit > 0 else OFFBOARD_DISPLAY_TOP

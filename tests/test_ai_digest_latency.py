@@ -453,3 +453,43 @@ def test_max_seconds_flag_parsed():
 
     assert _parse_args([]).max_seconds == 240.0
     assert _parse_args(["--max-seconds", "30"]).max_seconds == 30.0
+
+
+def test_repeated_tool_failures_reduce_parallelism(monkeypatch):
+    """同一轮 ≥2 个工具失败 ⇒ 后续并发减半（限频/反爬时越挫越凶只会更糟）。"""
+    from scanner.ai_digest.research import ToolOutput
+
+    seen: list[int] = []
+    n = {"round": 0}
+
+    def fake_parallel(jobs, ctx, *, max_workers=4):
+        seen.append(max_workers)
+        return [ToolOutput("boom", False) for _ in jobs]
+
+    def fake_chat(cfg, messages, tools=None, timeout=None):
+        n["round"] += 1
+        if n["round"] == 1:
+            return {
+                "content": None,
+                "tool_calls": [
+                    {"id": "a", "name": "get_kline", "arguments": "{}"},
+                    {"id": "b", "name": "get_fund_flow", "arguments": "{}"},
+                ],
+            }
+        if n["round"] == 2:
+            return {
+                "content": None,
+                "tool_calls": [{"id": "c", "name": "get_kline", "arguments": "{}"}],
+            }
+        return {"content": "结论", "tool_calls": []}
+
+    conn, ctx = _ctx()
+    tools = [_slow_tool("get_kline", 0.0, []), _slow_tool("get_fund_flow", 0.0, [])]
+    monkeypatch.setattr(agent_mod, "_run_calls_parallel", fake_parallel)
+    monkeypatch.setattr(agent_mod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(agent_mod, "chat", fake_chat)
+    try:
+        run_research(CFG, [{"symbol": "SZ300001"}], ctx, tools=tools, summarize=False)
+    finally:
+        conn.close()
+    assert seen == [4, 2], f"失败后应减半，实际 {seen}"

@@ -324,6 +324,8 @@ _PARALLEL_WORKERS = 4
 def _run_calls_parallel(
     jobs: list[tuple[ToolSpec | None, dict[str, Any]]],
     ctx: ResearchContext,
+    *,
+    max_workers: int = _PARALLEL_WORKERS,
 ) -> list[str]:
     """同一轮里模型一次发出的多个工具调用 → **并行**执行，结果与入参同序。
 
@@ -348,7 +350,7 @@ def _run_calls_parallel(
 
     from concurrent.futures import ThreadPoolExecutor
 
-    with ThreadPoolExecutor(max_workers=min(_PARALLEL_WORKERS, len(jobs))) as pool:
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(jobs))) as pool:
         return list(pool.map(lambda j: _exec_job(j, ctx), jobs))
 
 
@@ -548,6 +550,9 @@ def run_research(
     soft_stop_warned = False
     soft_stop_at = max(1, int(max_calls * _SOFT_STOP_RATIO))
 
+    #: 并发度：本轮出现 ≥2 个工具失败（多为限频/反爬）就减半，避免越挫越凶。
+    workers = _PARALLEL_WORKERS
+
     while rounds < max_rounds and len(calls) < max_calls:
         if deadline is not None and time.monotonic() >= deadline:
             time_exhausted = True
@@ -620,7 +625,7 @@ def run_research(
 
         # 同一轮里的多个调用**并行**执行（省 LLM 往返，见 `_run_calls_parallel`）。
         _tool_t0 = time.monotonic()
-        outputs = _run_calls_parallel(jobs, ctx)
+        outputs = _run_calls_parallel(jobs, ctx, max_workers=workers)
         if jobs:
             print(
                 f"[i] 工具取数 {time.monotonic() - _tool_t0:.1f}s（{len(jobs)} 个）",
@@ -644,6 +649,15 @@ def run_research(
                 "content": f"（本次未执行 {nm}：已达工具调用上限 {max_calls} 次，请基于已有数据给结论）",
             })
         skipped_total += len(skipped)
+
+        # 限频退避（2026-12-10）：同一轮 ≥2 个工具失败 ⇒ 砍半并发 + 短暂冷却。
+        # 只在「还有下一轮」时冷却，避免白等最后一轮。
+        round_failed = sum(1 for out in outputs if not getattr(out, "ok", True))
+        if round_failed >= 2 and workers > 1:
+            workers = max(1, workers // 2)
+            print(f"[i] 本轮 {round_failed} 个工具失败，后续并发降到 {workers}", file=sys.stderr)
+            if len(calls) < max_calls and rounds < max_rounds:
+                time.sleep(min(2.0, 0.5 * round_failed))
 
         # 软闸：到阈值就提醒收敛，但**不截断** —— 让它自己用剩下的一两轮收尾。
         if not soft_stop_warned and len(calls) >= soft_stop_at:

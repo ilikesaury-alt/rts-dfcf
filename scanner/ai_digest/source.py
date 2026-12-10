@@ -34,7 +34,34 @@ __all__ = [
     "load_offboard_rows",
     "load_latest_view_offboard",
     "render_baseline_text",
+    "snapshot_age_minutes",
 ]
+
+
+def snapshot_age_minutes(date_str: str, time_str: str, *, now: Any = None) -> float | None:
+    """快照时刻 → **数据年龄（分钟）**；日期/时刻缺失或格式错 → None。
+
+    与 `_freshness` 同一口径（跨日按自然日差折算，不把隔夜吞成 0）。
+    供 `--max-age-min` 硬闸用；`time_str` 为空（如 log 整日账）返回 None，
+    因为「没有时刻」不等于「刚刚」。
+    """
+    if not time_str:
+        return None
+    current = now if now is not None else now_beijing()
+    try:
+        parts = [int(x) for x in time_str.split(":")]
+        hh, mm, ss = (parts + [0, 0])[:3]
+        if not date_str:
+            return None
+        y, mo, dd = (int(x) for x in date_str.split("-"))
+        from datetime import date as _date
+        from datetime import datetime as _dt
+        from datetime import time as _time
+
+        stamp = _dt.combine(_date(y, mo, dd), _time(hh, mm, ss), tzinfo=current.tzinfo)
+        return max(0.0, (current - stamp).total_seconds() / 60)
+    except (ValueError, TypeError, AttributeError):
+        return None
 
 
 def _freshness(time_str: str, date_str: str = "", *, now: Any = None) -> str:
