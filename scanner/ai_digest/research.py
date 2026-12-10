@@ -1126,56 +1126,6 @@ def _tool_get_announcements(args: dict[str, Any], ctx: ResearchContext) -> str:
     )
 
 
-def _tool_get_intraday_fund_flow(args: dict[str, Any], ctx: ResearchContext) -> str:
-    """当日分时资金流曲线（东财）—— 主力/超大单/大单/中单/小单的分钟级累计净流入。
-
-    看的是**节奏**：早盘冲高回落、尾盘拉升、全天单边流入。
-    """
-    symbol = str(args.get("symbol") or "").strip().upper()
-    if not symbol:
-        return "参数错误：需要 symbol"
-    try:
-        from scanner.ai_digest.em_data import fetch_intraday_fund_flow
-
-        pts = ctx.cached(f"fflow:{symbol}", lambda: fetch_intraday_fund_flow(symbol))
-    except EXTERNAL_FAILURES as e:
-        return f"分时资金流查询失败（{type(e).__name__}）"
-    if not pts:
-        return f"{symbol}：当日分时资金流为空（非交易日或接口无数据）"
-
-    # 关键时点：开盘/10:30/午盘/14:00/收盘 + 尾盘 30 分钟增量
-    def near(hhmm: str):
-        return min(pts, key=lambda p: abs(_hhmm(p["time"]) - _hhmm(hhmm)))
-
-    marks = ["09:30", "10:30", "11:30", "14:00", pts[-1]["time"]]
-    lines = []
-    for m in marks:
-        p = near(m)
-        lines.append(
-            f"{p['time']} 主力 {_money(p['main'])} | 超大单 {_money(p['xl'])} | 大单 {_money(p['large'])}"
-            f" | 中单 {_money(p['medium'])} | 小单 {_money(p['small'])}"
-        )
-    tail = pts[-1]
-    last30 = [p for p in pts if _hhmm(p["time"]) >= _hhmm(tail["time"]) - 30]
-    first30 = [p for p in pts if _hhmm(p["time"]) <= _hhmm(pts[0]["time"]) + 30]
-    tail_delta = tail["main"] - (last30[0]["main"] if last30 else tail["main"])
-    head_delta = (first30[-1]["main"] if first30 else 0) - (pts[0]["main"] if pts else 0)
-    lines.append(
-        f"节奏：早盘30分钟主力增量 {_money(head_delta)}；尾盘30分钟主力增量 {_money(tail_delta)}"
-        f"（全天主力净额 {_money(tail['main'])}）"
-    )
-    return f"{symbol} 当日分时资金流（累计净额，单位元→万/亿）：\n" + chr(10).join(lines)
-
-
-def _hhmm(s: str) -> int:
-    """'09:30' → 570（分钟数，用于就近取样与区间比较）。"""
-    try:
-        h, m = str(s).split(":")[:2]
-        return int(h) * 60 + int(m)
-    except (ValueError, AttributeError):
-        return 0
-
-
 def _tool_get_dragon_tiger(args: dict[str, Any], ctx: ResearchContext) -> str:
     """龙虎榜历史（东财）：上榜原因、买卖净额、**D1/D2/D5/D10 后续涨幅**。
 
