@@ -62,6 +62,7 @@ from scanner.ai_digest.cli_input import (  # noqa: F401 - re-export：测试与�
     extract_symbols_from_text,
     normalize_user_symbols,
 )
+from scanner.ai_digest.decisions import parse_decisions
 from scanner.ai_digest.guard import REFUSAL, is_redlined
 from scanner.ai_digest.material import (
     build_materials,
@@ -217,6 +218,10 @@ def _run_symbols(args: argparse.Namespace) -> int:
                 "time_exhausted": bool(getattr(result, "time_exhausted", False)),
                 "tool_failures": list(getattr(result, "tool_failures", ())),
                 "skipped_calls": int(getattr(result, "skipped_calls", 0)),
+                "decisions": [
+                    {"symbol": d.symbol, "name": d.name, "group": d.group}
+                    for d in parse_decisions(result.text)
+                ],
                 "symbols": [{"symbol": s, "name": names.get(s, s)} for s in symbols],
             }
         )
@@ -592,6 +597,14 @@ def main(argv: list[str] | None = None) -> int:
                 "time_exhausted": bool(getattr(result, "time_exhausted", False)),
                 "tool_failures": list(getattr(result, "tool_failures", ())),
                 "skipped_calls": int(getattr(result, "skipped_calls", 0)),
+                "decisions": (
+                    [
+                        {"symbol": d.symbol, "name": d.name, "group": d.group}
+                        for d in parse_decisions(text)
+                    ]
+                    if args.mode == "research"
+                    else []
+                ),
                 "materials": [{"id": i.id, "label": i.label, "value": i.value} for i in mats.items],
                 "missing": list(mats.missing),
                 "generatedFrom": {

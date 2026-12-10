@@ -161,10 +161,12 @@ python -m scanner.ai_digest --no-prefetch-features                 # 不预加�
 python -m scanner.ai_digest --no-archive                           # 本次不留档
 python -m scanner.ai_digest --archive-dir D:/复盘
 
-# ⑥ 自检 / 找报告
+# ⑥ 自检 / 找报告 / 对账
 python -m scanner.ai_digest --demo                                 # 内置样例，零库零网
 ls -lt logs/ai_digest/ | head
 ls logs/ai_digest/2026-11-17/                                      # 按发起日分目录
+python scripts/ai_decision_ledger.py                              # AI 三组逐日对账（只统计·不给结论）
+python scripts/ai_decision_ledger.py --days 30 --csv               # 近 30 天 + 逐票 CSV
 ```
 
 **三条先记住**：
@@ -220,7 +222,7 @@ ls logs/ai_digest/2026-11-17/                                      # 按发起�
 | `--brief` | 一屏报告；只压篇幅，system 提示词 / 红线 / 幻觉巡检照旧 |
 | `--limit N` | 每区只取前 N 只（并列段各自截断，不是全表 top-N） |
 | `--materials` | 只打模型会收到的提示词/素材，零出网；排错先看这个 |
-| `--json` | 机器可读输出（含 `unverified_numbers`），仍归档 |
+| `--json` | 机器可读输出（含 `unverified_numbers`；research 另含 `decisions` 每票分组、`tool_failures`/`time_exhausted`），仍归档 |
 | `--out FILE` | 在自动归档之外**额外**存一份到指定文件 |
 | `--no-archive` / `--archive-dir D:/复盘` | 本次不留档 / 改归档根目录 |
 | `--max-calls N` / `--max-rounds N` | 工具预算，默认 30 次 / 8 轮；⚠ 压到 2 轮会撞上「预算耗尽→总结器」多打一轮（实测反而 88s），别拿它当提速手段 |

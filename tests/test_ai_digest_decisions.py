@@ -1,0 +1,181 @@
+"""AI 决策结构化解析 + 逐日对账的守卫（2026-12-10）。
+
+两件事：
+① 报告正文 → 决策列表必须**确定**（组/顺序/去重/总结段截止），否则对账脚本
+   统计的是另一份名单；
+② 对账脚本**只统计、不给结论**（与 `scripts/offboard_nextday.py` 同纪律）——
+   一旦给「建议/推荐/更优」，它自己就成了第二结论源。
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import inspect
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from scanner.ai_digest.decisions import (  # noqa: E402
+    GROUPS,
+    UNGROUPED,
+    Decision,
+    normalize_symbol,
+    parse_decisions,
+)
+
+_spec = importlib.util.spec_from_file_location(
+    "ai_decision_ledger", ROOT / "scripts" / "ai_decision_ledger.py"
+)
+ledger = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ledger)  # type: ignore[union-attr]
+
+
+_REPORT = """\
+市场：样本上涨率 90.3%，情绪偏暖。
+
+现在能买
+
+SZ300783 三只松鼠：量价齐升，主力净额 2374 万。证据强。
+- SZ300749 顶固集创：缩量突破前高，5日 +24.9%。
+
+再等等
+
+SZ300364 中文在线：逻辑成立但位置偏高。
+
+不要碰
+
+300001 特锐德：资金流出。
+
+整体判断：我会动手，但只买前两只。
+SZ300999 不该出现：总结段之后的复述不计票。
+"""
+
+
+class TestParse:
+    def test_groups_order_and_symbols(self) -> None:
+        ds = parse_decisions(_REPORT)
+        assert [d.symbol for d in ds] == [
+            "SZ300783",
+            "SZ300749",
+            "SZ300364",
+            "SZ300001",
+        ], ds
+        assert [d.group for d in ds] == [
+            GROUPS[0],
+            GROUPS[0],
+            GROUPS[1],
+            GROUPS[2],
+        ]
+        assert [d.name for d in ds] == ["三只松鼠", "顶固集创", "中文在线", "特锐德"]
+
+    def test_summary_section_is_not_a_list(self) -> None:
+        """总结段后的代码是复述 —— 计进来会把「整体判断」当成第四组票。"""
+        assert all(d.symbol != "SZ300999" for d in parse_decisions(_REPORT))
+
+    def test_duplicate_symbol_keeps_first_occurrence(self) -> None:
+        text = "现在能买\nSZ300001 甲：A\n再等等\nSZ300001 甲：B\n"
+        ds = parse_decisions(text)
+        assert len(ds) == 1 and ds[0].group == GROUPS[0]
+
+    def test_no_group_header_falls_back_to_ungrouped(self) -> None:
+        ds = parse_decisions("SZ300001 甲：无组标题\nSZ300002 乙：也没有\n")
+        assert [d.group for d in ds] == [UNGROUPED, UNGROUPED]
+
+    def test_decision_is_immutable_and_keeps_raw_line(self) -> None:
+        d = parse_decisions("现在能买\nSZ300001 甲：原文\n")[0]
+        assert isinstance(d, Decision) and "SZ300001" in d.line
+        assert d == Decision(symbol="SZ300001", name="甲", group=GROUPS[0], line="SZ300001 甲：原文")
+
+    def test_normalize_symbol(self) -> None:
+        assert normalize_symbol("300783") == "SZ300783"
+        assert normalize_symbol("600000") == "SH600000"
+        assert normalize_symbol("830799") == "BJ830799"
+        assert normalize_symbol("bj830799") == "BJ830799"
+
+
+def _db() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE daily_kline (symbol TEXT, date TEXT, close REAL)")
+    conn.executemany(
+        "INSERT INTO daily_kline VALUES (?,?,?)",
+        [
+            ("SZ300783", "2026-12-10", 10.0),
+            ("SZ300783", "2026-12-11", 11.0),  # 次日 +10%
+            ("SZ300749", "2026-12-10", 20.0),  # 无次日 bar
+            ("SZ300364", "2026-12-10", 30.0),
+            ("SZ300364", "2026-12-11", 30.3),  # +1%
+        ],
+    )
+    return conn
+
+
+class TestLedger:
+    def test_next_day_return_and_hit(self) -> None:
+        conn = _db()
+        rows, skipped = ledger.build_ledger(conn, [("2026-12-10", "panel", _REPORT)])
+        conn.close()
+        by_sym = {str(r["symbol"]): r for r in rows}
+        assert by_sym["SZ300783"]["next_day_pct"] == 10.0
+        assert by_sym["SZ300783"]["hit7"] == 1
+        assert by_sym["SZ300364"]["next_day_pct"] == 1.0
+        assert by_sym["SZ300364"]["hit7"] == 0
+        # 无次日 bar：保留行但收益留空，并计入跳过原因
+        assert by_sym["SZ300749"]["next_day_pct"] is None
+        assert skipped["无次日K线"] == 1
+        # 信号日无 bar 的票不猜价
+        assert "SZ300001" not in by_sym
+
+    def test_summary_aggregates_by_source_and_group(self) -> None:
+        conn = _db()
+        rows, _ = ledger.build_ledger(conn, [("2026-12-10", "panel", _REPORT)])
+        conn.close()
+        summary = ledger.summarize(rows)
+        panel = {(s["source"], s["group"]): s for s in summary}
+        buy = panel[("panel", GROUPS[0])]
+        assert buy["n"] == 1 and buy["hit7"] == 1 and buy["hit_rate"] == 100.0
+        assert ("panel", GROUPS[1]) in panel
+
+    def test_iter_archives_filters_research_and_tags_source(self, tmp_path: Path) -> None:
+        day = tmp_path / "2026-12-10"
+        day.mkdir()
+        (day / "120000_research_panel.md").write_text(
+            "模式：research · 数据源：面板原文 2026-12-10\n现在能买\nSZ300001 甲：x\n", encoding="utf-8"
+        )
+        (day / "130000_analyze_log.md").write_text(
+            "模式：analyze · 数据源：offboard_launch_log\n", encoding="utf-8"
+        )
+        got = ledger.iter_archives(tmp_path)
+        assert [(d, tag) for d, tag, _ in got] == [("2026-12-10", "panel")]
+
+    def test_csv_roundtrip(self, tmp_path: Path) -> None:
+        conn = _db()
+        rows, _ = ledger.build_ledger(conn, [("2026-12-10", "panel", _REPORT)])
+        conn.close()
+        out = ledger.write_csv(tmp_path / "ledger.csv", rows)
+        text = out.read_text(encoding="utf-8")
+        assert text.splitlines()[0].startswith("date,source,group,symbol")
+        assert "SZ300783" in text
+
+
+def test_report_has_no_verdict_wording() -> None:
+    """**打印出去**的内容不得出现裁决措辞（与 evidence scripts 同款）。
+
+    作用域限定在真正 print 的函数源码上：模块 docstring 里「不给结论」本身就是
+    免责声明，全文扫描会把守卫变成噪音。
+    """
+    patterns = (
+        r"建议[^，。\n]{0,4}(收紧|放宽|提高|降低|上调|下调|删除|关闭|关掉|调参)",
+        r"(该|应该)(收紧|放宽|提高|降低|上调|下调)",
+        r"推荐(买入|加仓|上)",
+        r"(可以|值得)(上|买|加仓)",
+        r"优于|更值得|首选",
+    )
+    for fn in (ledger.main, ledger.render_report):
+        src = inspect.getsource(fn)
+        for pat in patterns:
+            m = re.search(pat, src)
+            assert m is None, f"{fn.__name__} 出现裁决措辞：{m.group(0) if m else ''}"
