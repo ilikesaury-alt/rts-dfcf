@@ -29,12 +29,11 @@ from scanner.ai_digest.features import (
     render_feature_block,
 )
 from scanner.ai_digest.llm import (
-    BRIEF_INSTRUCTION,
-    BRIEF_RESEARCH_INSTRUCTION,
     MagpieConfig,
     chat,
 )
 from scanner.ai_digest.panel import PanelRegion, PanelSnapshot
+from scanner.ai_digest.prompts import brief_suffix
 from scanner.ai_digest.research import ResearchContext, ToolSpec, build_tools, run_tool
 from scanner.config import now_beijing
 from scanner.utils import EXTERNAL_FAILURES
@@ -70,7 +69,8 @@ RESEARCH_SYSTEM_PROMPT = "\n".join(
         "   · **不要碰** —— 资金流出、量价背离，或有明确反向证据。",
         "6. 每只票先说**它是什么**（如「缩量贴前高」「资金最强但换手过高」），再给依据与风险。",
         "   不要用「可关注」「中强」这类没有信息量的词。证据强弱用「强/中/弱」一句带过即可。",
-        "7. 只许用工具查到的数据说话。**禁止编造任何数字**（事后有机器逐个核对，查不到的数字会被标出）。",
+        "7. 只许用工具查到的数据说话。**禁止编造任何数字**（事后有机器逐个核对，查不到的数字会被标出）。\n"
+        "   工具查不到的项目就说「该数据不可用」，不要用常识补。",
         "8. 禁止给出目标价与止损位（本系统没有这类数据支撑，给了就是编造）。",
         "9. 结尾一句话整体判断，只写「会不会动手」与「为什么」。",
         "10. **简洁是硬要求**：每只票 ≤ 60 字，不复述过程，不重复同一只票。",
@@ -191,7 +191,7 @@ def build_summary_messages(
         "请基于以上内容写报告。",
     ]
     if brief:
-        lines += ["", BRIEF_INSTRUCTION, BRIEF_RESEARCH_INSTRUCTION]
+        lines += ["", brief_suffix("research")]
     return [
         {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
         {"role": "user", "content": "\n".join(lines)},
@@ -306,7 +306,7 @@ def build_research_prompt(
         if block:
             lines += ["", *block]
     if brief:
-        lines += ["", BRIEF_INSTRUCTION, BRIEF_RESEARCH_INSTRUCTION]
+        lines += ["", brief_suffix("research")]
     return "\n".join(lines)
 
 
