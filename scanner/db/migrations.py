@@ -854,7 +854,7 @@ def _up_crosssection_persist(conn: sqlite3.Connection) -> None:
     问题：终端 `persist_counts` 在过滤前计数（进 p95+ 就 +1），而落库只写过滤后的
     合格集；`cs_source` 离线逐轮数行数重算时，被成交额门/封板过滤的轮次丢失。
     实测（2026-12-10 09:53）：北鼎股份终端显示「持续5轮」进顶部分位，DB 只有 3 行
-    ⇒ 重算 persist<CS_PERSIST_MIN=5 ⇒ `cs-terminal` 投影漏票（菲菱科思 DB 恰有 5 行则入选）。
+    ⇒ 重算 persist<CS_PERSIST_MIN(当时=5) ⇒ `cs-terminal` 投影漏票（菲菱科思 DB 恰有 5 行则入选）。
 
     做法：写侧 `crosssection_store._persist` 把当轮进程内 `persist`（过滤前计数）
     随信号落库；`cs_source` 逐行优先读它，NULL 老行回退原「数行数」口径（存量库兼容）。

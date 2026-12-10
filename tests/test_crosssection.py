@@ -1084,8 +1084,9 @@ class TestDisplayGrouping:
         assert block.index("  2. SZ300102") < block.index("  3. SZ300103")
 
     def test_mid_band_is_not_displayed_but_counted(self):
-        block = self._render([self._sig("SZ300003", persist=3)])
-        assert "SZ300003" not in block, "2~4 轮属噪声带，不展示"
+        # 中间组 = 2 <= persist < CS_PERSIST_MIN；新门槛 3 ⇒ 只有 persist=2 一档。
+        block = self._render([self._sig("SZ300003", persist=2)])
+        assert "SZ300003" not in block, "中间轮次属噪声带，不展示"
         assert "均不足" in block and "1 只" in block, "有信号却不展示时必须如实说明"
 
     def test_group_caps_are_enforced(self):
@@ -1102,8 +1103,9 @@ class TestDisplayGrouping:
         assert block.count("SZ31") == CS_TOP_NEW
 
     def test_empty_persist_group_says_so(self):
+        from scanner.config import CS_PERSIST_MIN
         block = self._render([self._sig("SZ300004", persist=1)])
-        assert "本轮无 ≥5 轮持续票" in block
+        assert f"本轮无 ≥{CS_PERSIST_MIN} 轮持续票" in block
         assert "新进（" in block
 
     def test_flow_gate_keeps_falling_stock_with_inflow(self):

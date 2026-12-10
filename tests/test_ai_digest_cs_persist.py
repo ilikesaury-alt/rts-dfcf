@@ -50,7 +50,8 @@ class TestAggregation:
     def test_cross_round_count_desc_and_stable_anchor(self, db):
         """10 轮窗口：A 全程、B 后 8 轮、C 后 5 轮。
 
-        persist 达门槛(≥5)后才算进持续组 ⇒ 跨轮持续 6/4/1，按降序排。
+        persist 达门槛(≥CS_PERSIST_MIN, 现 3)后才算进持续组 ⇒ 跨轮持续 8/6/3，
+        按降序排。门槛变化时期望值随之变（动态算：10-3+1 / 8-3+1 / 5-3+1）。
         """
         for i in range(10):
             seq = 100000 + i * 100
@@ -62,19 +63,19 @@ class TestAggregation:
         snap = build_cs_persist_panel(db, limit=3, rounds=10)
         rows = snap.regions[0].rows
         assert [r["symbol"] for r in rows] == ["SZ300001", "SZ300002", "SZ300003"]
-        assert [r["跨轮持续"] for r in rows] == ["6", "4", "1"]
+        assert [r["跨轮持续"] for r in rows] == [str(10 - CS_PERSIST_MIN + 1), str(8 - CS_PERSIST_MIN + 1), str(5 - CS_PERSIST_MIN + 1)]
         # 当日累计轮次（persist）另列，不与跨轮次数混。
         assert [r["当日轮次"] for r in rows] == ["10", "8", "5"]
 
     def test_only_persist_group_counts(self, db):
         """persist < CS_PERSIST_MIN 的轮次不计入跨轮持续次数。"""
-        # 6 轮：persist 1..6，达标的是第 5、6 轮 ⇒ 跨轮持续=2，当日轮次=6
+        # 6 轮：persist 1..6，达标的是 persist≥CS_PERSIST_MIN 的轮次
         for i in range(6):
             _row(db, 100000 + i * 100, "SZ300001")
         snap = build_cs_persist_panel(db, limit=5, rounds=6)
         row = snap.regions[0].rows[0]
         assert row["跨轮持续"] == str(sum(1 for i in range(6) if i + 1 >= CS_PERSIST_MIN))
-        assert row["跨轮持续"] == "2"
+        assert row["跨轮持续"] == str(6 - CS_PERSIST_MIN + 1)
         assert row["当日轮次"] == "6"
 
     def test_window_limits_rounds(self, db):
@@ -86,7 +87,7 @@ class TestAggregation:
         r2 = snap2.regions[0].rows[0]
         r8 = snap8.regions[0].rows[0]
         assert r2["跨轮持续"] == "2"  # 最近 2 轮都在（persist 7,8 ≥ 门槛）
-        assert r8["跨轮持续"] == "4"  # persist 1..8，达标的是 5..8 共 4 轮
+        assert r8["跨轮持续"] == str(8 - CS_PERSIST_MIN + 1)  # persist 1..8，达标的是门槛..8
         assert "最近 2 轮" in snap2.regions[0].note or "最近2轮" in snap2.regions[0].title
 
     def test_uses_latest_round_snapshot_for_profile(self, db):

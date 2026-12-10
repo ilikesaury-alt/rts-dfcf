@@ -69,7 +69,7 @@ class TestTerminalRules:
         assert snap.regions[0].rows == ()
 
     def test_pct_gate_blocks_entry(self, db):
-        """涨幅闸：percent > 5% ⇒ 不进组。"""
+        """涨幅闸：percent > CS_DISPLAY_MAX_PERCENT ⇒ 不进组（样本 8% 高于闸值）。"""
         for i in range(6):
             _row(db, 100000 + i * 100, "SZ300001", pct=8.0)
         snap = build_cs_terminal_panel(db, limit=5, rounds=6)
@@ -144,10 +144,12 @@ class TestTerminalRules:
         assert "持续7轮" in rows[0]["画像"]  # 展示落库进程内计数，不是行数 3
 
     def test_null_persist_falls_back_to_row_count(self, db):
-        """存量老行 persist 为 NULL ⇒ 回退数行数，3 轮仍不达门槛。"""
-        for i in range(3):
+        """存量老行 persist 为 NULL ⇒ 回退数行数，行数不足门槛(现 3)则不进组。"""
+        from scanner.config import CS_PERSIST_MIN
+        # 用 CS_PERSIST_MIN-1 行（低于门槛）验证回退后仍不达标；门槛随配置变也不脆。
+        for i in range(CS_PERSIST_MIN - 1):
             _row(db, 100000 + i * 100, "SZ300824", rank=0.995)
-        assert build_cs_terminal_panel(db, limit=5, rounds=3).regions[0].rows == ()
+        assert build_cs_terminal_panel(db, limit=5, rounds=CS_PERSIST_MIN - 1).regions[0].rows == ()
 
     def test_empty_db(self, db):
         snap = build_cs_terminal_panel(db)
