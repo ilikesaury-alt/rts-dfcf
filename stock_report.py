@@ -162,12 +162,6 @@ def print_section(title: str):
     print(SUB_SEP)
 
 
-def safe_round(v, digits=2):
-    if v is None:
-        return "N/A"
-    return round(v, digits)
-
-
 def main():
     parser = argparse.ArgumentParser(description="个股深度分析报告")
     parser.add_argument("query", help="股票代码(300319)或名称(麦捷科技)")

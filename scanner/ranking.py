@@ -246,26 +246,6 @@ def entry_dims(entry: Any) -> dict:
     return sb if isinstance(sb, dict) else {}
 
 
-def _entry_today_pct(entry: Any) -> float:
-    """今日涨幅（%）解析：与展示 涨幅列同口径——实时行情(live_percent)优先，缺则落库 percent。
-
-    用于回马枪/核心低吸区排序：把今日波动剧烈的（涨多/跌狠）排前。
-    live_quote_available 时 live_percent 为实时报价（含合法 0.00%）；否则回退候选快照
-    /落库 percent（掉榜/重启行无候选，走 percent）。
-    """
-    if entry.get("live_quote_available"):
-        p = entry.get("live_percent")
-        if p is not None:
-            return to_float(p, default=0.0)
-    c = fresh_candidate(entry)
-    if c:
-        return to_float(getattr(c.stock, "percent", None), default=0.0)
-    p = entry.get("live_percent")
-    if p is not None:
-        return to_float(p, default=0.0)
-    return to_float(entry.get("percent"), default=0.0)
-
-
 def _entry_weak_to_strong(entry: Any) -> bool:
     """short_term 弱转强成立：st_weak_to_strong / v_st_weak 任一 >0。
 

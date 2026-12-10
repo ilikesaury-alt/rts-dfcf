@@ -741,10 +741,6 @@ def _tasks_enabled() -> tuple[bool, int]:
     return True, port
 
 
-def _resolve_port() -> tuple[bool, int]:
-    return _tasks_enabled()
-
-
 def start_server(port: int | None = None, *, supervisor: TaskSupervisor | None = None) -> TasksHTTPServer:
     """启动服务（幂等）。绑定失败原样上抛 `OSError`（由挂点 fail-open 告警，不阻断扫描）。
 
