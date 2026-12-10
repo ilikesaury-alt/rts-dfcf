@@ -377,14 +377,21 @@ def test_cached_same_key_runs_once():
 
 
 def test_time_budget_stops_new_rounds(monkeypatch):
-    """`max_seconds` 到点后不再开新一轮，用已有证据收尾，并在报告头**确定性**标注。"""
-    import time as _t
+    """`max_seconds` 到点后不再开新一轮，用已有证据收尾，并在报告头**确定性**标注。
+
+    用**假时钟**（每次调用 +0.02s）而不是真 sleep：真 sleep 在满载 CI 上会抖，
+    测试本身成为噪声源（首版就这样红过一次）。
+    """
+    clock = {"t": 0.0}
+
+    def tick() -> float:
+        clock["t"] += 0.02
+        return clock["t"]
 
     calls = {"n": 0}
 
     def fake_chat(cfg, messages, tools=None, timeout=None):
         calls["n"] += 1
-        _t.sleep(0.03)
         return {
             "content": None,
             "tool_calls": [{"id": "a", "name": "get_kline", "arguments": '{"symbols":["SZ300001"]}'}],
@@ -392,6 +399,7 @@ def test_time_budget_stops_new_rounds(monkeypatch):
 
     conn, ctx = _ctx()
     tools = [_slow_tool("get_kline", 0.0, [])]
+    monkeypatch.setattr(agent_mod.time, "monotonic", tick)
     monkeypatch.setattr(agent_mod, "chat", fake_chat)
     try:
         res = run_research(
@@ -407,9 +415,9 @@ def test_time_budget_stops_new_rounds(monkeypatch):
     finally:
         conn.close()
     assert res.time_exhausted is True
-    assert res.rounds <= 2, f"到点后不得继续开轮，实际 {res.rounds} 轮"
+    assert res.rounds == 1, f"到点后不得开第二轮，实际 {res.rounds} 轮"
     assert res.text.startswith("⚠ 已到时间预算"), res.text[:40]
-    assert calls["n"] <= 3, "调研轮 + 总结器各至多一次"
+    assert calls["n"] == 2, "1 轮调研 + 1 次总结器"
 
 
 def test_tool_failure_gets_deterministic_banner(monkeypatch):

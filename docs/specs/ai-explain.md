@@ -1,5 +1,9 @@
 # Spec: AI 解读层（ai-explain）
 
+> ⚠ 本 Spec 只覆盖 **L1 解读层**（云端 `/api/ai-explain`，纯转述 + 红线）。
+> CLI 的 **L2 决策辅助层**（`--mode research` 的行动三分组）不在本 Spec 范围，
+> 见 `docs/adr/0002-ai-research-decision-layer.md`。
+
 > 按 ai-dev-flow 工作流沉淀。方案背景见 `docs/features/ai-explain/AI解读层-方案设计.md`；
 > 本 Spec 以**代码现状基线核实后**的口径为准，与方案 v1 冲突处（素材字段）以本文件为准。
 > 2026-11-02 拍板：P1 云端 web 面板 · P2 手工先验文案 · P3 Worker 内存缓存 · P4 详情页触发。

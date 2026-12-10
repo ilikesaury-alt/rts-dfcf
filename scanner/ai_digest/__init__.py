@@ -13,7 +13,8 @@
 2. **手动触发，不轮询**：主循环 60s 一轮，自动出网会让刷新频率变成计费频率。
 3. **红线不是全局的**：`guard.is_redlined` 只在 `transcribe` 生效。`research` 的确定性
    闸只有幻觉巡检（正文数字必须出现在「提示词 + 全部工具输出」基准里）。
-   ⇒ 读报告前先确认模式，勿把 research 的输出当纯转述。
+   ⇒ 读报告前先确认模式，勿把 research 的输出当纯转述。两层划分与非保证见
+   `docs/adr/0002-ai-research-decision-layer.md`（L1 解读层 / L2 决策辅助层）。
 4. **巡检基准必须 == 模型实际收到的提示词 + 工具输出**（单源
    `agent.build_research_prompt`）：任何第二处拼装都会漂移，放过模型从未见过的数字。
 5. `guard.py` 与 worker 侧 `explain/guard.ts` 是两份实现，词表漂移守卫只改一侧即红。
