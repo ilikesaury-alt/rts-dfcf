@@ -84,7 +84,7 @@ class TestConfigSingleSource:
         # （≥30 候选池/轮中位 1 只 vs ≥60 中位 0 只）⇒ 用户决策**改回 30**
         assert CS_PICK_MIN_SEEN == 30
         assert CS_PICK_MAX_PCT == 8.0
-        assert CS_PICK_MAX_N == 3
+        assert CS_PICK_MAX_N == 5  # 2026-12-09 用户决策 3→5
         assert CS_PICK_MIN_MAIN_NET == -1e7
         # 跨日活跃（近 N 个交易日在 p95+ 出现的天数）：**默认关闭**的准入闸
         # 2026-12-08 实测：act 天数在横截面层退化成「常态高波动」标签（76% 的票 act≥7），

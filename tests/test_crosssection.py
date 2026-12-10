@@ -1631,10 +1631,10 @@ class TestNoiseGate:
             assert f"噪音闸{hidden}" in header
 
     def test_display_caps_are_reduced(self):
-        """展示条数已减量（用户决策「每轮太多选择」）：持续 3 + 新进 2。"""
+        """展示条数上限（2026-12-09 用户决策提高）：持续 5 + 新进 3 = 8。"""
         from scanner.config import CS_TOP_N, CS_TOP_NEW, CS_TOP_PERSIST
-        assert CS_TOP_PERSIST == 3
-        assert CS_TOP_NEW == 2
+        assert CS_TOP_PERSIST == 5
+        assert CS_TOP_NEW == 3
         assert CS_TOP_N == CS_TOP_PERSIST + CS_TOP_NEW
 
 
