@@ -2,7 +2,8 @@
 
 口径纪律：
 - 按 (date, symbol) 聚合：同票当日多轮 → 取该票**末轮**（round_seq 最大），
-  避免同一行情事实被重复计数；persist 从当日行数派生。
+  避免同一行情事实被重复计数；persist 优先取末轮落库进程内计数（m032），
+  NULL 老行回退当日行数（历史证据数字不追溯改写）。
 - 次日标签：next_day_pct（收盘→次一交易日收盘，%），目标按项目唯一口径 ≥7% hit。
 - 日内分位（cs_rank）：每日内特征排名/当日样本数，控制不同日市场整体差异。
 - 输出：各特征的分层 hit 率 / 平均次日收益 / Spearman IC，不做多空组合、不给建议。
@@ -12,6 +13,8 @@ from __future__ import annotations
 import math
 import sqlite3
 from collections import defaultdict
+
+from scanner.crosssection_store import stored_persist
 
 DB = "scanner.db"
 
@@ -57,10 +60,10 @@ def add_features(rows: list[dict]) -> list[dict]:
             rk = cs_rank(vals)
             for i, v in zip(idxs, rk, strict=False):
                 rows[i][f + "_rank"] = v
-        # persist = 当日行数（去重后 cnt 已在 SQL 给出）
+        # persist = 末轮落库进程内计数（m032），NULL 老行回退当日行数（cnt）
         for i in idxs:
             r = rows[i]
-            r["persist"] = r.get("cnt", 1)
+            r["persist"] = stored_persist(r, r.get("cnt", 1))
             s1, s3, s5 = r.get("speed_1"), r.get("speed_3"), r.get("speed_5")
             nums = [x for x in (s1, s3, s5) if isinstance(x, (int, float)) and math.isfinite(x)]
             r["cons_pos"] = len(nums) == 3 and all(x > 0 for x in nums)

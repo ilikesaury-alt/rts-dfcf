@@ -834,6 +834,51 @@ def _up_crosssection_act_days(conn: sqlite3.Connection) -> None:
     )
 
 
+def _check_crosssection_persist(conn: sqlite3.Connection) -> bool:
+    """列存在 **且** 两个语义视图都已带上该列（同 m030 纪律：视图不自动刷新）。"""
+    if not _has_column(conn, "crosssection_signal", "persist"):
+        return False
+    for view in ("v_cs_intraday", "v_cs_labeled"):
+        try:
+            cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({view})").fetchall()}  # noqa: S608 - 常量视图名
+        except sqlite3.Error:
+            return False
+        if "persist" not in cols:
+            return False
+    return True
+
+
+def _up_crosssection_persist(conn: sqlite3.Connection) -> None:
+    """m032（2026-12-10）：`crosssection_signal.persist` —— 落库**终端同源**的在榜轮数。
+
+    问题：终端 `persist_counts` 在过滤前计数（进 p95+ 就 +1），而落库只写过滤后的
+    合格集；`cs_source` 离线逐轮数行数重算时，被成交额门/封板过滤的轮次丢失。
+    实测（2026-12-10 09:53）：北鼎股份终端显示「持续5轮」进顶部分位，DB 只有 3 行
+    ⇒ 重算 persist<CS_PERSIST_MIN=5 ⇒ `cs-terminal` 投影漏票（菲菱科思 DB 恰有 5 行则入选）。
+
+    做法：写侧 `crosssection_store._persist` 把当轮进程内 `persist`（过滤前计数）
+    随信号落库；`cs_source` 逐行优先读它，NULL 老行回退原「数行数」口径（存量库兼容）。
+    ⚠ 消费方 = 终端展示投影（`cs_source`）+ 重启恢复（`_hydrate_persist` /
+    `_hydrate_reentry_state`）；`cs_pick_replay` 的离线回放仍按行数派生、口径不变。
+    ⚠ 语义视图（m029）必须 DROP 后重建才能带上新列（`CREATE VIEW IF NOT EXISTS` 不刷新）。
+    """
+    conn.execute("ALTER TABLE crosssection_signal ADD COLUMN persist INTEGER")
+    conn.execute("DROP VIEW IF EXISTS v_cs_intraday")
+    conn.execute("DROP VIEW IF EXISTS v_cs_labeled")
+    conn.execute(
+        "CREATE VIEW v_cs_intraday AS "
+        "SELECT date, round_seq, symbol, name, price, percent, speed_1, speed_3, speed_5, "
+        "amount_surge, vol_ratio, pct_rank, main_net, act_days_10, persist, updated_at "
+        "FROM crosssection_signal"
+    )
+    conn.execute(
+        "CREATE VIEW v_cs_labeled AS "
+        "SELECT date, round_seq, symbol, name, price, percent, speed_1, speed_3, speed_5, "
+        "amount_surge, vol_ratio, pct_rank, main_net, act_days_10, persist, updated_at, next_day_pct "
+        "FROM crosssection_signal WHERE next_day_pct IS NOT NULL"
+    )
+
+
 def _check_market_extra_date_index(conn: sqlite3.Connection) -> bool:
     # 测试 mini schema 的 market_extra_cache 可能没有 updated 列 ⇒ 视为无需该索引。
     return _has_column(conn, "market_extra_cache", "updated") and _has_index(
@@ -1058,6 +1103,12 @@ MIGRATIONS: list[Migration] = [
         desc="market_extra_cache 索引 (data_type, date, updated)：量比去偏 reference_dates 的 GROUP BY date 从全表扫描降为覆盖索引",
         check=_check_market_extra_date_index,
         up=_up_market_extra_date_index,
+    ),
+    Migration(
+        id="m032_crosssection_persist",
+        desc="crosssection_signal 补 persist（进程内过滤前计数，与终端持续组同源）+ 重建语义视图",
+        check=_check_crosssection_persist,
+        up=_up_crosssection_persist,
     ),
 ]
 

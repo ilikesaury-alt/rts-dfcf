@@ -78,12 +78,31 @@ class TestSelection:
         assert snap.regions == ()
         assert snap.total == 0
 
+    def test_persist_prefers_stored_process_count(self, db):
+        """m032：落库进程内计数优先于行数（老行 NULL 才回退逐轮数行数）。"""
+        db.execute(
+            "INSERT OR REPLACE INTO crosssection_signal "
+            "(date, round_seq, symbol, name, price, percent, speed_1, speed_3, speed_5, "
+            "amount_surge, vol_ratio, pct_rank, main_net, persist, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("2026-12-07", 100000, "SZ300001", "票001", 10.0, 3.0, 0.3, 0.6, 0.9,
+             1.2, 1.5, 0.99, 5e6, 9, "x"),
+        )
+        snap = build_cs_panel(db, limit=1)
+        assert snap.regions[0].rows[0]["轮次"] == "9"
+
 
 class TestNoLookaheadAndSingleSource:
     def test_view_has_no_next_day_label(self, db):
         """v_cs_intraday 物理无 next_day_pct —— 误用会直接 no such column。"""
         with pytest.raises(sqlite3.OperationalError):
             db.execute("SELECT next_day_pct FROM v_cs_intraday LIMIT 1").fetchall()
+
+    def test_view_exposes_stored_persist(self, db):
+        """m032 重建视图后 persist 可见；老库 check 也守两视图列，不能只加表列。"""
+        for view in ("v_cs_intraday", "v_cs_labeled"):
+            cols = {str(r[1]) for r in db.execute(f"PRAGMA table_info({view})").fetchall()}
+            assert "persist" in cols
 
     def test_profile_is_single_source(self, db):
         """画像串必须等于 crosssection.profile_text 的输出，本模块不重拼。"""

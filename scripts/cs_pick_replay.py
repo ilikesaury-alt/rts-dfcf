@@ -10,9 +10,8 @@
   · 特征只读 `v_cs_intraday` —— 物理上没有 `next_day_pct`，不可能前视；
   · 收益 = 收盘价 / 该轮 price − 1；收盘价优先 `daily_kline.close`，
     缺则退回该票当日最后一行 price（会低估跌幅 ⇒ 结果偏乐观，已在输出中标注缺失数）；
-  · 在榜轮数（persist）由落库行逐轮累加 —— 与实盘 `_state["persist"]` 近似同口径
-    （实盘按「当轮 p95+」计数，回放按「落库合格集」计数，后者多过成交额门/未封板过滤
-    ⇒ 极少数票的计数会略小；这是已知偏差，不影响排序方向）。
+  · 在榜轮数（persist）优先读 m032 落库的进程内计数（与实盘同源），NULL 老行
+    回退逐轮数落库行数（历史回放数字仍对应老口径，不追溯改写证据）。
 
 用法：
   python scripts/cs_pick_replay.py                     # 全量回放（逐日 + 合计）
@@ -48,11 +47,12 @@ from scanner.config import (  # noqa: E402
     CS_PICK_MIN_SEEN,
     CS_PICK_STICKY_ROUNDS,
 )
+from scanner.crosssection_store import stored_persist  # noqa: E402
 from scanner.db.schema import get_conn  # noqa: E402
 
 INTRADAY_COLS = (
     "date, round_seq, symbol, name, price, percent, speed_1, speed_3, speed_5, "
-    "amount_surge, vol_ratio, pct_rank, main_net"
+    "amount_surge, vol_ratio, pct_rank, main_net, persist"
 )
 # 预热轮数：与实盘 `CS_WARMUP_ROUNDS` 对齐（前 8 轮不算，避免开盘竞价噪音）。
 WARMUP = 8
@@ -146,8 +146,9 @@ def build_rounds(
         sticky: dict[str, tuple[dict[str, Any], int]] = {}
         for i, s in enumerate(seqs):
             for r in rounds[s]:
-                persist[str(r["symbol"])] += 1
-                sticky[str(r["symbol"])] = (r, i + 1)
+                sym = str(r["symbol"])
+                persist[sym] = stored_persist(r, persist[sym] + 1)
+                sticky[sym] = (r, i + 1)
             if i < WARMUP:
                 continue
             cand = []

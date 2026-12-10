@@ -32,13 +32,19 @@ def db():
     conn.close()
 
 
-def _row(conn, seq, sym, *, pct=3.0, rank=0.995, net=5e6, speed=0.3):
+def _row(conn, seq, sym, *, pct=3.0, rank=0.995, net=5e6, speed=0.3, persist=None):
+    cols = (
+        "date, round_seq, symbol, name, price, percent, speed_1, speed_3, speed_5, "
+        "amount_surge, vol_ratio, pct_rank, main_net, updated_at"
+    )
+    values = (("2026-12-07", seq, sym, f"票{sym[-3:]}", 10.0, pct, speed, speed, speed, 1.2, 1.5, rank, net, "x"),)
+    if persist is not None:  # m032：模拟落库的进程内过滤前计数
+        cols = cols.replace(", updated_at", ", persist, updated_at")
+        values = (values[0][:-1] + (persist, "x"),)
     conn.execute(
-        "INSERT OR REPLACE INTO crosssection_signal "
-        "(date, round_seq, symbol, name, price, percent, speed_1, speed_3, speed_5, "
-        "amount_surge, vol_ratio, pct_rank, main_net, updated_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        ("2026-12-07", seq, sym, f"票{sym[-3:]}", 10.0, pct, speed, speed, speed, 1.2, 1.5, rank, net, "x"),
+        f"INSERT OR REPLACE INTO crosssection_signal ({cols}) "
+        f"VALUES ({','.join(['?'] * len(values[0]))})",
+        values[0],
     )
 
 
@@ -124,6 +130,24 @@ class TestTerminalRules:
         assert len(rows) == 2  # A + B，B 虽不在最新轮仍在名单
         b = next(r for r in rows if r["symbol"] == "SZ300002")
         assert b["快照轮次"] == "10:05"  # 快照=最后进组轮，不是最新轮 10:07
+
+    def test_stored_persist_beats_row_count(self, db):
+        """m032 回归：终端进程内计数 5/6/7（2 轮被过滤未落库）仍进持续组。
+
+        2026-12-10 北鼎股份：终端显示持续5轮进顶部分位，DB 仅 3 行 ⇒ 旧投影漏票。
+        """
+        for i, p in enumerate((5, 6, 7)):
+            _row(db, 100000 + i * 100, "SZ300824", rank=0.995, persist=p)
+        rows = build_cs_terminal_panel(db, limit=5, rounds=3).regions[0].rows
+        assert [r["symbol"] for r in rows] == ["SZ300824"]
+        assert rows[0]["入组轮数"] == "3"
+        assert "持续7轮" in rows[0]["画像"]  # 展示落库进程内计数，不是行数 3
+
+    def test_null_persist_falls_back_to_row_count(self, db):
+        """存量老行 persist 为 NULL ⇒ 回退数行数，3 轮仍不达门槛。"""
+        for i in range(3):
+            _row(db, 100000 + i * 100, "SZ300824", rank=0.995)
+        assert build_cs_terminal_panel(db, limit=5, rounds=3).regions[0].rows == ()
 
     def test_empty_db(self, db):
         snap = build_cs_terminal_panel(db)

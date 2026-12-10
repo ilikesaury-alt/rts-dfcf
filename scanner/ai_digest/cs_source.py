@@ -5,11 +5,12 @@
 
 设计要点：
   - 只读 `v_cs_intraday`（SQL 层物理无 `next_day_pct`，前视不可能）；
-  - 在榜轮数 = 当日累计进 p95+ 的轮次数，逐轮累加（与 `cs_pick_replay.build_rounds`
-    和实盘 `_state["persist"]` 近似同口径：落库=合格集，少数票计数略小）；
-  - `persist` / `consistency` / `volume_price` / `mkt_median` 不落库 ⇒ 按
-    `crosssection_view` 的**单源函数**当轮派生，画像串只调 `profile_text`，不在
-    本模块重拼；
+  - 在榜轮数 = 当日累计进 p95+ 的轮次数（m032 起优先读落库的进程内计数，
+    与终端同源；NULL 老行回退逐轮数行数，与 `cs_pick_replay.build_rounds` 同款）；
+  - `persist` 2026-12-10 起落库（m032：进程内过滤前计数，与终端同源）：逐行
+    优先读落库值，NULL 老行回退原「数行数」口径；`consistency` / `volume_price` /
+    `mkt_median` 不落库 ⇒ 按 `crosssection_view` 的**单源函数**当轮派生，
+    画像串只调 `profile_text`，不在本模块重拼；
   - `amount` / `main_delta` / 重进次数不落库 ⇒ 画像对应可选段自动省略（fail-open）；
   - 输出 `PanelSnapshot` 交 `agent.build_research_prompt` —— 幻觉巡检基准天然同源。
 
@@ -28,6 +29,7 @@ from typing import Any
 from scanner.ai_digest.panel import COLS_CROSSSECTION, PanelRegion, PanelSnapshot
 from scanner.ai_digest.source import _freshness
 from scanner.config_crosssection import CS_PCT_BAND_TOP, CS_PERSIST_MIN, CS_TOP_PERSIST
+from scanner.crosssection_store import stored_persist
 from scanner.crosssection_view import (
     _GROUP_PERSIST,
     _consistency,
@@ -45,7 +47,7 @@ from scanner.crosssection_view import (
 #: `act_days_10` = 跨日活跃天数（m030 加列）；历史行为 NULL ⇒ 画像自动省略该段。
 INTRADAY_COLS = (
     "date, round_seq, symbol, name, price, percent, speed_1, speed_3, speed_5, "
-    "amount_surge, vol_ratio, pct_rank, main_net, act_days_10"
+    "amount_surge, vol_ratio, pct_rank, main_net, act_days_10, persist"
 )
 
 
@@ -156,14 +158,18 @@ def build_cs_panel(
             persist[str(r["symbol"])] += 1
 
     current = rounds[seq]
-    cands = [_derive(r, persist[str(r["symbol"])], _median_pct(current)) for r in current]
+    cands = [
+        _derive(r, stored_persist(r, persist[str(r["symbol"])]), _median_pct(current))
+        for r in current
+    ]
     cands.sort(key=lambda d: (-int(d["persist"]), str(d["symbol"])))
     selected = cands[: max(0, limit)]
 
     hhmm = _hhmm(seq)
     note = (
         f"盘中快照 {day} {hhmm} · 只读 v_cs_intraday（无次日标签）· "
-        f"在榜轮数降序取前 {limit} · **不是今日优选**（不套30轮/8%/资金闸）· "
+        f"在榜轮数降序取前 {limit}（m032 起优先读落库进程内计数，老行回退数行数）· "
+        f"**不是今日优选**（不套30轮/8%/资金闸）· "
         f"画像单源 profile_text · 数据缺失处画像自动省略 · "
         f"{_snapshot_caveat(day, hhmm)}"
     )
@@ -196,7 +202,7 @@ def build_cs_persist_panel(
     用**跨轮持续次数**分辨真稳定和单轮噪声（实测 317 只里 144 只只出现 1 轮）。
 
     - 持续判定单源：`_display_group({"persist": k}) == _GROUP_PERSIST`（k≥CS_PERSIST_MIN）；
-    - persist 逐轮累加（与 `_hydrate_persist` 的 COUNT(DISTINCT round_seq) 同款）；
+    - persist 优先读落库进程内计数（m032，与终端同源），NULL 老行回退逐轮数行数；
     - 「跨轮持续」= 窗口内进入持续组的轮数；「当日轮次」= 最新一轮的累计 persist；
     - 画像取**最新一轮**的当轮快照（profile_text 单源），不拼历史；
     - `top_only=True`（2026-12-07 用户决策）：再要求**最新一轮** pct_rank≥
@@ -216,21 +222,22 @@ def build_cs_persist_panel(
         med = _median_pct(all_rounds[s])
         for r in all_rounds[s]:
             sym = str(r["symbol"])
-            persist[sym] += 1
-            if s in win and _display_group({"persist": persist[sym]}) == _GROUP_PERSIST:
+            persist[sym] += 1  # 老行回退用；新行由 stored_persist 直接读落库值
+            if s in win and _display_group({"persist": stored_persist(r, persist[sym])}) == _GROUP_PERSIST:
                 cross[sym] += 1
 
     current = all_rounds[seq]
     med = _median_pct(current)
     latest: dict[str, dict[str, Any]] = {
-        str(r["symbol"]): _derive(r, persist[str(r["symbol"])], med) for r in current
+        str(r["symbol"]): _derive(r, stored_persist(r, persist[str(r["symbol"])]), med)
+        for r in current
     }
     # 顶部判定用单源 _pct_band（阈值 CS_PCT_BAND_TOP），且只判最新轮 —— 与展示值同一时刻。
     ranked = [
         sym for sym in cross
         if sym in latest and (not top_only or _pct_band(latest[sym]) == "顶部")
     ]
-    ranked.sort(key=lambda s: (-cross[s], -persist[s], s))
+    ranked.sort(key=lambda s: (-cross[s], -int(latest[s]["persist"]), s))
     selected = ranked[: max(0, limit)]
 
     rows: list[dict[str, Any]] = []
@@ -245,7 +252,7 @@ def build_cs_persist_panel(
     _top = f" ∧ 最新轮顶部(pct≥{CS_PCT_BAND_TOP:g})" if top_only else ""
     note = (
         f"最近 {len(win)} 轮持续组跨轮聚合 · 只读 v_cs_intraday（无次日标签）· "
-        f"持续判定 persist≥{CS_PERSIST_MIN}（_display_group 单源）{_top} · "
+        f"持续判定 persist≥{CS_PERSIST_MIN}（_display_group 单源；轮次取落库进程内计数，老行回退数行数）{_top} · "
         f"跨轮持续=窗口内进入持续组的轮数，降序取前 {limit} · "
         f"当日轮次=最新轮累计 · 画像=最新轮快照（profile_text 单源）· "
         f"**不是今日优选**（不套30轮/8%/资金闸） · "
@@ -280,6 +287,7 @@ def build_cs_terminal_panel(
 
     - 进入终端持续组 = `persist>=CS_PERSIST_MIN` ∧ 过资金闸/涨幅闸/噪音闸 ∧
       按 `signal_sort_key` 排序取前 `CS_TOP_PERSIST`（与终端 `≡` 块同源）；
+      `persist` 取落库的进程内过滤前计数（m032），不再离线数落库行数漏票；
     - 出现过顶部 = 窗口内某轮 `pct_rank>=CS_PCT_BAND_TOP`（`_pct_band` 单源）；
     - 两条件**跨轮取交集**，不要求同一轮；去重后按入组轮数降序取前 `limit`
       （**不要求最新轮仍在榜**——今日实测 8 只，上次误加 latest 过滤砍成 3 只）；
@@ -301,9 +309,12 @@ def build_cs_terminal_panel(
     last_shown: dict[str, dict[str, Any]] = {}  # 每票最后一次进组的派生快照
     for s in seqs:
         med = _median_pct(all_rounds[s])
-        derived = [_derive(r, persist[str(r["symbol"])] + 1, med) for r in all_rounds[s]]
-        for d in derived:
-            persist[str(d["symbol"])] += 1
+        derived = [
+            _derive(r, stored_persist(r, persist[str(r["symbol"])] + 1), med)
+            for r in all_rounds[s]
+        ]
+        for r in all_rounds[s]:
+            persist[str(r["symbol"])] += 1  # 老行回退用；新行由 stored_persist 直接读落库值
         if s not in win:
             continue
         # 顶部：窗口内任一轮 pct_rank≥阈值即记一次（单源 _pct_band）。
@@ -345,6 +356,7 @@ def build_cs_terminal_panel(
     note = (
         f"最近 {len(win)} 轮 · 终端展示规则跨轮投影 · 只读 v_cs_intraday（无次日标签）· "
         f"入组轮数=进终端持续组(persist≥{CS_PERSIST_MIN}+资金/涨幅/噪音闸+排序前{CS_TOP_PERSIST})的轮次 · "
+        f"轮次取落库进程内计数（m032 与终端同源，老行回退数行数） · "
         f"顶部轮数=pct≥{CS_PCT_BAND_TOP:g} 的轮次 · 两者跨轮取交集（不必同一轮）· "
         f"去重后按入组轮数降序取前 {limit}（不要求最新轮仍在榜）· "
         f"展示值=最后一次进组那轮快照，快照轮次如实标注（profile_text 单源）· "

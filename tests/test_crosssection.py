@@ -378,8 +378,8 @@ class TestPersistence:
         """重启后 persist 从 DB 恢复（2026-11-19 修）：不恢复则每次重启持续组都空，
         要重新攒满 CS_PERSIST_MIN 轮才出现（用户实测的问题）。
 
-        语义同源：写侧「本轮进 p95+ 算一次」≡ 行数 COUNT(DISTINCT round_seq)，
-        故整日轮次落库（m028/CS_KEEP_DAYS）是恢复的前提。
+        m032 起恢复值优先取落库的进程内计数（NULL 老行回退行数），与写侧同源 ——
+        本例每轮都落库 ⇒ 两者相等；差额场景见 test_hydrate_persist_prefers_stored_count。
         """
         monkeypatch.setattr(cs_view, "CS_DISPLAY_MAX_PERCENT", 100.0)  # 展示闸已拆到 view 模块
         feed = _Feed()
@@ -400,6 +400,36 @@ class TestPersistence:
         assert f"SZ{ROCKET}" in block
         # 不恢复则本轮 persist=1（中间带不展示）；恢复后串联为 5+1=6
         assert "持续6轮" in block, "恢复值与新一轮累计应串联（5+1=6）"
+
+    def test_hydrate_persist_prefers_stored_count(self, db):
+        """m032：落库 3 行但进程内计数 5/6/7 ⇒ 重启恢复必须用 7，不能用行数 3。
+
+        2026-12-10 北鼎股份：若按行数恢复，重启后偏小基数会继续落库、永久带偏新数据。
+        """
+        day = "2026-12-10"
+        db.executemany(
+            "INSERT OR REPLACE INTO crosssection_signal "
+            "(date, round_seq, symbol, name, price, percent, persist, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            [
+                (day, 100000 + i * 100, "SZ300824", "北鼎", 9.2, 0.5, p, "x")
+                for i, p in enumerate((5, 6, 7))
+            ],
+        )
+        db.commit()
+        assert cs_store._hydrate_persist(db, day) == {"SZ300824": 7}
+
+    def test_hydrate_persist_falls_back_when_stored_null(self, db):
+        """存量老行 persist 为 NULL ⇒ 回退 COUNT(DISTINCT round_seq)，不停摆。"""
+        day = "2026-12-10"
+        db.executemany(
+            "INSERT OR REPLACE INTO crosssection_signal "
+            "(date, round_seq, symbol, name, price, percent, persist, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            [(day, 100000 + i * 100, "SZ300824", "北鼎", 9.2, 0.5, None, "x") for i in range(3)],
+        )
+        db.commit()
+        assert cs_store._hydrate_persist(db, day) == {"SZ300824": 3}
 
     def test_hydrate_persist_fail_open_without_table(self):
         """表未建（m027 未应用）/查询失败 ⇒ {}（退化为从零计数，不阻断 observe）。"""
@@ -635,6 +665,29 @@ class TestPersistCounter:
             "(date,round_seq,symbol,name,price,percent,pct_rank,main_net,updated_at) "
             "VALUES(?,?,?,?,?,?,?,?,?)",
             rows,
+        )
+        db.commit()
+
+        reentries, seen, prev = cs._hydrate_reentry_state(db, day)
+        assert seen == {"SZ300999"}
+        assert prev == {"SZ300999"}
+        assert reentries["SZ300999"] == 1
+
+    def test_reentry_hydrate_prefers_stored_persist(self, db):
+        """m032：重进恢复按落库进程内计数判持续组（落库 4 行、count 5/6/7/8）。
+
+        第 5 轮缺位、第 6 轮回来：落库口径下此前已进组 ⇒ 记重进 1 次；
+        若按行数 cum（1..4 未达门槛）⇒ 会把重进误判成首次进入。
+        """
+        day = "2026-12-02"
+        db.executemany(
+            "INSERT OR REPLACE INTO crosssection_signal "
+            "(date, round_seq, symbol, name, price, percent, main_net, persist, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            [
+                (day, 100000 + i * 100, "SZ300999", "票", 10.0, 1.0, 8e6, 4 + i, "x")
+                for i in (1, 2, 3, 4, 6)  # 第 5 轮缺位
+            ],
         )
         db.commit()
 

@@ -10,6 +10,7 @@ import json
 import logging
 import sqlite3
 from collections import defaultdict
+from collections.abc import Mapping
 from datetime import date, datetime
 from typing import Any
 
@@ -23,6 +24,16 @@ logger = logging.getLogger(__name__)
 def _now() -> datetime:
     return now_beijing()
 
+
+def stored_persist(row: Mapping[str, Any], counted: int) -> int:
+    """当轮在榜轮数（m032 单源）：优先落库进程内计数，NULL 老行回退 `counted`。
+
+    消费方 = AI 投影（`cs_source`）+ 离线回放（`cs_pick_replay`）+ 特征研究
+    （`cs_feature_research`）—— 三处同口径，不各自复制判断漂移。
+    """
+    v = row.get("persist")
+    return int(v) if isinstance(v, int) and not isinstance(v, bool) and v >= 1 else counted
+
 def _persist(conn: sqlite3.Connection, date: str, round_seq: int, signals: list[dict], now: datetime) -> None:
     """写本轮 p95+ 榜外信号并按天淘汰旧轮次（用主循环已有 conn，不新开连接/线程）。
 
@@ -33,13 +44,16 @@ def _persist(conn: sqlite3.Connection, date: str, round_seq: int, signals: list[
     `act_days_10` 同批落库（m030）：跨日活跃维度的**当日取值**快照 ——
     离线回放按 (date,symbol) 复算跨日活跃时用它对账（跨日事实随窗口滚动变化，
     落库的是「信号当时看到的窗口值」，不是可以事后重算的确定量）。
+    `persist` 同批落库（m032）：终端进程内**过滤前**计数（进 p95+ 就 +1），
+    比「落库行数」多含被成交额门/封板过滤的轮次 —— 终端展示投影据此逐行读，
+    不再离线重算漏票；回放口径仍按行数派生，不读此列。
     """
     updated = now.isoformat()
     conn.executemany(
         "INSERT OR REPLACE INTO crosssection_signal("
         "date, round_seq, symbol, name, price, percent, speed_1, speed_3, speed_5, "
-        "amount_surge, vol_ratio, pct_rank, main_net, act_days_10, updated_at) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "amount_surge, vol_ratio, pct_rank, main_net, act_days_10, persist, updated_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         [
             (
                 date,
@@ -56,6 +70,7 @@ def _persist(conn: sqlite3.Connection, date: str, round_seq: int, signals: list[
                 s["pct_rank"],
                 s.get("main_net"),
                 s.get("act_days_10"),
+                s.get("persist"),
                 updated,
             )
             for s in signals
@@ -232,17 +247,24 @@ def _hydrate_act_history(
 def _hydrate_persist(conn: sqlite3.Connection, date: str) -> dict[str, int]:
     """从当日的 `crosssection_signal` 行**恢复 persist 计数**（重启/跨日首轮）。
 
-    语义必须与写侧完全同源：写侧「本轮进了 p95+ 就算一次出现」⇒ 行数 =
-    该票当日出现过的**不同轮次**数（`COUNT(DISTINCT round_seq)`，`INSERT OR REPLACE`
-    保证同轮重写不重计）。不恢复的后果（用户实测 2026-11-19）：每次重启持续组就空，
-    要重新攒满 `CS_PERSIST_MIN` 轮才恢复。
+    m032 起优先取落库的**进程内过滤前计数**（`MAX(persist)`，当日累计单调递增）：
+    它比「落库行数」多含被成交额门/封板过滤的轮次 —— 若仍按行数恢复，偏小的
+    基数会成下一轮写侧的起点并继续落库 ⇒ 新数据也被永久带偏（不只是显示少几轮）。
+    NULL 老行回退 `COUNT(DISTINCT round_seq)`（存量库兼容）；列不存在（m032 未应用）
+    同样回退纯行数 SQL。不恢复的后果（用户实测 2026-11-19）：每次重启持续组就空。
 
     fail-open：表未建/查询失败 ⇒ `{}`（退化成旧行为，绝不阻断 observe）；
     每次进程/每日只跑一次（只在 `_state["date"] != today` 分支），开销可忽略。
     """
     try:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(crosssection_signal)").fetchall()}
+        expr = (
+            "COALESCE(MAX(persist), COUNT(DISTINCT round_seq))"
+            if "persist" in cols
+            else "COUNT(DISTINCT round_seq)"
+        )
         rows = conn.execute(
-            "SELECT symbol, COUNT(DISTINCT round_seq) FROM crosssection_signal WHERE date=? GROUP BY symbol",
+            f"SELECT symbol, {expr} FROM crosssection_signal WHERE date=? GROUP BY symbol",  # noqa: S608 - 固定表达式
             (date,),
         ).fetchall()
     except EXTERNAL_FAILURES as e:

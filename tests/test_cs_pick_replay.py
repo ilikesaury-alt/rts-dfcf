@@ -27,13 +27,19 @@ def db():
     conn.close()
 
 
-def _insert(conn, day, seq, symbol, *, percent=1.0, price=10.0, label=None):
+def _insert(conn, day, seq, symbol, *, percent=1.0, price=10.0, label=None, persist=None):
+    cols = (
+        "date,round_seq,symbol,name,price,percent,speed_1,speed_3,speed_5,"
+        "amount_surge,vol_ratio,pct_rank,main_net,updated_at,next_day_pct"
+    )
+    values = (day, seq, symbol, "票", price, percent, 0.5, 0.5, 0.5, 2.0, 1.0, 0.999, 8e6, "t", label)
+    if persist is not None:  # m032：模拟落库的进程内过滤前计数
+        cols += ",persist"
+        values += (persist,)
     conn.execute(
-        "INSERT OR REPLACE INTO crosssection_signal"
-        "(date,round_seq,symbol,name,price,percent,speed_1,speed_3,speed_5,"
-        "amount_surge,vol_ratio,pct_rank,main_net,updated_at,next_day_pct) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (day, seq, symbol, "票", price, percent, 0.5, 0.5, 0.5, 2.0, 1.0, 0.999, 8e6, "t", label),
+        f"INSERT OR REPLACE INTO crosssection_signal({cols}) "
+        f"VALUES({','.join(['?'] * len(values))})",
+        values,
     )
 
 
@@ -71,12 +77,22 @@ def test_candidates_never_carry_label(db):
 
 
 def test_persist_accumulates_across_rounds(db):
-    """在榜轮数 = 当日累计出现轮次（与实盘 `_state['persist']` 同口径）。"""
+    """NULL 老行回退逐轮数落库行数（历史回放口径不变）。"""
     day = "2026-12-02"
     _fill(db, day, rounds=40, symbols=("SZ300001",), pct=2.0, close=11.0)
     rounds = build_rounds(db, date=day)
     last = rounds[-1][2][0]
     assert last["persist"] == 40, f"40 轮全在榜应累计 40，实得 {last['persist']}"
+
+
+def test_persist_prefers_stored_process_count(db):
+    """m032：落库进程内计数 40..49（仅 10 行）⇒ 回拨打 49，不按行数回退成 10。"""
+    day = "2026-12-02"
+    for i in range(10):
+        _insert(db, day, 100000 + i * 100, "SZ300001", percent=2.0, persist=40 + i)
+    db.commit()
+    rounds = build_rounds(db, date=day)
+    assert rounds[-1][2][0]["persist"] == 49
 
 
 def test_intraday_return_uses_close(db):

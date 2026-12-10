@@ -295,7 +295,8 @@ def _hydrate_reentry_state(
 
     与写侧同源：只有**当轮进入展示持续组**（persist 累计≥CS_PERSIST_MIN 且过资金/涨幅闸）
     才算一次在位；离开后再次进入 +1，首次进入不计。按 round_seq 逐轮推进，
-    persist 用「截至当前轮」的累计数，不用全日总数（后者会把未来轮次当已知）。
+    persist 优先取当轮落库的进程内计数（m032），NULL 老行回退「截至当前轮」的
+    累计数 —— 不用全日总数（后者会把未来轮次当已知）。
 
     fail-open：表缺失/查询失败 ⇒ 三个空容器，绝不阻断 observe。
     """
@@ -303,8 +304,10 @@ def _hydrate_reentry_state(
     seen: set[str] = set()
     prev: set[str] = set()
     try:
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(crosssection_signal)").fetchall()}
+        pcol = ", persist" if "persist" in cols else ""
         rows = conn.execute(
-            "SELECT round_seq, symbol, percent, main_net FROM crosssection_signal "
+            f"SELECT round_seq, symbol, percent, main_net{pcol} FROM crosssection_signal "  # noqa: S608 - 常量列名拼接
             "WHERE date=? AND round_seq>=? AND round_seq<=? ORDER BY round_seq, symbol",
             (date, start, int(cutoff or 235959)),
         ).fetchall()
@@ -312,9 +315,10 @@ def _hydrate_reentry_state(
         logger.warning("横截面重进计数恢复失败（退化为从零计数）: %s: %s", type(e).__name__, e)
         return reentries, seen, prev
 
-    grouped: dict[int, list[tuple[str, float | None, float | None]]] = defaultdict(list)
-    for round_seq, symbol, percent, main_net in rows:
-        grouped[int(round_seq)].append((str(symbol), percent, main_net))
+    grouped: dict[int, list[tuple[str, float | None, float | None, int | None]]] = defaultdict(list)
+    for row in rows:
+        round_seq, symbol, percent, main_net = row[:4]
+        grouped[int(round_seq)].append((str(symbol), percent, main_net, row[4] if len(row) > 4 else None))
 
     def _seq_seconds(seq: int) -> int:
         return (seq // 10000) * 3600 + (seq // 100 % 100) * 60 + seq % 100
@@ -328,9 +332,11 @@ def _hydrate_reentry_state(
             prev = set()
         last_seq = round_seq
         shown: set[str] = set()
-        for symbol, percent, main_net in grouped[round_seq]:
+        for symbol, percent, main_net, stored in grouped[round_seq]:
             cum[symbol] += 1
-            row = {"persist": cum[symbol], "percent": percent, "main_net": main_net}
+            # m032：落库进程内计数优先；NULL 老行回退逐轮累计数（不用未来轮次）。
+            live = stored if isinstance(stored, int) and stored >= 1 else cum[symbol]
+            row = {"persist": live, "percent": percent, "main_net": main_net}
             if _display_group(row) == _GROUP_PERSIST and _display_flow_ok(row) and _display_pct_ok(row):
                 shown.add(symbol)
         for symbol in shown - prev:
