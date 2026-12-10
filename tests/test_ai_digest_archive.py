@@ -189,3 +189,17 @@ def test_main_json_output_stays_clean_and_still_archives(tmp_path: Path, monkeyp
     assert code == 0
     assert json.loads(capsys.readouterr().out)["ok"] is True  # [归档] 走 stderr，不污染 JSON
     assert len(list(tmp_path.rglob("*.md"))) == 1
+
+
+def test_disclaimer_matches_materials_reality():
+    """免责声明不得声称「档案不含次日数据」—— research 素材会带历史标签。
+
+    实测：64/64 份 research 档案的素材节含 `次日±X%`（`系统史` 行）。声明必须区分
+    「本轮绩效」与「历史标签（as-of）」，否则文件自述与内容直接冲突。
+    """
+    text = render_archive(
+        _payload(mode="research", materials="SZ300001 系统史 3次 12-09/momentum/次日+7.6%")
+    )
+    assert "次日+7.6%" in text
+    assert "不含次日绩效数据" not in text
+    assert "历史记录" in text and "不是本轮结果" in text

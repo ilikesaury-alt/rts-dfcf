@@ -301,3 +301,44 @@ def test_bond_holder_change_is_not_refinancing():
 def test_mark_text_covers_new_categories():
     got = bpr.mark_text(["回购", "要约收购", "监管问询", "诉讼仲裁", "中标订单", "业绩预告", "再融资"])
     assert got == "⚑回购/要约/问询/诉讼/中标/预告/再融资", got
+
+
+def test_ai_review_uses_prompt_as_hallucination_benchmark(monkeypatch):
+    """巡检基准必须含提示词 —— 只传工具输出会把候选行里的数字判成编造。
+
+    与 `__main__._run_symbols` 同一纪律（该处 2026-12-09 已修，本脚本 2026-12-10 补上）。
+    """
+    import sqlite3 as _sqlite3
+
+    import scanner.ai_digest.agent as agent_mod
+    import scanner.ai_digest.material as material_mod
+    from scanner.db import schema as schema_mod
+
+    seen: dict[str, object] = {}
+    conn = _sqlite3.connect(":memory:")
+    monkeypatch.setattr(schema_mod, "get_conn", lambda: conn)
+    monkeypatch.setenv("MAGPIE_BASE_URL", "https://magpie.test/v1")
+    monkeypatch.setenv("MAGPIE_API_KEY", "k-test")
+    monkeypatch.setenv("MAGPIE_MODEL", "m-test")
+
+    class _Res:
+        text = "SZ300001 涨幅 2.0%"
+        tool_output_blob = "[get_kline] 收盘 20.0"
+
+    def fake_run(cfg, cand, ctx, **kw):
+        seen["prompt"] = kw.get("user_prompt")
+        return _Res()
+
+    def fake_unverified(text, reference):
+        seen["reference"] = reference
+        return []
+
+    monkeypatch.setattr(agent_mod, "run_research", fake_run)
+    monkeypatch.setattr(material_mod, "unverified_numbers", fake_unverified)
+
+    body, bad = bpr.run_ai_review(["SZ300001"], {"SZ300001": "甲"})
+    conn.close()
+    assert body == _Res.text and bad == []
+    assert "候选股票 1 只" in str(seen["prompt"])
+    ref = str(seen["reference"])
+    assert "候选股票 1 只" in ref and "[get_kline]" in ref

@@ -32,11 +32,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
+from scanner.config import now_beijing
 from scanner.utils import EXTERNAL_FAILURES
 
 __all__ = ["ResearchContext", "ToolSpec", "build_tools"]
@@ -83,6 +85,10 @@ def _symbols_param_schema() -> dict[str, Any]:
     }
 
 
+#: 缓存 miss 哨兵（`dict.get` 与「值为 None」区分）。
+_MISS: object = object()
+
+
 @dataclass
 class ResearchContext:
     """工具运行上下文（连接 / 雪球 session / 缓存）。
@@ -100,13 +106,19 @@ class ResearchContext:
 
     conn: sqlite3.Connection
     session: Any = None
+    #: 分析基准日（YYYY-MM-DD）。None = 今天（北京）。
+    #: ⚠ 回放历史日时必须显式给，否则 `recommendations.next_day_pct` 会把
+    #:   「当时还不知道」的标签喂给模型（详见 `features._system_history`）。
+    as_of: str | None = None
     _cache: dict[str, Any] = field(default_factory=dict)
-    _lock: Any = field(default=None, repr=False)  # threading.Lock（惰性建，避免模块级依赖）
-    _tl: Any = field(default=None, repr=False)  # threading.local：每线程一条连接
+    # 锁**急切建**（2026-12-10）：原先惰性 `if self._lock is None: 建锁` 本身有竞态 ——
+    # 并行工具同时首次进来会各建一把锁，double-check 就失效了。
+    _lock: Any = field(default_factory=threading.Lock, repr=False)
+    _tl: Any = field(default_factory=threading.local, repr=False)
+    #: 每 key 一把锁：同 key 只算一次，**异 key 完全并发**（见 `cached`）。
+    _key_locks: dict[str, Any] = field(default_factory=dict, repr=False)
     _db_path: str | None = field(default=None, repr=False)  # None=未探测；""=非文件库
-    # session 独立锁：**不能**复用 _lock —— cached() 持 _lock 调 producer，
-    # 而 producer 内部会 get_session()（如 get_realtime_quote）⇒ 可重入死锁。
-    _session_lock: Any = field(default=None, repr=False)
+    _session_lock: Any = field(default_factory=threading.Lock, repr=False)
 
     def get_session(self) -> Any:
         """懒加载雪球 session（工具需要原始 session 的：报价 / 榜单 / K 线）。
@@ -120,13 +132,10 @@ class ResearchContext:
         就都会握手一次（`make_session` 实测 2.8~3.2s/次）⇒ demo 首轮 5 工具并行
         实测握手 6 次、耗时 9.4s（NOT 最慢工具的 3.8s）。用 double-check 锁保证
         一次调研只握手一次 —— 所有工具拿到同一个已握手 session，与串行行为一致，
-        零口径变化。`_locks()` 的锁与 `_cache` 共用（本来就是同款一次性懒建）。
+        零口径变化。`_session_lock` 与 `_lock` 分开（producer 里会调 `cached`，共用一把
+        锁会可重入死锁）；两把锁都在构造时急切建好，不存在「同时首次建锁」的竞态。
         """
         if self.session is None:
-            if self._session_lock is None:
-                import threading
-
-                object.__setattr__(self, "_session_lock", threading.Lock())
             with self._session_lock:
                 if self.session is None:  # double-check：等锁期间可能已被别的线程建好
                     from scanner.api import make_session
@@ -135,12 +144,21 @@ class ResearchContext:
         return self.session
 
     def _locks(self) -> Any:
-        if self._lock is None:
-            import threading
-
-            object.__setattr__(self, "_lock", threading.Lock())
-            object.__setattr__(self, "_tl", threading.local())
         return self._lock
+
+    @property
+    def as_of_date(self) -> str:
+        """可用的最晚日期（含）：默认今天（北京），`as_of` 给了就用它。"""
+        return self.as_of or now_beijing().date().isoformat()
+
+    def _key_lock(self, key: str) -> Any:
+        """取该 key 的专用锁（不存在则建；建锁本身在全局锁内，原子）。"""
+        with self._lock:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._key_locks[key] = lock
+            return lock
 
     def _main_db_path(self) -> str:
         """探测主干连接指向的文件路径；`:memory:`/探测失败 → `""`。"""
@@ -175,15 +193,27 @@ class ResearchContext:
         return got
 
     def cached(self, key: str, producer: Callable[[], Any]) -> Any:
-        """同一次运行内的工具结果缓存（避免模型重复查同一件事）。
+        """同一次运行内的工具结果缓存：同 key 只算一次，**异 key 并发**。
 
-        ⚠ 加锁：并行执行时两条线程可能同时要同一个 key —— 不加锁会各自跑一遍 producer
-        （最坏是重复一次外呼），且 `dict` 虽不会损坏但语义上应「一次就够」。
+        ⚠ 锁粒度（2026-12-10 修）：原实现持**一把全局锁**跑 producer —— 而 producer
+        多是网络调用（报价/榜单/涨停池/资金流），等于把同一轮里本该并行的几个工具
+        重新串起来（实测 3 个异 key、各睡 0.4s 仍耗 1.21s，与串行同）。
+        现为 **per-key 锁 + 双重检查**：同 key 并发时第二个等第一个（不重复外呼），
+        异 key 真正并行。⚠ producer 内不得用**同一个 key** 递归调本方法（per-key 锁不可重入）；
+        不同 key 的嵌套调用是安全的。
         """
-        with self._locks():
-            if key not in self._cache:
-                self._cache[key] = producer()
-            return self._cache[key]
+        with self._lock:
+            if key in self._cache:
+                return self._cache[key]
+        with self._key_lock(key):
+            with self._lock:
+                got = self._cache.get(key, _MISS)
+            if got is not _MISS:
+                return got
+            value = producer()  # 只持 per-key 锁 ⇒ 不阻塞其他 key
+            with self._lock:
+                self._cache[key] = value
+            return value
 
 
 @dataclass
@@ -1008,24 +1038,29 @@ def _tool_get_board_rank(args: dict[str, Any], ctx: ResearchContext) -> str:
 
 
 def _tool_get_stock_record(args: dict[str, Any], ctx: ResearchContext) -> str:
-    """该票在本系统的历史记录（出现史 / 类别 / 次日收益）—— 它到底是不是「老面孔」。"""
+    """该票在本系统的历史记录（出现史 / 类别 / 次日收益）—— 它到底是不是「老面孔」。
+
+    ⚠ **as-of**：只查 `date <= 基准日` 的记录，且基准日当天的次日标签置空（当时未产生）。
+    """
     symbol = str(args.get("symbol") or "").strip().upper()
     if not symbol:
         return "参数错误：需要 symbol"
+    as_of = ctx.as_of_date
     # ⚠ `appearances` 表的列是 (id, symbol, name, date, rank, percent, value, next_day_pct)
     #   —— **没有** category/score/excluded（那是 `recommendations` 的列）⇒ 用后者。
     rows = ctx.conn_for_thread().execute(
         "SELECT date, category, score, percent, excluded, next_day_pct FROM recommendations "
-        "WHERE symbol = ? ORDER BY date DESC LIMIT 15",
-        (symbol,),
+        "WHERE symbol = ? AND date <= ? ORDER BY date DESC LIMIT 15",
+        (symbol, as_of),
     ).fetchall()
     if not rows:
         return f"{symbol}：本系统近 15 条出现史为空（该票没进过 v1 推荐池）"
     lines = [
-        f"{d} {cat} score={sc} 涨幅={_pct(pct)} excluded={ex} 次日={_pct(ndp) if ndp is not None else '—'}"
+        f"{d} {cat} score={sc} 涨幅={_pct(pct)} excluded={ex} "
+        f"次日={_pct(ndp) if (ndp is not None and str(d) < as_of) else '—'}"
         for d, cat, sc, pct, ex, ndp in rows
     ]
-    return f"{symbol} 最近 {len(rows)} 条系统记录（v1 推荐池）：" + chr(10).join(lines)
+    return f"{symbol} 最近 {len(rows)} 条系统记录（v1 推荐池，截至 {as_of}）：" + chr(10).join(lines)
 
 
 def _announcements_local(conn: sqlite3.Connection, syms: list[str], day: str, n: int) -> dict[str, list[dict]]:

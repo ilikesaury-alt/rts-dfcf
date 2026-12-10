@@ -86,13 +86,21 @@ DEMO_ROWS: tuple[dict[str, Any], ...] = (
 DEMO_MARKET = {"market_idx_pct": 1.24, "weak": False}
 
 
-def _resolve_offboard(
-    args: argparse.Namespace, conn: Any, baseline: str
-) -> dict[str, Any]:
+def _baseline_text(conn: Any, day: str | None) -> str:
+    """该信号日**当时可见**的历史基准率（as-of：只统计信号日早于它的标签）。"""
+    return render_baseline_text(
+        load_baseline_stats(conn, as_of=day or None),
+        label_map={"vol_ratio": "量比", "main_pct": "主力净占比", "accum_5d": "5日累计", "amount": "成交额"},
+    )
+
+
+def _resolve_offboard(args: argparse.Namespace, conn: Any) -> dict[str, Any]:
     """榜外异动段（B 段）的区域解析。
 
     回退链：panel → print → view → log。横截面区已在 AI 读面板入口剔除，
     本函数不再处理多区域合并。
+    基准率按**解析出的信号日**现算（`_baseline_text`），不用「今天」—— 否则回放
+    历史日时会拿到后来才产生的标签。
     """
     # ⓪ panel 源（**默认优先**）：终端面板原文 —— 唯一同时含 v1 池选 与 沪深飙升三段、
     #    且保留全部列与各区口径的来源。用户口径 =「分析我屏幕上那份」，故 auto 先试它。
@@ -109,7 +117,7 @@ def _resolve_offboard(
                 "source": "panel",
                 "time": panel_snap.time,
                 "market": None,
-                "baseline": baseline,
+                "baseline": _baseline_text(conn, panel_snap.date),
                 "panel": panel_snap,
                 "panel_path": panel_path,
             }
@@ -131,7 +139,7 @@ def _resolve_offboard(
                 "time": time_str,
                 "seq": seq,
                 "market": None,
-                "baseline": baseline,
+                "baseline": _baseline_text(conn, date),
             }
         if args.source == "print":
             raise OffboardSourceError(
@@ -149,7 +157,7 @@ def _resolve_offboard(
             "source": "view",
             "time": time_str,
             "market": market,
-            "baseline": baseline,
+            "baseline": _baseline_text(conn, date),
         }
     if args.source == "view":
         raise OffboardSourceError("view_snapshot 里没有可用的榜外异动行（扫描器一轮都没跑过？）")
@@ -161,7 +169,7 @@ def _resolve_offboard(
     rows = load_offboard_rows(conn, log_date)
     if not rows:
         raise OffboardSourceError(f"{log_date} 没有过门行（该日榜外段可能整段为空）")
-    return {"date": log_date, "rows": rows, "source": "log", "time": "", "market": None, "baseline": baseline}
+    return {"date": log_date, "rows": rows, "source": "log", "time": "", "market": None, "baseline": _baseline_text(conn, log_date)}
 
 
 def _resolve_rows(args: argparse.Namespace) -> dict[str, Any]:
@@ -208,12 +216,8 @@ def _resolve_rows(args: argparse.Namespace) -> dict[str, Any]:
             "panel": snap,
             "regions": [(reg.title, reg.rows) for reg in snap.regions],
         }
-    baseline = render_baseline_text(
-        load_baseline_stats(conn),
-        label_map={"vol_ratio": "量比", "main_pct": "主力净占比", "accum_5d": "5日累计", "amount": "成交额"},
-    )
     try:
-        sb = _resolve_offboard(args, conn, baseline)
+        sb = _resolve_offboard(args, conn)
         sb["regions"] = [("榜外异动段", sb["rows"])]
         return sb
     finally:
@@ -227,9 +231,11 @@ _RESEARCH_ORIGIN = {
     "cs-terminal": "横截面终端持续组投影",
     "cs-pick": "横截面今日优选回放",
     "panel": "终端面板原文",
-    "print": "终端面板原文",
-    "view": "终端面板原文",
-    "log": "终端面板原文",
+    # print/view/log 是 **B 段快照**，不是股票池.md 面板 —— 文案必须如实，
+    # 否则模型会把「榜外异动段几行」当成人看到的整份面板（口径与排序都不同）。
+    "print": "榜外异动段 · 终端最后一次打印",
+    "view": "榜外异动段 · 桌面版快照",
+    "log": "榜外异动段 · 当日过门账",
     "demo": "内置样例",
     "auto": "终端面板原文",
 }
@@ -267,6 +273,7 @@ def _prepare_research_inputs(
                 conn,
                 [str(r.get("symbol")) for r in rows if r.get("symbol")],
                 backfill=True,
+                as_of=info.get("date"),
             )
         except EXTERNAL_FAILURES as _e:  # 预加载失败不拦调研
             print(f"[!] 本地特征预加载跳过: {type(_e).__name__}: {_e}", file=sys.stderr)

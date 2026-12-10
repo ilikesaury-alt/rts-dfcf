@@ -479,12 +479,18 @@ def run_ai_review(symbols: list[str], names: dict[str, str]) -> tuple[str, list[
 
     耗时 ≈ 60s/只（实测 5 只 294s）⇒ 只对第一/第二梯队的少数票用，别全量。
     返回 (正文, 幻觉巡检未逐字出现的数字)。
+
+    ⚠ **巡检基准 = 提示词 + 工具输出**（与 `__main__._run_symbols` 同源纪律）：
+    只传 `tool_output_blob` 会把「引用候选清单里的涨幅/5日累计」全判成编造
+    （模型确实看到了它们，只是它们不在工具输出里）。故提示词先构造一份、
+    同时用作 `user_prompt` 与巡检基准，**不得两处各拼一次**。
     """
     try:
         from dotenv import load_dotenv
 
         load_dotenv()
-        from scanner.ai_digest.agent import run_research
+        from scanner.ai_digest.agent import build_research_prompt, run_research
+        from scanner.ai_digest.features import build_features
         from scanner.ai_digest.llm import magpie_config
         from scanner.ai_digest.research import ResearchContext
         from scanner.db.schema import get_conn
@@ -495,16 +501,27 @@ def run_ai_review(symbols: list[str], names: dict[str, str]) -> tuple[str, list[
     if cfg is None:
         return "[AI 复核跳过] 未配置 MAGPIE_BASE_URL / MAGPIE_API_KEY / MAGPIE_MODEL", []
 
+    candidates = [{"symbol": s, "name": names.get(s, s)} for s in symbols]
+    origin = "用户指定的买入优先级报告重点票"
     conn = get_conn()
     try:
+        # 本地特征预加载（纯离线）：与正式 research 同口径，失败就当没有。
+        feats = None
+        try:
+            feats = build_features(conn, [str(s) for s in symbols])
+        except Exception:  # noqa: BLE001 - 预加载是增强，不是前置条件
+            feats = None
+        prompt = build_research_prompt(candidates, origin, features=feats)
+
         ctx = ResearchContext(conn=conn)
         res = run_research(
             cfg,
-            [{"symbol": s, "name": names.get(s, s)} for s in symbols],
+            candidates,
             ctx,
             max_rounds=10,
             max_calls=40,
-            origin="用户指定的买入优先级报告重点票",
+            origin=origin,
+            user_prompt=prompt,  # 与巡检基准同一份（单源）
         )
     except Exception as e:  # noqa: BLE001
         return f"[AI 复核失败] {type(e).__name__}: {e}", []
@@ -513,7 +530,7 @@ def run_ai_review(symbols: list[str], names: dict[str, str]) -> tuple[str, list[
     try:
         from scanner.ai_digest.material import unverified_numbers
 
-        unverified = unverified_numbers(res.text, res.tool_output_blob)
+        unverified = unverified_numbers(res.text, prompt + chr(10) + res.tool_output_blob)
     except Exception:  # noqa: BLE001
         unverified = []
     return res.text, list(unverified)

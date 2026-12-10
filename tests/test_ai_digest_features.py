@@ -510,3 +510,34 @@ def test_remote_intraday_bar_does_not_produce_vol_ratio() -> None:
     f = got["SZ300612"]
     assert f.vol_ratio_5d is None, "末根是今天（盘中）⇒ 不许算量能"
     assert f.intraday_partial is True
+
+
+def test_system_history_is_as_of_safe() -> None:
+    """回放历史日：只许看到基准日及以前的行，且当日行的次日标签必须置空。
+
+    `recommendations.next_day_pct` 是**事后的**标签；不做 as-of 过滤时，回放
+    2026-11-10 会读到 11-08 的 +7.6%（当时尚未产生）⇒ 前视。
+    """
+    from scanner.ai_digest.features import _system_history
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE recommendations (symbol TEXT, date TEXT, category TEXT, next_day_pct REAL)")
+    conn.executemany(
+        "INSERT INTO recommendations VALUES (?,?,?,?)",
+        [
+            ("SZ300001", "2026-11-01", "momentum", 3.0),
+            ("SZ300001", "2026-11-10", "short_term", 9.0),
+            ("SZ300001", "2026-11-15", "momentum", 4.0),
+        ],
+    )
+    # 基准日 = 11-10：只 2 行可见，且当日那行的标签未产生 ⇒ `—`
+    hist = _system_history(conn, ["SZ300001"], as_of="2026-11-10")["SZ300001"]
+    assert "系统史 2次" in hist and "最近11-10" in hist, hist
+    assert "次日—" in hist and "9.0%" not in hist, hist
+    # 基准日 = 11-11：11-10 的标签已产生（11-10 收盘 → 11-11 收盘）
+    later = _system_history(conn, ["SZ300001"], as_of="2026-11-11")["SZ300001"]
+    assert "系统史 2次" in later and "次日+9.0%" in later, later
+    # 基准日 = 11-20：3 行全部可见
+    allrows = _system_history(conn, ["SZ300001"], as_of="2026-11-20")["SZ300001"]
+    assert "系统史 3次" in allrows and "最近11-15" in allrows, allrows
+    conn.close()

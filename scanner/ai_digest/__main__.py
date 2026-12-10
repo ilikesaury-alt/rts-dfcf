@@ -1,12 +1,12 @@
 """`python -m scanner.ai_digest` —— AI 调研 / 榜外异动段分析（**手动触发**，2026-11-03）。
 
-两种模式（2026-11-03 用户决策，决策记录见 AGENTS.md）：
+三种模式（2026-11-03 建包，后续默认改为 `research`）：
 
-- `analyze`（**默认**）：综合分析 + 筛选值得关注/买入候选，给出排序与理由。
-  ⚠ 这是有意打破本项目「无第二结论源」纪律的产物（个人使用）。代价是明确的：
-  红线词表在这个模式下**不生效**（拦了就没法给候选），输出是**模型主观判断**，
-  标签也如实写成「非系统结论」。唯一保留的确定性闸是**幻觉巡检**：
-  正文里出现的每个数字都必须能在素材里找到，找不到就当场标出。
+- `research`（**默认**）：吃终端面板原文（或 `--symbols` 清单），模型自己调工具查真实
+  市场数据，最后按**行动三分组**（现在能买 / 再等等 / 不要碰）给判断。
+  这是有意打破本项目「无第二结论源」纪律的产物（个人使用，决策见 AGENTS.md）：
+  红线词表在此模式**不生效**，输出是模型主观判断；唯一确定性闸是**幻觉巡检**。
+- `analyze`：只对榜外异动段（B 段）素材，按历史分层命中率算账（不落库）。
 - `transcribe`：纯转述（云端 `/api/ai-explain` 同款纪律，过全部红线槽位）。
 
 第三种入口：**自选清单批量调研** —— 不吃榜外异动段，把用户指定的代码（≤20 只）
@@ -171,6 +171,7 @@ def _run_symbols(args: argparse.Namespace) -> int:
                 ctx,
                 max_rounds=args.max_rounds,
                 max_calls=args.max_calls,
+                max_seconds=getattr(args, "max_seconds", None),
                 # `_run_symbols` 会被测试直接喂手工构造的 Namespace（没有 brief 字段）；
                 # 与上面 `limit = getattr(args, "limit", None)` 同款防御，避免 AttributeError。
                 brief=getattr(args, "brief", False),
@@ -213,6 +214,9 @@ def _run_symbols(args: argparse.Namespace) -> int:
                 "text": result.text,
                 "unverified_numbers": unverified,
                 "tool_summary": result.tool_summary(),
+                "time_exhausted": bool(getattr(result, "time_exhausted", False)),
+                "tool_failures": list(getattr(result, "tool_failures", ())),
+                "skipped_calls": int(getattr(result, "skipped_calls", 0)),
                 "symbols": [{"symbol": s, "name": names.get(s, s)} for s in symbols],
             }
         )
@@ -260,7 +264,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         prog="python -m scanner.ai_digest",
         description=(
             "AI 调研（手动触发）：默认 research=吃终端面板原文(v1 池选+沪深飙升)，"
-            "模型自己联网查数据后出首选/次选；--source cs-terminal=终端持续组投影；"
+            "模型自己联网查数据后按行动三分组给判断；--source cs-terminal=终端持续组投影；"
             "--source cs-pick=终端今日优选回放（复用 select_pick，默认 10 只）；"
             "analyze/transcribe=榜外异动（B 段）的算账/纯转述"
         ),
@@ -307,6 +311,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     p.add_argument("--max-rounds", type=int, default=8, help="research 模式最多几轮工具调用（默认 8）")
     p.add_argument("--max-calls", type=int, default=30, help="research 模式最多几次工具调用（默认 30）")
+    p.add_argument(
+        "--max-seconds",
+        type=float,
+        default=240.0,
+        help="research 模式总时长预算（秒，默认 240；<=0 关闭）。到点不再开新一轮，用已有证据收尾"
+        "（次数预算拦不住单轮 157s 的抖动）",
+    )
     p.add_argument(
         "--no-prefetch-features",
         dest="prefetch_features",
@@ -480,13 +491,15 @@ def main(argv: list[str] | None = None) -> int:
                 panel, rows_for_model, _feats, user_prompt_research = _prepare_research_inputs(conn, info, args)
                 # ⚠ 工具自己懒加载雪球 session（`ResearchContext.get_session`）——
                 #   适配器没有公开 session 属性，取 `.session` 会 AttributeError。
-                ctx = ResearchContext(conn=conn)
+                # `as_of` = 信号日：回放历史日时，工具/特征只许看到该日收盘前已知的标签。
+                ctx = ResearchContext(conn=conn, as_of=info.get("date"))
                 result = run_research(
                     cfg,
                     rows_for_model,
                     ctx,
                     max_rounds=args.max_rounds,
                     max_calls=args.max_calls,
+                    max_seconds=args.max_seconds,
                     brief=args.brief,
                     panel=panel,
                     user_prompt=user_prompt_research,
@@ -502,7 +515,8 @@ def main(argv: list[str] | None = None) -> int:
             tool_blob = result.tool_output_blob
             print(
                 f"[i] 调研完成：{len(result.tool_calls)} 次工具调用 / {result.rounds} 轮"
-                f"（报告：{'总结器重构' if result.summarized else '调研阶段直出'}）",
+                f"（报告：{'总结器重构' if result.summarized else '调研阶段直出'}"
+                f"{'；⚠ 时间预算用尽' if result.time_exhausted else ''}）",
                 file=sys.stderr,
             )
 
@@ -575,6 +589,9 @@ def main(argv: list[str] | None = None) -> int:
                 "tool_summary": tool_summary,
                 "summarized": bool(getattr(result, "summarized", False)),
                 "budget_exhausted": bool(getattr(result, "budget_exhausted", False)),
+                "time_exhausted": bool(getattr(result, "time_exhausted", False)),
+                "tool_failures": list(getattr(result, "tool_failures", ())),
+                "skipped_calls": int(getattr(result, "skipped_calls", 0)),
                 "materials": [{"id": i.id, "label": i.label, "value": i.value} for i in mats.items],
                 "missing": list(mats.missing),
                 "generatedFrom": {

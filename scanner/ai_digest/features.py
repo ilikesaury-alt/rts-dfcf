@@ -119,21 +119,34 @@ def _bare_symbol(symbol: str) -> str:
     return symbol[2:] if len(symbol) == 8 and symbol[:2] in ("SH", "SZ", "BJ") else symbol
 
 
-def _system_history(conn: sqlite3.Connection, symbols: list[str]) -> dict[str, str]:
+def _system_history(
+    conn: sqlite3.Connection, symbols: list[str], *, as_of: str | None = None
+) -> dict[str, str]:
     """一次 IN 查询把 `recommendations` 压成「次数 + 最近类别/次日」一行/票。
 
     不返回逐条明细：实测模型为 8 只票调 3~8 次 `get_stock_record`，而它真正用的只有
     「是不是老面孔 + 最近一次表现」。失败/表缺失 fail-open（返回空 dict）。
+
+    ⚠ **as-of 防前视**（2026-12-10）：回放历史日时，`recommendations` 里已经带着
+    当日之后才产生的 `next_day_pct`。故只取 `date <= as_of` 的行，且**当日那行**
+    （信号日 = as_of）的次日标签在当时尚未产生 ⇒ 渲染成 `—`，不得当成已知事实。
+    ⚠ 边界：以「as_of **收盘**」为基准；若在 as_of 盘中回放，前一日的次日标签
+    亦属未来（差一个交易日），本函数不区分时段。
     """
     if not symbols:
         return {}
     ph = ",".join("?" * len(symbols))
+    sql = (
+        f"SELECT symbol, date, category, next_day_pct FROM recommendations "  # noqa: S608
+        f"WHERE symbol IN ({ph})"  # noqa: S608
+    )
+    params: list[object] = list(symbols)
+    if as_of:
+        sql += " AND date <= ?"
+        params.append(as_of)
+    sql += " ORDER BY symbol, date DESC"
     try:
-        rows = conn.execute(
-            f"SELECT symbol, date, category, next_day_pct FROM recommendations "  # noqa: S608
-            f"WHERE symbol IN ({ph}) ORDER BY symbol, date DESC",  # noqa: S608
-            symbols,
-        ).fetchall()
+        rows = conn.execute(sql, params).fetchall()
     except sqlite3.Error:
         return {}
     grouped: dict[str, list[tuple]] = {}
@@ -142,8 +155,10 @@ def _system_history(conn: sqlite3.Connection, symbols: list[str]) -> dict[str, s
     out: dict[str, str] = {}
     for sym, items in grouped.items():
         day, category, ndp = items[0]
+        # 信号日当天的次日收益未知（as-of 收盘后才产生）⇒ 不渲染数字。
+        known = as_of is None or str(day) < as_of
         out[sym] = (
-            f"系统史 {len(items)}次 最近{str(day)[5:]}/{category or '—'}/次日{_pct_text(_f(ndp))}"
+            f"系统史 {len(items)}次 最近{str(day)[5:]}/{category or '—'}/次日{_pct_text(_f(ndp) if known else None)}"
         )
     return out
 
@@ -211,11 +226,14 @@ def build_features(
     *,
     ann_limit: int = _ANN_LIMIT,
     backfill: bool = False,
+    as_of: str | None = None,
 ) -> dict[str, SymbolFeatures]:
     """按票算本地特征。`symbols` 为空或查询失败时返回空 dict（调用方照常继续）。
 
     `backfill=True` 时对陈旧 / 无本地 bar 的票联网补一次日线（仅研究入口用，
     `--materials` 与测试默认 False ⇒ 零出网）。
+    `as_of`：分析基准日（YYYY-MM-DD）。给了就**只看该日及以前**的推荐记录，且当日行的
+    次日标签置空 —— 回放历史日时不得用「后来才知道」的标签（见 `_system_history`）。
 
     "今日" 取 `daily_kline` 的 `MAX(date)` —— **不用 `date.today()`**：盘前/周末跑分析时
     今天还没有 K 线，按自然日取会全表 miss，把「没数据」渲染成「没涨」。
@@ -346,7 +364,7 @@ def build_features(
 
     # 本地补充（零新增网络）：系统出现史 + 当日主力净占比。
     # 这两项与 K 线新鲜度无关，故不放在 `features_from_bars` 里。
-    history = _system_history(conn, syms)
+    history = _system_history(conn, syms, as_of=as_of)
     funds = _fund_flow_pct(conn, syms)
     for sym, feat in out.items():
         feat.history = history.get(sym)

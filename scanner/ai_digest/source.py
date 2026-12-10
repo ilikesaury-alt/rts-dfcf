@@ -254,21 +254,30 @@ class BaselineStats(TypedDict):
     buckets: dict[str, list[BucketStat]]
 
 
-def load_baseline_stats(conn: sqlite3.Connection) -> BaselineStats:
+def load_baseline_stats(conn: sqlite3.Connection, *, as_of: str | None = None) -> BaselineStats:
     """B 段历史分层命中率（本项目自己的标签，**不是**市场先验）。
 
     → `{"n": 总数, "tiers": {...}, "buckets": {列名: [(桶名, n, 命中率%), ...]}}`
 
     口径与 `scripts/offboard_nextday.py` 同源：`next_day_pct` 非空的行；命中 = 次日 ≥7%
     （系统唯一目标函数）。⚠ 这里**只统计**，不下结论、不给建议 —— 结论由模型在素材内做。
+
+    ⚠ **as-of 防前视**（2026-12-10）：给 `as_of` 时只统计 `date < as_of` 的标签 ——
+    信号日 = as_of 的那批，其次日结果当时尚未产生。不给则保持旧口径（全量），
+    仅供不涉及时点回放的调用方使用。边界同 `features._system_history`：以「as_of 收盘」为准。
     """
     import statistics as st
 
+    sql = (
+        "SELECT tier, vol_ratio, main_pct, accum_5d, amount, next_day_pct "
+        "FROM offboard_launch_log WHERE next_day_pct IS NOT NULL"
+    )
+    params: tuple[object, ...] = ()
+    if as_of:
+        sql += " AND date < ?"
+        params = (as_of,)
     try:
-        rows = conn.execute(
-            "SELECT tier, vol_ratio, main_pct, accum_5d, amount, next_day_pct "
-            "FROM offboard_launch_log WHERE next_day_pct IS NOT NULL"
-        ).fetchall()
+        rows = conn.execute(sql, params).fetchall()
     except sqlite3.Error:
         return {"n": 0, "tiers": {}, "buckets": {}}
 

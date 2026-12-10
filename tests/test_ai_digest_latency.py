@@ -332,3 +332,116 @@ def test_batchable_tools_put_symbols_first_in_schema(tool_name):
     props = list(spec.parameters.get("properties", {}))
     assert "symbols" in props, f"{tool_name} 缺 symbols 参数"
     assert props.index("symbols") < props.index("symbol"), f"{tool_name} 的 symbols 应排在 symbol 前"
+
+
+# ── ④ 缓存锁粒度 / 总时长预算 / 失败门（2026-12-10） ─────────────────────────
+
+
+def test_cached_parallelizes_different_keys():
+    """异 key 必须并发：缓存锁曾是**一把全局锁**，把并行的网络调用重新串起来。
+
+    实测旧实现 3 个异 key、各睡 0.4s 耗 1.21s（与串行同）⇒ 并行只对非缓存部分有效。
+    """
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    conn, ctx = _ctx()
+
+    def work(k: str) -> str:
+        return ctx.cached(k, lambda: (time.sleep(0.4), k)[1])
+
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        out = list(ex.map(work, [f"k{i}" for i in range(3)]))
+    dt = time.time() - t0
+    conn.close()
+    assert out == ["k0", "k1", "k2"]
+    assert dt < 1.0, f"异 key 应并行（串行 ~1.2s），实测 {dt:.2f}s"
+
+
+def test_cached_same_key_runs_once():
+    """同 key 并发仍只跑一次 producer（否则重复外呼）。"""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    conn, ctx = _ctx()
+    hits: list[int] = []
+
+    def work(_: int) -> str:
+        return ctx.cached("same", lambda: (hits.append(1), time.sleep(0.1), "v")[2])
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        out = list(ex.map(work, range(3)))
+    conn.close()
+    assert out == ["v", "v", "v"] and len(hits) == 1, hits
+
+
+def test_time_budget_stops_new_rounds(monkeypatch):
+    """`max_seconds` 到点后不再开新一轮，用已有证据收尾，并在报告头**确定性**标注。"""
+    import time as _t
+
+    calls = {"n": 0}
+
+    def fake_chat(cfg, messages, tools=None, timeout=None):
+        calls["n"] += 1
+        _t.sleep(0.03)
+        return {
+            "content": None,
+            "tool_calls": [{"id": "a", "name": "get_kline", "arguments": '{"symbols":["SZ300001"]}'}],
+        }
+
+    conn, ctx = _ctx()
+    tools = [_slow_tool("get_kline", 0.0, [])]
+    monkeypatch.setattr(agent_mod, "chat", fake_chat)
+    try:
+        res = run_research(
+            CFG,
+            [{"symbol": "SZ300001"}],
+            ctx,
+            tools=tools,
+            max_rounds=8,
+            max_calls=30,
+            max_seconds=0.05,
+            summarize=True,
+        )
+    finally:
+        conn.close()
+    assert res.time_exhausted is True
+    assert res.rounds <= 2, f"到点后不得继续开轮，实际 {res.rounds} 轮"
+    assert res.text.startswith("⚠ 已到时间预算"), res.text[:40]
+    assert calls["n"] <= 3, "调研轮 + 总结器各至多一次"
+
+
+def test_tool_failure_gets_deterministic_banner(monkeypatch):
+    """工具查询失败 ⇒ 报告头必须有机器写的警示（不依赖模型自觉）。"""
+    from scanner.ai_digest.research import ToolSpec
+
+    def boom(args, ctx):
+        raise OSError("net down")
+
+    tools = [ToolSpec(name="get_kline", description="", parameters={}, handler=boom)]
+
+    def fake_chat(cfg, messages, tools=None, timeout=None):
+        if any(m.get("role") == "tool" for m in messages):
+            return {"content": "结论：无明显风险。", "tool_calls": []}
+        return {
+            "content": None,
+            "tool_calls": [{"id": "a", "name": "get_kline", "arguments": '{"symbols":["SZ300001"]}'}],
+        }
+
+    conn, ctx = _ctx()
+    monkeypatch.setattr(agent_mod, "chat", fake_chat)
+    try:
+        res = run_research(CFG, [{"symbol": "SZ300001"}], ctx, tools=tools, summarize=False)
+    finally:
+        conn.close()
+    assert res.tool_failures == ("get_kline",)
+    assert res.text.startswith("⚠ 本轮 1 个工具查询失败（get_kline）"), res.text[:60]
+    assert "相关结论缺少证据" in res.text
+
+
+def test_max_seconds_flag_parsed():
+    from scanner.ai_digest.__main__ import _parse_args
+
+    assert _parse_args([]).max_seconds == 240.0
+    assert _parse_args(["--max-seconds", "30"]).max_seconds == 30.0

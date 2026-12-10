@@ -66,7 +66,7 @@ def test_features_use_backfill(monkeypatch: pytest.MonkeyPatch) -> None:
     assert panel is None
     assert rows == [{"symbol": "SZ300001"}]
     assert feats == {}
-    assert calls == [{"symbols": ["SZ300001"], "kwargs": {"backfill": True}}]
+    assert calls == [{"symbols": ["SZ300001"], "kwargs": {"backfill": True, "as_of": None}}]
     assert "SZ300001" in prompt
 
 
@@ -105,3 +105,15 @@ def test_cs_origin_uses_projection_note_label() -> None:
 
     panel_prompt = build_research_prompt([], "终端面板原文", panel=snap)
     assert "本区口径（面板原文）" in panel_prompt
+
+
+def test_b_segment_origins_are_not_labeled_as_panel() -> None:
+    """print/view/log 是 B 段快照，不得标成「终端面板原文」。
+
+    标错会让模型把「榜外几行」当成人看到的整份面板，进而用错排序口径
+    （面板是 v1 池选/飙升三段的口径，B 段没有任何排名量）。
+    """
+    for src in ("print", "view", "log"):
+        origin = _research_origin(src)
+        assert "面板原文" not in origin, origin
+        assert "榜外异动段" in origin, origin

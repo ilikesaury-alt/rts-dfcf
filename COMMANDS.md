@@ -156,6 +156,7 @@ python -m scanner.ai_digest --mode transcribe                      # B 段纯转
 python -m scanner.ai_digest --brief --out 简报.md
 python -m scanner.ai_digest --json
 python -m scanner.ai_digest --max-calls 10 --max-rounds 3          # 想快就压预算（默认 30/8）
+python -m scanner.ai_digest --max-seconds 90                       # 总时长封顶（默认 240s）
 python -m scanner.ai_digest --no-prefetch-features                 # 不预加载本地特征
 python -m scanner.ai_digest --no-archive                           # 本次不留档
 python -m scanner.ai_digest --archive-dir D:/复盘
@@ -178,7 +179,8 @@ ls logs/ai_digest/2026-11-17/                                      # 按发起�
 
 默认 research 会让模型**自己查真实数据**：K线 / 实时报价 / 资金流 / 分时 / 多日资金流趋势 /
 概念板块 / 板块热力图 / 市场概览 / 飙升榜 / 公告 / 龙虎榜 / 系统出现史，最后给
-**排序 + 入选依据 + 风险 + 证据强弱 + 整体判断**。幻觉巡检：正文里的数字必须能在
+**行动三分组（现在能买 / 再等等 / 不要碰）+ 依据 + 主要风险 + 整体判断**
+（不写「首选/次选」这类排序词）。幻觉巡检：正文里的数字必须能在
 提示词或工具输出里找到，编造就标出（退出码 5）。
 
 本地已预加载：K线派生特征（陈旧票会先补取一次）、最近公告、当日主力净占比、系统出现史；
@@ -203,6 +205,8 @@ ls logs/ai_digest/2026-11-17/                                      # 按发起�
 | `print` | `offboard_print_snapshot` 终端最后一次打印行 | 只要 B 段最后一次屏幕行；输出带 `print_seq` 与数据年龄 |
 | `view` / `log` | 桌面版 view_snapshot / 当日 launch_log 整日过门账 | B 段复盘 |
 ⚠ `--limit N` 是**每区截断**，不是选区域。
+⚠ 回放历史日（`--source log --date`）时，基准率与「系统史」只统计**该日之前**的标签
+（as-of）；当日行的次日收益显示 `—`（当时尚未产生）。
 
 `≡ 横截面异动` 是并列的展示/落库层，2026-11-24 起**不进入 AI 分析**：`ai_digest` 读面板
 的入口（`panel.load_panel_md`）会剔除该区；显式 `--source cs-terminal` / `cs-pick`
@@ -220,6 +224,7 @@ ls logs/ai_digest/2026-11-17/                                      # 按发起�
 | `--out FILE` | 在自动归档之外**额外**存一份到指定文件 |
 | `--no-archive` / `--archive-dir D:/复盘` | 本次不留档 / 改归档根目录 |
 | `--max-calls N` / `--max-rounds N` | 工具预算，默认 30 次 / 8 轮；⚠ 压到 2 轮会撞上「预算耗尽→总结器」多打一轮（实测反而 88s），别拿它当提速手段 |
+| `--max-seconds S` | **总时长**预算（默认 240s，`<=0` 关）；到点不再开新一轮、用已有证据收尾，并在报告头确定性标注（次数预算拦不住单轮 157s 抖动） |
 | `--no-prefetch-features` | 不把本地特征（5日/10日累计、距20日高、公告）预加载进提示词 |
 | `--summarize-always` | 强制独立总结器重写，**多一次 LLM 往返 ≈ +20~30s**，别为了排版开 |
 

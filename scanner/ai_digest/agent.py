@@ -106,6 +106,15 @@ class ResearchResult:
     不可区分（审计 2026-11-12 M2），自动化转发会把「基于半截数据的结论」当完整报告。
     """
 
+    time_exhausted: bool = False
+    """总时长预算（`max_seconds`）用尽 —— 同样意味着证据不完整。"""
+
+    tool_failures: tuple[str, ...] = ()
+    """查询失败的工具名（去重保序）；非空 ⇒ 报告必须带确定性警示（不依赖模型）。"""
+
+    skipped_calls: int = 0
+    """因预算未执行的工具调用次数（跨轮累计）。"""
+
     def tool_summary(self) -> str:
         if not self.tool_calls:
             return "（本轮没有调用任何工具）"
@@ -388,7 +397,7 @@ def _prefetch_features(
     if not syms:
         return None
     try:
-        feats = build_features(ctx.conn_for_thread(), syms)
+        feats = build_features(ctx.conn_for_thread(), syms, as_of=ctx.as_of_date)
     except EXTERNAL_FAILURES:  # 预加载失败绝不能拖垮调研
         return None
     return _backfill_stale_features(feats, ctx)
@@ -433,6 +442,48 @@ def _backfill_stale_features(
     return feats
 
 
+def _failed_tools(calls: list[dict[str, Any]]) -> tuple[str, ...]:
+    """查询失败的工具名（去重保序）。"""
+    return tuple(dict.fromkeys(str(c.get("name") or "?") for c in calls if not c.get("ok", True)))
+
+
+def _evidence_banner(
+    *,
+    time_exhausted: bool,
+    budget_exhausted: bool,
+    failures: tuple[str, ...],
+    skipped_total: int,
+    max_calls: int,
+    rounds: int,
+    max_seconds: float | None,
+) -> str:
+    """报告头的**确定性**证据警示（不依赖模型，任何读者都能看到）。
+
+    为什么必须放在正文之前：缺证据的报告在结构上与完整报告无法区分 —— 模型会把
+    「没查到」写成「无明显风险」，读者无从分辨（审计 2026-11-12 M2 同一教训）。
+    """
+    lines: list[str] = []
+    if time_exhausted:
+        lines.append(
+            f"⚠ 已到时间预算（{max_seconds or 0:.0f}s / {rounds} 轮），"
+            "以下基于已取得的证据，可能有未查项："
+        )
+    if budget_exhausted:
+        lines.append(
+            f"⚠ 工具预算耗尽（{max_calls} 次调用 / {rounds} 轮，{skipped_total} 次未执行），"
+            "以下基于已取得的证据，可能有未查项："
+        )
+    if failures:
+        lines.append(
+            f"⚠ 本轮 {len(failures)} 个工具查询失败（{'、'.join(failures)}），相关结论缺少证据："
+        )
+    return "\n".join(lines)
+
+
+def _with_banner(text: str, banner: str) -> str:
+    return f"{banner}\n\n{text}" if banner else text
+
+
 def run_research(
     cfg: MagpieConfig,
     candidates: list[dict[str, Any]],
@@ -448,6 +499,7 @@ def run_research(
     summarize: bool = True,
     summarize_always: bool = False,
     prefetch_features: bool = True,
+    max_seconds: float | None = None,
 ) -> ResearchResult:
     """跑一轮「模型自己调研」。返回最终文本 + 工具调用记录 + 工具输出全文。
 
@@ -461,6 +513,8 @@ def run_research(
     `prefetch_features`：把本地算得出的特征（5日/10日累计、距20日高点、量能、最近公告）
     直接写进提示词，省掉模型调 `get_kline`/`get_announcements` 的往返。纯本地、可失败 ——
     出错就当没有，不影响调研。
+    `max_seconds`：**总时长预算**（None/<=0 = 不限）。到点后不再开新一轮，直接用已有
+    证据收尾 —— 轮数/调用数是「次数预算」，拦不住单轮 157s 的抖动（实测见过）。
     """
     tool_list = tools if tools is not None else build_tools()
     schemas = [t.schema() for t in tool_list]
@@ -482,12 +536,22 @@ def run_research(
     calls: list[dict[str, Any]] = []
     blob_parts: list[str] = []
     rounds = 0
+    #: 跨轮累计：被预算挡下的调用（只回给模型，不进证据）。
+    skipped: list[dict[str, Any]] = []
+    skipped_total = 0
+    time_exhausted = False
+    deadline = (
+        None if not max_seconds or max_seconds <= 0 else time.monotonic() + float(max_seconds)
+    )
 
     #: 软闸只提醒一次，不反复念叨（反复注入会挤占上下文且让模型以为必须立刻停）。
     soft_stop_warned = False
     soft_stop_at = max(1, int(max_calls * _SOFT_STOP_RATIO))
 
     while rounds < max_rounds and len(calls) < max_calls:
+        if deadline is not None and time.monotonic() >= deadline:
+            time_exhausted = True
+            break
         rounds += 1
         resp = chat(cfg, messages, tools=schemas)
         tool_calls = resp.get("tool_calls") or []
@@ -505,12 +569,24 @@ def run_research(
                 text = (resp.get("content") or "").strip() or text
             if not text:
                 text = "（模型未给出结论）"
+            failures = _failed_tools(calls)
+            banner = _evidence_banner(
+                time_exhausted=False,
+                budget_exhausted=False,
+                failures=failures,
+                skipped_total=skipped_total,
+                max_calls=max_calls,
+                rounds=rounds,
+                max_seconds=max_seconds,
+            )
             return ResearchResult(
-                text=text,
+                text=_with_banner(text, banner),
                 rounds=rounds,
                 tool_calls=calls,
                 tool_output_blob=blob_now,
                 summarized=bool(summarize_always),
+                tool_failures=failures,
+                skipped_calls=skipped_total,
             )
 
         # 模型的 assistant 轮次必须回放（含它要调的工具），否则下一轮它看不到自己请求过什么。
@@ -567,6 +643,7 @@ def run_research(
                 "tool_call_id": tc.get("id") or nm,
                 "content": f"（本次未执行 {nm}：已达工具调用上限 {max_calls} 次，请基于已有数据给结论）",
             })
+        skipped_total += len(skipped)
 
         # 软闸：到阈值就提醒收敛，但**不截断** —— 让它自己用剩下的一两轮收尾。
         if not soft_stop_warned and len(calls) >= soft_stop_at:
@@ -586,25 +663,37 @@ def run_research(
     #   全部来回」缩成「候选清单 + 证据全文」，更快也更聚焦。没有靠加调用换简洁。
     blob = "\n".join(blob_parts)
     budget_exhausted = bool(skipped)
+    failures = _failed_tools(calls)
+    banner = _evidence_banner(
+        time_exhausted=time_exhausted,
+        budget_exhausted=budget_exhausted,
+        failures=failures,
+        skipped_total=skipped_total,
+        max_calls=max_calls,
+        rounds=rounds,
+        max_seconds=max_seconds,
+    )
     if not summarize:
         return ResearchResult(
-            text="（已达工具调用上限，本次未生成结论）",
+            text=_with_banner("（已达工具调用上限，本次未生成结论）", banner),
             rounds=rounds,
             tool_calls=calls,
             tool_output_blob=blob,
             budget_exhausted=budget_exhausted,
+            time_exhausted=time_exhausted,
+            tool_failures=failures,
+            skipped_calls=skipped_total,
         )
     resp = chat(cfg, build_summary_messages(user, blob, brief=brief), tools=None)
     text = (resp.get("content") or "").strip() or "（模型未给出结论）"
-    if budget_exhausted:
-        # 截断报告**必须**自带标记 —— 总结器产出结构完整、分档齐全的报告，
-        # 读者无法从文本判断证据被截断了（审计 2026-11-12 M2）。
-        text = f"⚠ 工具预算耗尽（{max_calls} 次调用/{rounds} 轮），以下基于已取得的证据，可能有未查项：\n\n" + text
     return ResearchResult(
-        text=text,
+        text=_with_banner(text, banner),
         rounds=rounds,
         tool_calls=calls,
         tool_output_blob=blob,
         summarized=True,
         budget_exhausted=budget_exhausted,
+        time_exhausted=time_exhausted,
+        tool_failures=failures,
+        skipped_calls=skipped_total,
     )

@@ -1643,3 +1643,56 @@ def test_research_context_cached_producer_can_call_get_session(monkeypatch):
         assert result == "ok"
     finally:
         conn.close()
+
+
+def test_stock_record_respects_as_of() -> None:
+    """`get_stock_record` 同样 as-of：基准日之后的行不可见，当日行的次日标签置空。"""
+    from scanner.ai_digest.research import ResearchContext, build_tools, run_tool
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE recommendations (date TEXT, category TEXT, score REAL, percent REAL,"
+        " excluded INT, next_day_pct REAL, symbol TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO recommendations VALUES (?,?,?,?,?,?,?)",
+        [
+            ("2026-11-01", "momentum", 70, 3.0, 0, 5.0, "SZ300001"),
+            ("2026-11-05", "short_term", 80, 2.0, 0, 9.0, "SZ300001"),
+            ("2026-11-08", "momentum", 60, 1.0, 0, 7.0, "SZ300001"),
+        ],
+    )
+    ctx = ResearchContext(conn=conn, as_of="2026-11-05")
+    spec = next(t for t in build_tools() if t.name == "get_stock_record")
+    out = run_tool(spec, {"symbol": "SZ300001"}, ctx)
+    conn.close()
+    assert "2026-11-08" not in out, "基准日之后的行不得可见"
+    assert "2026-11-05" in out and "次日=—" in out, "当日标签尚未产生"
+    assert "2026-11-01" in out and "次日=5.00%" in out, out
+
+
+def test_baseline_stats_respect_as_of(digest_db) -> None:
+    """基准率只统计**信号日之前**的标签（当日信号的次日结果当时未知）。"""
+    conn = sqlite3.connect(str(digest_db))
+    try:
+        # fixture 自带的行 next_day_pct 全为 NULL（不计入基准率）⇒ 先量基线。
+        base = load_baseline_stats(conn)["n"]
+        conn.executemany(
+            "INSERT INTO offboard_launch_log (date, symbol, tier, vol_ratio, main_pct, accum_5d, amount, next_day_pct)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            [
+                ("2027-01-01", "SZ000901", "T2", 12.0, 12.0, 9.0, 2e8, 8.5),
+                ("2027-01-02", "SZ000902", "T1", 3.5, 6.0, 5.0, 1e8, 3.0),
+                ("2027-01-03", "SZ000903", "T1", 4.5, 6.0, 5.0, 1e8, 9.0),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    conn = connect_readonly(str(digest_db))
+    try:
+        assert load_baseline_stats(conn, as_of="2027-01-02")["n"] == base + 1
+        assert load_baseline_stats(conn, as_of="2027-01-04")["n"] == base + 3
+        assert load_baseline_stats(conn)["n"] == base + 3  # 不给 as_of ⇒ 全量
+    finally:
+        conn.close()
