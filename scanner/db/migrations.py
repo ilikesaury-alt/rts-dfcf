@@ -879,6 +879,44 @@ def _up_crosssection_persist(conn: sqlite3.Connection) -> None:
     )
 
 
+def _check_mbl_launch_hit(conn: sqlite3.Connection) -> bool:
+    return _has_table(conn, "mainboard_launch_hit")
+
+
+def _up_mbl_launch_hit(conn: sqlite3.Connection) -> None:
+    """m033（2026-12-12）：主板连扳启动点**今日累计**存档表。
+
+    为什么需要：本区一直只写进程内 `_state`（纯展示），而面板 `save_panel_round()`
+    每轮整份覆盖 ⇒ 「今日进入过启动点」的票在收盘后**不可得**。AI 分析
+    （`python -m scanner.ai_digest --source mbl`）要的正是今日累计，故存档。
+
+    与 B 段 `offboard_launch_log` 同纪律 —— **首写冻结 + 覆盖式 last_**：
+      · 冻结列（首次进入那一刻的事实，后续轮不改）：`round_time` / `first_stage` /
+        `first_percent` / `price` / `form`（字母）/ `form_note` / `profile` / `main_net`；
+      · 覆盖列（最近一轮状态）：`last_stage` / `last_percent` / `last_price` /
+        `last_main_net` / `last_seen`。
+    主键 `(date, symbol)`：一只票一天一行。冻结列的用途是「当初以什么身份被推出」，
+    不是当前值 —— 拿它当实时价会得出已过期的判断。
+
+    ⚠ 边界不变：这张表**只服务观察**（AI 读 + 离线回看），不写 recommendations、
+    不进飞书、不参与任何排序/过门，也不冻结次日标签（本层口径是「盘中进场→收盘」，
+    标签由离线侧另算）。
+    ⚠ 与 `scripts/mbl_ledger.py` 的账本是**两份不同用途的存档**，不要互相替代：
+    本表 = 生产每轮命中（冻结首写 + last_* 覆盖，服务 AI `--source mbl` 与终端回看）；
+    那个脚本 = 研究用逐日账本（收盘后一次性 record + T+1 晋级对账，自带 JSON 账本）。
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS mainboard_launch_hit ("
+        " date TEXT NOT NULL, symbol TEXT NOT NULL, name TEXT,"
+        " round_time TEXT, first_stage TEXT, first_percent REAL, price REAL,"
+        " form TEXT, form_note TEXT, profile TEXT, main_net REAL,"
+        " last_stage TEXT, last_percent REAL, last_price REAL, last_main_net REAL,"
+        " last_seen TEXT, updated_at TEXT,"
+        " PRIMARY KEY (date, symbol))"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mbl_hit_date ON mainboard_launch_hit(date)")
+
+
 def _check_market_extra_date_index(conn: sqlite3.Connection) -> bool:
     # 测试 mini schema 的 market_extra_cache 可能没有 updated 列 ⇒ 视为无需该索引。
     return _has_column(conn, "market_extra_cache", "updated") and _has_index(
@@ -1109,6 +1147,12 @@ MIGRATIONS: list[Migration] = [
         desc="crosssection_signal 补 persist（进程内过滤前计数，与终端持续组同源）+ 重建语义视图",
         check=_check_crosssection_persist,
         up=_up_crosssection_persist,
+    ),
+    Migration(
+        id="m033_mbl_launch_hit",
+        desc="新增 mainboard_launch_hit：主板连扳启动点**今日累计**存档（首写冻结 + last_* 覆盖；只服务 AI/离线观察）",
+        check=_check_mbl_launch_hit,
+        up=_up_mbl_launch_hit,
     ),
 ]
 

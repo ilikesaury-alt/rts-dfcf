@@ -26,7 +26,7 @@ from scanner.ai_digest.source import (
     load_offboard_rows,
     render_baseline_text,
 )
-from scanner.config import resolve_db_path
+from scanner.config import now_beijing, resolve_db_path
 from scanner.utils import EXTERNAL_FAILURES
 
 #: 内置样例（`--demo`）：零库、零网，用来验证「素材 → 提示词 → 巡检」整条链路。
@@ -172,6 +172,96 @@ def _resolve_offboard(args: argparse.Namespace, conn: Any) -> dict[str, Any]:
     return {"date": log_date, "rows": rows, "source": "log", "time": "", "market": None, "baseline": _baseline_text(conn, log_date)}
 
 
+#: 主板块送进提示词的列（与 `_prepare_research_inputs` 的行字段逐项同序）。
+#: 「首进」与「最新」分两列：本层口径是**今日累计**，单看任一列都会读错
+#: （首进涨幅低但已拉到 9% ≠ 现在才 +1%）。
+_MBL_COLS: tuple[str, ...] = ("进入", "形态", "阶段", "首进涨幅", "最新涨幅", "主力净额", "画像")
+
+
+def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
+    """`--source mbl`：主板连扳启动点**今日累计**（读 `mainboard_launch_hit`，m033）。
+
+    ⚠ 为什么不是面板：`save_panel_round()` 每轮**整份覆盖**，面板只有最近一轮 ——
+    「今日进入过」的票收盘后不可得。故本源读存档表（`observe()` 每轮落库）。
+    ⚠ 冻结语义：`画像`/`主力`/`首进涨幅` 是**进入那一刻**的事实（首写冻结），
+    `最新涨幅`/`阶段` 是最近一轮 —— 提示词里必须写明，否则模型会把冻结值当现价。
+    """
+    from scanner.mainboard_launch_watch import _fmt_money_bare, load_hits
+    from scanner.mainboard_launch_watch import note as mbl_note
+
+    day = args.date or now_beijing().date().isoformat()
+    hits = load_hits(conn, day)
+    if hits is None:
+        # 「读不了」≠「今天没有」：表未应用/库异常必须报错，不能静默当成 0 只。
+        raise OffboardSourceError(
+            "主板启动点存档不可读（mainboard_launch_hit）—— 先跑一轮扫描器应用 m033，"
+            "或检查库是否被锁；想看终端最近一轮可加 `--source panel`。"
+        )
+    if not hits:
+        # 当天确实没有进入过启动点的票：**不是错误**（main 侧 exit 0 + 说明）。
+        from scanner.ai_digest.panel import PanelSnapshot
+
+        return {
+            "date": day,
+            "rows": [],
+            "source": "mbl",
+            "time": "",
+            "panel": PanelSnapshot(date=day, time="", regions=()),
+            "regions": [],
+        }
+    rows: list[dict[str, Any]] = []
+    for h in hits:
+        first_pct = h.get("first_percent")
+        last_pct = h.get("last_percent")
+        upgraded = str(h.get("last_stage") or "") and h.get("last_stage") != h.get("first_stage")
+        rows.append(
+            {
+                "symbol": h["symbol"],
+                "name": h["name"],
+                "进入": h.get("round_time") or "—",
+                "形态": f"[{h.get('form') or '?'}]",
+                "阶段": (f"{h.get('first_stage')}→{h.get('last_stage')}" if upgraded else str(h.get("first_stage") or "—")),
+                "首进涨幅": _fmt_pct(first_pct),
+                "最新涨幅": _fmt_pct(last_pct),
+                "主力净额": _fmt_money_bare(h.get("main_net")),
+                "画像": h.get("profile") or "",
+            }
+        )
+    rows.sort(key=lambda r: (str(r["进入"]), str(r["symbol"])))
+    limit = getattr(args, "limit", None)
+    if limit and limit > 0:
+        rows = rows[:limit]
+
+    from scanner.ai_digest.panel import PanelRegion, PanelSnapshot
+
+    last_seen = max((str(h.get("last_seen") or "") for h in hits), default="")
+    snap = PanelSnapshot(
+        date=day,
+        time=last_seen.split(" ")[-1] if last_seen else "",
+        regions=(
+            PanelRegion(
+                title=f"主板连扳启动点 · 今日累计（{len(hits)} 只）",
+                columns=_MBL_COLS,
+                rows=tuple(rows),
+                note=mbl_note(),
+            ),
+        ),
+    )
+    return {
+        "date": day,
+        "rows": rows,
+        "source": "mbl",
+        "time": snap.time,
+        "panel": snap,
+        "regions": [(reg.title, reg.rows) for reg in snap.regions],
+    }
+
+
+def _fmt_pct(v: Any) -> str:
+    """涨幅 → `+4.98%` / `—`（缺值不写 0.00%，避免把「没记到」读成「平盘」）。"""
+    return f"{float(v):+.2f}%" if isinstance(v, (int, float)) else "—"
+
+
 def _resolve_rows(args: argparse.Namespace) -> dict[str, Any]:
     """→ {"date", "rows", "source", "time", "market", "regions"}。读库失败/无数据抛 `OffboardSourceError`。
 
@@ -196,6 +286,10 @@ def _resolve_rows(args: argparse.Namespace) -> dict[str, Any]:
         }
 
     conn = connect_readonly(resolve_db_path())
+    if args.source == "mbl":
+        info = _resolve_mbl(conn, args)
+        conn.close()
+        return info
     if args.source in ("cs-terminal", "cs-pick"):
         from scanner.ai_digest.cs_source import build_cs_pick_panel, build_cs_terminal_panel
 
@@ -229,6 +323,7 @@ def _resolve_rows(args: argparse.Namespace) -> dict[str, Any]:
 #: 必须与 `agent.build_research_prompt` 的 `_cs_origins` 白名单逐字一致，否则会被
 #: 静默改写成「终端面板最近一次打印的原文」—— cs-terminal 曾踩过（2026-12-08）。
 _RESEARCH_ORIGIN = {
+    "mbl": "主板连扳启动点 · 今日累计（存档）",
     "cs-terminal": "横截面终端持续组投影",
     "cs-pick": "横截面今日优选回放",
     "panel": "终端面板原文",
@@ -244,6 +339,22 @@ _RESEARCH_ORIGIN = {
 
 def _research_origin(source: str) -> str:
     return _RESEARCH_ORIGIN.get(source, "终端面板原文")
+
+
+#: 非默认池子的口径追加句（只有 `build_research_prompt` 一处拼装 ⇒ 巡检基准同源）。
+_EXTRA_HEAD: dict[str, tuple[str, ...]] = {
+    "mbl": (
+        "本批候选是**主板连扳启动点**（000/001/002/003/600/601/603/605）的**今日累计**："
+        "凡是盘中进入过启动结构的票都在列，不是最近一轮、也不是涨幅榜。",
+        "「进入」= 首次命中的时刻；「阶段」可能写 `待启动→已启动`（进场后走到了拉升）。",
+        "「画像」「主力净额」「首进涨幅」是**进入那一刻的冻结值**，要看当下请自己调工具查实时。",
+        "工具里的「市场概览」指数是创业板指 —— 本批候选是主板，只能当参考环境。",
+    ),
+}
+
+
+def _extra_head(source: str) -> tuple[str, ...]:
+    return _EXTRA_HEAD.get(source, ())
 
 
 def _prepare_research_inputs(
@@ -284,6 +395,7 @@ def _prepare_research_inputs(
         panel=panel,
         brief=args.brief,
         features=feats,
+        extra_head=_extra_head(info["source"]),
     )
     return panel, rows, feats, prompt
 
@@ -291,6 +403,7 @@ def _prepare_research_inputs(
 __all__ = [
     "DEMO_MARKET",
     "DEMO_ROWS",
+    "_resolve_mbl",
     "_prepare_research_inputs",
     "_research_origin",
     "_resolve_offboard",

@@ -373,14 +373,15 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     p.add_argument(
         "--source",
-        choices=("auto", "panel", "print", "view", "log", "cs-terminal", "cs-pick"),
+        choices=("auto", "panel", "print", "view", "log", "cs-terminal", "cs-pick", "mbl"),
         default="auto",
         help="auto/panel=终端面板原文（股票池.md：v1 池选 + 沪深飙升三段，保留全部列与各区口径）；"
         "print=终端最后一次打印的榜外行；view=桌面版 view_snapshot；log=launch_log 整日过门账；"
         "cs-terminal=进过终端持续组 ∧ 进过顶部分位的跨轮投影（终端展示规则逐轮筛）；"
         "cs-pick=终端今日优选回放（当轮 p95+ ∪ 粘性3轮，准入/排序/截断全走 select_pick 单源，"
-        "默认 10 只；终端只展示 5 只）。"
-        "两者均只读 v_cs_intraday·无次日标签·显式指定才出；面板源 ≡ 区仍剔除（2026-11-24 决策）",
+        "默认 10 只；终端只展示 5 只）；"
+        "mbl=主板连扳启动点**今日累计**（读 mainboard_launch_hit 存档，不是面板最近一轮）。"
+        "cs-* 均只读 v_cs_intraday·无次日标签·显式指定才出；面板源 ≡ 区仍剔除（2026-11-24 决策）",
     )
     p.add_argument("--date", help="信号日 YYYY-MM-DD（仅 log 源；默认取最新）")
     p.add_argument(
@@ -412,6 +413,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.symbols is not None or args.clipboard or args.symbols_file:
         return _run_symbols(args)
 
+    # `--source mbl` 的素材是启动点存档行，analyze/transcribe 的素材模板（B 段字段）读不进去，
+    # 硬跑只会得到一份全空的分析 —— 与 `--symbols` 同款显式拒绝（exit 3）。
+    if args.source == "mbl" and args.mode != "research":
+        print("[!] --source mbl 只支持 --mode research（analyze/transcribe 的数据源是榜外异动段）。")
+        return 3
+
     t0 = time.monotonic()
     try:
         info = _resolve_rows(args)
@@ -419,6 +426,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[!] {e}")
         return 4
     t_resolve = time.monotonic()
+
+    # `--source mbl` 空候选 = 今日没有进入过启动点的票：**不调模型**（没有输入就没有分析）。
+    # 这不是错误（面板式输入的「最近一轮」见 `--source panel`），故 exit 0 + 结构化输出。
+    if info["source"] == "mbl" and not info["rows"]:
+        if args.json:
+            _emit({"ok": True, "mode": args.mode, "source": "mbl", "candidates": 0,
+                   "text": "", "note": "今日无主板连扳启动点记录（扫描器没跑 / 当日无启动点 / 存档关闭）"})
+        else:
+            print(f"[i] {info['date']} 没有主板连扳启动点记录（今日累计为空）。")
+            print("    可能原因：扫描器没跑（本区只在交易时段每轮落库）、当日无启动点、或 RTS_MB_PERSIST=0。")
+            print("    想看终端最近一轮（面板原文）可加 `--source panel`。")
+        return 0
 
     # 硬时效闸（研究模式、非 --materials/--demo）：行情已变就别再给「现在」的判断。
     # log 整日账没有时刻（time=""）⇒ 不参与，避免把刻意的历史回放挡掉。
@@ -452,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
     mats = merge_materials(_parts)
     # 面板源的「共 N 只 / 本次 M 只」必须与**模型实际收到的**一致（`--limit` 按每区截断）。
     # 不能用 `build_materials` 的 `mats.symbols` —— 那是 B 段素材口径，面板行喂不进它。
-    if info["source"] in ("panel", "cs-terminal", "cs-pick") and info.get("panel") is not None:
+    if info["source"] in ("panel", "cs-terminal", "cs-pick", "mbl") and info.get("panel") is not None:
         _panel = info["panel"]
         _lim2 = args.limit if args.limit and args.limit > 0 else None
         total = _panel.total
@@ -475,6 +494,8 @@ def main(argv: list[str] | None = None) -> int:
         "cs-terminal": f"横截面终端持续组∩顶部分位 {info['date']} {info['time']}"
         f"（v_cs_intraday · 最近 {args.rounds} 轮 · 终端展示规则逐轮筛 · 无次日标签）"
         f"{_freshness(info.get('time') or '', info['date'])}",
+        "mbl": f"mainboard_launch_hit {info['date']}（今日累计 · 首次进入 {info.get('time') or '—'}）"
+        f"（只读存档 · 冻结列=进入时事实）{_freshness(info.get('time') or '', info['date'])}",
         "cs-pick": f"横截面今日优选回放 {info['date']} {info['time']}"
         f"（v_cs_intraday · 当轮 p95+ ∪ 粘性3轮 · 复用 select_pick 准入/排序/截断 · 无次日标签）"
         f"{_freshness(info.get('time') or '', info['date'])}",
@@ -487,6 +508,7 @@ def main(argv: list[str] | None = None) -> int:
     _research_title = {
         "panel": "终端面板 · AI 调研（v1 池选 + 沪深飙升）",
         "cs-terminal": f"横截面终端持续组∩顶部分位 · AI 调研（最近{args.rounds}轮·终端展示规则）",
+        "mbl": "主板连扳启动点 · AI 调研（今日累计 · 读存档）",
         "cs-pick": "横截面今日优选回放 · AI 调研（复用 select_pick）",
     }.get(info["source"], "自选清单 · AI 调研")
     report_title = {
@@ -497,7 +519,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.materials:
         print(f"模式 {args.mode} · 数据源 {source_desc} · 共 {total} 行 · 本次 {shown} 只")
-        if info["source"] in ("panel", "cs-terminal", "cs-pick") and args.mode == "research":
+        if info["source"] in ("panel", "cs-terminal", "cs-pick", "mbl") and args.mode == "research":
             # 面板/横截面源下 `build_materials` 那套 B 段素材字段（tier/percent/vol_ratio…）是空的 ——
             # 面板列名与 B 段列名不是一套。这里直接打**模型真正会收到的提示词**，
             # 那才是「素材」在 research 模式下的含义。
@@ -785,6 +807,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     f"\n横截面{_kind}（模型输入，共 {total} 行）："
                     f"v_cs_intraday · {info['date']} {info['time']} · 无次日标签"
+                )
+            elif info["source"] == "mbl":
+                print(
+                    f"\n主板启动点存档（模型输入，共 {total} 行）：mainboard_launch_hit "
+                    f"· {info['date']} · 今日累计（冻结列 = 进入那一刻的事实）"
                 )
             else:
                 print(f"\n面板原文（模型输入，共 {total} 行）：logs/panel_md/股票池.md")

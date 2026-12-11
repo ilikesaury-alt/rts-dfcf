@@ -1,0 +1,252 @@
+"""`--source mbl`：主板连扳启动点**今日累计** → AI 调研输入（2026-12-12）。
+
+三件事：
+① 数据源是**存档表**（m033），不是面板 —— 面板每轮整份覆盖，只有最近一轮；
+② 冻结语义要传达到模型（`画像`/`主力`/`首进涨幅` = 进入那一刻的事实）；
+③ 空候选**不调模型**（没有输入就没有分析），且如实说明可能原因。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+
+import pytest
+
+import scanner.ai_digest.__main__ as cli
+import scanner.ai_digest.agent as agent_mod
+import scanner.ai_digest.features as feats_mod
+import scanner.ai_digest.sources as sources
+from scanner.ai_digest.source import OffboardSourceError
+from scanner.db.migrations import run_migrations
+
+
+def _db() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE appearances (symbol TEXT, name TEXT, date TEXT)")
+    conn.execute("CREATE TABLE market_extra_cache (symbol TEXT, data_type TEXT, date TEXT, payload_json TEXT)")
+    conn.execute("CREATE TABLE recommendations (symbol TEXT, date TEXT)")
+    conn.execute("CREATE TABLE daily_kline (symbol TEXT, date TEXT, close REAL)")
+    run_migrations(conn, verbose=False)
+    conn.commit()
+    return conn
+
+
+def _insert(conn, symbol="SH600410", name="华胜天成", first_stage="待启动", last_stage="已启动"):
+    conn.execute(
+        "INSERT INTO mainboard_launch_hit(date, symbol, name, round_time, first_stage, first_percent,"
+        " price, form, form_note, profile, main_net, last_stage, last_percent, last_price,"
+        " last_main_net, last_seen, updated_at)"
+        " VALUES('2026-12-11',?,'华胜天成','10:00:00',?,4.98,13.88,'C','低点破位后收回',"
+        "'洗盘后企稳·11-24 -8.50% → 11-25 -1.20%企稳·主力+5.37亿',5.37e8,?,9.98,14.9,"
+        "6.1e8,'2026-12-11 13:48:33','x')",
+        (symbol, first_stage, last_stage),
+    )
+    conn.commit()
+
+
+def _file_db(tmp_path):
+    """文件库（生产每次新开只读连接；`:memory:` 会在 close 后丢数据）。
+
+    ⚠ `get_conn` 只建连接、**不**跑迁移（那是 `init_db`）⇒ 这里显式跑一次，
+    与 `tests/test_mainboard_launch_watch.py` 的 db fixture 同款。
+    """
+    path = tmp_path / "scanner.db"
+    conn = sqlite3.connect(str(path))
+    # 迁移清单会 ALTER 这几张既有表（m001/m002…）⇒ 先按最小 schema 建好
+    conn.execute("CREATE TABLE appearances (symbol TEXT, name TEXT, date TEXT)")
+    conn.execute("CREATE TABLE market_extra_cache (symbol TEXT, data_type TEXT, date TEXT, payload_json TEXT)")
+    conn.execute("CREATE TABLE recommendations (symbol TEXT, date TEXT)")
+    conn.execute("CREATE TABLE daily_kline (symbol TEXT, date TEXT, close REAL)")
+    run_migrations(conn, verbose=False)
+    conn.commit()
+    conn.close()
+    return path
+
+
+def _args(**kw):
+    base = {
+        "source": "mbl",
+        "date": "2026-12-11",
+        "limit": None,
+        "brief": False,
+        "prefetch_features": False,
+        "mode": "research",
+        "max_rounds": 8,
+        "max_calls": 30,
+        "max_seconds": 240.0,
+        "max_age_min": 0.0,
+        "json": True,
+        "materials": False,
+        "demo": False,
+        "no_archive": True,
+        "summarize_always": False,
+        "rounds": 5,
+    }
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+class TestResolve:
+    def test_empty_day_is_not_an_error(self) -> None:
+        """当天确实没有记录 ⇒ rows 空、不抛（「今天没启动点」是正常结果）。"""
+        conn = _db()
+        try:
+            info = sources._resolve_mbl(conn, _args())
+        finally:
+            conn.close()
+        assert info["source"] == "mbl" and info["rows"] == []
+        assert info["panel"].regions == ()
+
+    def test_unreadable_store_raises_instead_of_reporting_zero(self) -> None:
+        """表未应用/库异常 ⇒ 报错，**不许**当成「今天没有启动点」（本项目的经典坑）。"""
+        conn = sqlite3.connect(":memory:")  # 干净库：没有 mainboard_launch_hit
+        try:
+            with pytest.raises(OffboardSourceError, match="存档不可读"):
+                sources._resolve_mbl(conn, _args())
+        finally:
+            conn.close()
+
+    def test_rows_carry_frozen_and_latest_values(self) -> None:
+        conn = _db()
+        _insert(conn)
+        try:
+            info = sources._resolve_mbl(conn, _args())
+        finally:
+            conn.close()
+        row = info["rows"][0]
+        assert info["source"] == "mbl"
+        # 首进与最新分开两列：本层是今日累计，单看任一列都会读错
+        assert row["首进涨幅"] == "+4.98%"
+        assert row["最新涨幅"] == "+9.98%"
+        assert row["阶段"] == "待启动→已启动", "升级轨迹要能看出来"
+        assert row["形态"] == "[C 深度调整]"
+        assert row["主力净额"] == "+5.37亿", "列名已说「主力净额」，值不带前缀"
+        assert row["进入"] == "10:00:00"
+        assert "洗盘后企稳" in row["画像"]
+        reg = info["panel"].regions[0]
+        assert "今日累计" in reg.title
+        assert "洗盘后企稳" in reg.note, "区内口径原文要随行（不是重写的摘要）"
+
+    def test_limit_truncates(self) -> None:
+        conn = _db()
+        _insert(conn, symbol="SH600410")
+        _insert(conn, symbol="SZ000158", name="常山北明")
+        try:
+            info = sources._resolve_mbl(conn, _args(limit=1))
+        finally:
+            conn.close()
+        assert len(info["rows"]) == 1
+
+
+class TestPrompt:
+    @staticmethod
+    def _prompt(monkeypatch, conn, **kw) -> str:
+        monkeypatch.setattr(feats_mod, "build_features", lambda *a, **k: {})
+        info = sources._resolve_mbl(conn, _args(**kw))
+        _panel, _rows, _feats, prompt = sources._prepare_research_inputs(conn, info, _args(**kw))
+        return prompt
+
+    def test_prompt_states_universe_and_frozen_semantics(self, monkeypatch) -> None:
+        conn = _db()
+        _insert(conn)
+        try:
+            prompt = self._prompt(monkeypatch, conn)
+        finally:
+            conn.close()
+        # 主板池子 + 今日累计 + 冻结值三条都必须在**模型实际收到的提示词**里
+        for token in ("主板连扳启动点", "今日累计", "冻结值", "创业板指", "待启动→已启动"):
+            assert token in prompt, token
+        # 存档 ≠ 面板原文：措辞必须如实（否则模型按「实时面板」理解冻结值）
+        for token in ("存档", "不是面板最近一轮", "本区口径（存档"):
+            assert token in prompt, token
+        assert "终端面板最近一次打印的原文" not in prompt
+        assert "主力主力" not in prompt, "列名与值的前缀不得重复"
+        # 行内容按列渲染（进入/形态/阶段/首进涨幅/最新涨幅/主力/画像）
+        for token in ("SH600410", "华胜天成", "[C 深度调整]", "+4.98%", "+9.98%", "洗盘后企稳"):
+            assert token in prompt, token
+
+    def test_default_sources_do_not_get_mbl_head(self) -> None:
+        """`extra_head` 默认空 ⇒ 其余源的提示词逐字不变（不污染既有口径）。"""
+        assert sources._extra_head("panel") == ()
+        assert sources._extra_head("cs-pick") == ()
+        assert sources._extra_head("mbl")
+
+
+class TestCLI:
+    @staticmethod
+    def _wire(monkeypatch, db_path) -> None:
+        """把两个模块的 `connect_readonly`/`resolve_db_path` 都指到同一个**文件库**。
+
+        ⚠ 必须 patch `sources` 模块的属性：`_resolve_rows` 用的是它自己那份引用
+        （patch `cli.connect_readonly` 对它无效 —— 早版测试就踩了这个）。
+        """
+
+        def _open(_path):
+            return sqlite3.connect(str(db_path))
+
+        for mod in (cli, sources):
+            monkeypatch.setattr(mod, "connect_readonly", _open)
+            monkeypatch.setattr(mod, "resolve_db_path", lambda: str(db_path))
+
+    def test_empty_candidates_do_not_call_the_model(self, monkeypatch, capsys, tmp_path) -> None:
+        db_path = _file_db(tmp_path)
+        called: list[int] = []
+
+        def _boom(*a, **k):  # pragma: no cover - 调用了就是错
+            called.append(1)
+            raise AssertionError("无候选时不得调用模型")
+
+        monkeypatch.setattr(cli, "_load_env", lambda: None)
+        monkeypatch.setattr(agent_mod, "chat", _boom)
+        self._wire(monkeypatch, db_path)
+        assert cli.main(["--source", "mbl", "--date", "2026-12-11", "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["candidates"] == 0 and payload["source"] == "mbl"
+        assert "今日无主板连扳启动点" in payload["note"]
+        assert called == []
+
+    def test_json_output_carries_source_and_rows(self, monkeypatch, capsys, tmp_path) -> None:
+        db_path = _file_db(tmp_path)
+        conn = sqlite3.connect(str(db_path))
+        _insert(conn)
+        conn.close()
+
+        seen: dict = {}
+
+        def fake_chat(cfg, messages, tools=None, timeout=None):
+            seen["user"] = next(m for m in messages if m["role"] == "user")["content"]
+            return {"content": "再等等\nSH600410 华胜天成：结构成立但已拉升。", "tool_calls": []}
+
+        monkeypatch.setattr(cli, "_load_env", lambda: None)
+        monkeypatch.setenv("MAGPIE_BASE_URL", "https://magpie.test/v1")
+        monkeypatch.setenv("MAGPIE_API_KEY", "k-test")
+        monkeypatch.setenv("MAGPIE_MODEL", "m-test")
+        monkeypatch.setattr(agent_mod, "chat", fake_chat)
+        # 本地特征预取会联网补取（主板票不在榜外 K 线池里）⇒ 测试里置空即可：
+        # 提示词/巡检基准仍走真实的 `_prepare_research_inputs` 单源。
+        monkeypatch.setattr(feats_mod, "build_features", lambda *a, **k: {})
+        self._wire(monkeypatch, db_path)
+        assert cli.main(["--source", "mbl", "--date", "2026-12-11", "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["source"] == "mbl" and payload["ok"] is True
+        assert payload["decisions"][0]["symbol"] == "SH600410"
+        assert "主板连扳启动点" in seen["user"], "模型必须看到池子口径"
+
+
+def test_mbl_source_origin_is_known_to_agent() -> None:
+    """`sources._RESEARCH_ORIGIN["mbl"]` 必须命中 `agent._ORIGIN_LABELS`。
+
+    不在表里就会被静默改写成「终端面板最近一次打印的原文」—— 存档被当成实时面板，
+    而它的数字可能是几小时前的（cs-terminal 2026-12-08 踩过同款）。
+    """
+    origin = sources._research_origin("mbl")
+    assert origin in agent_mod._ORIGIN_LABELS, origin
+
+
+def test_mbl_source_rejects_non_research_modes(monkeypatch, capsys) -> None:
+    """analyze/transcribe 的素材模板是 B 段字段 ⇒ 显式拒绝，不硬跑出一份空分析。"""
+    monkeypatch.setattr(cli, "_load_env", lambda: None)
+    assert cli.main(["--source", "mbl", "--mode", "analyze"]) == 3
+    assert "--source mbl 只支持 --mode research" in capsys.readouterr().out

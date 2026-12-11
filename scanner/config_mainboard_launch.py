@@ -31,6 +31,13 @@ MBL_TOP_N = 5
 MBL_KLINE_DAYS = 30        # 需覆盖 MA20 与近 10 日高点（初版 14 不够）
 MBL_FORM_ZT_PCT = 9.8      # 「涨停」判定阈值（主板 10%；实证报告 §八.1：雪球 pct≥ 9.8）
 MBL_KLINE_WORKERS = 6      # 首轮 K 线并发上限（与 market_extra 同量级）；缓存命中后零请求
+
+# ── 观察存档（m033）──
+# 为什么需要落库（2026-12-12）：面板每轮整份覆盖 ⇒「今日进入过启动点」的票收盘后
+# 不可得；AI 分析（`python -m scanner.ai_digest --source mbl`）要的正是**今日累计**。
+# 边界不变：只服务观察（AI 读 + 离线回看），不进 recommendations / 飞书 / 排序 / 过门。
+MBL_PERSIST = os.environ.get("RTS_MB_PERSIST", "1") != "0"  # 观察存档开关（0=不写库）
+MBL_KEEP_DAYS = 60        # 存档按天保留最近 N 天（与 CS_KEEP_DAYS 同款淘汰语义）
 MBL_FORM_HIGH_DIST = -12.0  # 距 10 日收盘高点 ≤ 此值 ⇒ 「深度调整后启动」
 MBL_FORM_MA20 = -8.0        # 收盘价相对 MA20 ≤ 此值 ⇒ 「均线下方蓄势」
 MBL_FORM_PULLBACK_DIST = -5.0  # 距 10 日高点 ≤ 此值 ⇒ 「高位回调后启动」
@@ -77,6 +84,8 @@ __all__ = [
     "MBL_KLINE_DAYS",
     "MBL_FORM_ZT_PCT",
     "MBL_KLINE_WORKERS",
+    "MBL_PERSIST",
+    "MBL_KEEP_DAYS",
     "MBL_FORM_HIGH_DIST",
     "MBL_FORM_MA20",
     "MBL_FORM_PULLBACK_DIST",

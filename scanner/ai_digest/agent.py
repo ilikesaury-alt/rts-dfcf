@@ -253,6 +253,19 @@ def _candidate_lines(candidates: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+#: 候选源文案 → `(head 里的来源措辞, 区内口径标签)`。
+#: ⚠ 键必须与 `sources._RESEARCH_ORIGIN` 的值**逐字一致**（守卫
+#: `test_mbl_source_origin_is_known_to_agent`），否则会被静默改写成「面板原文」——
+#: 存档与投影都会被误说成「终端最近一次打印」。
+_ORIGIN_LABELS: dict[str, tuple[str, str]] = {
+    "横截面终端持续组投影": ("横截面终端持续组投影", "本区口径（投影快照）"),
+    "横截面今日优选回放": ("横截面今日优选回放", "本区口径（投影快照）"),
+    "主板连扳启动点 · 今日累计（存档）": (
+        "主板连扳启动点存档（今日累计 · 不是面板最近一轮）",
+        "本区口径（存档 · 冻结列=进入时事实）",
+    ),
+}
+
 #: 面板区域渲染时**不进提示词**的列（`#` 是行号、`代码`/`名称` 单独渲染）。
 _SKIP_COLS = {"#", "代码", "名称"}
 
@@ -286,6 +299,7 @@ def build_research_prompt(
     panel: PanelSnapshot | None = None,
     brief: bool = False,
     features: dict[str, Any] | None = None,
+    extra_head: tuple[str, ...] = (),
 ) -> str:
     """构造 research 的 user 提示词（**纯函数**）。
 
@@ -296,6 +310,9 @@ def build_research_prompt(
     `panel` 有值时按**区**渲染（v1 池选 / 沪深飙升各段），并保留每区自己的口径原文；
     没有面板（自选清单模式）就退回扁平候选行。
 
+    `extra_head`：调用方要追加在提示词最前面的**池子口径**句子（如「本批是主板今日累计」）。
+    必须由**这里**拼（单一构造点）：CLI 另拼一份就会与巡检基准漂移。默认空 ⇒ 行为逐字不变。
+
     `features`：`features.build_features` 算好的本地特征（`{symbol: SymbolFeatures}`）。
     有值时在面板后面追加一段**结论化**的本地数据（5日/10日累计、距20日高点、量能、
     最近公告），并明确告诉模型「这些不用再调工具取」—— 实测省掉 `get_kline` /
@@ -303,16 +320,12 @@ def build_research_prompt(
     是 3414 字符且模型基本只用来判断「位置/放量」，压成两个百分比即可。
     """
     if panel is not None and panel.regions:
-        # 横截面快照不是面板原文（它是 v_cs_intraday 的投影，无次日标签）——
-        # 措辞必须如实，否则模型会以为这批行来自股票池.md，进而相信不存在的列语义。
-        _cs_origins = (
-            "横截面终端持续组投影", "横截面今日优选回放",
+        # 措辞必须如实：横截面是 v_cs_intraday 投影、主板启动点是**存档**，都不是
+        # 股票池.md 原文。写错会让模型去相信不存在的列语义/时效（「面板最近一次打印」
+        # 意味着实时，而存档可能差几分钟到几小时）。
+        _origin, _note_label = _ORIGIN_LABELS.get(
+            origin, ("终端面板最近一次打印的原文", "本区口径（面板原文）")
         )
-        _is_cs = origin in _cs_origins
-        _origin = origin if _is_cs else "终端面板最近一次打印的原文"
-        # 横截面区是 v_cs_intraday 投影，不是股票池.md 面板原文 —— 标签如实写，
-        # 否则模型同时看到「终端面板原文」head 和「只读 v_cs_intraday」note 会矛盾。
-        _note_label = "本区口径（投影快照）" if _is_cs else "本区口径（面板原文）"
         head = [
             f"以下是{_origin}（{panel.date} {panel.time}），共 "
             f"{panel.total} 只，分 {len(panel.regions)} 个区。",
@@ -337,6 +350,9 @@ def build_research_prompt(
             "请自己调用工具查真实市场数据（K线/报价/资金流/概念板块/板块涨幅分布/市场概览/飙升榜/系统出现史），",
             "然后给出排序、入选依据、风险与整体判断。",
         ]
+    if extra_head:
+        # 池子口径放在**最前**：它决定模型怎么读后面每一列（如「主板票，别套创业板口径」）。
+        lines = [*extra_head, "", *lines]
     if features:
         order: list[str] = []
         if panel is not None and panel.regions:

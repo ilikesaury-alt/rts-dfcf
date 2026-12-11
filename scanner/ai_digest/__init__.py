@@ -24,6 +24,7 @@
     python -m scanner.ai_digest                   # 默认 research：终端面板 → 行动分组
     python -m scanner.ai_digest --brief           # 一屏
     python -m scanner.ai_digest --materials       # 只打模型实际收到的提示词（零出网）
+    python -m scanner.ai_digest --source mbl      # 主板连扳启动点**今日累计**（读 m033 存档）
     python -m scanner.ai_digest --mode analyze    # B 段按历史基准率算账
     python -m scanner.ai_digest --mode transcribe # B 段纯转述（过全部红线）
     python -m scanner.ai_digest --demo            # 内置样例（零库零网）

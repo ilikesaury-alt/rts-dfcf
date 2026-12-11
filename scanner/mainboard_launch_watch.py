@@ -20,6 +20,11 @@ docs/research/mbl-launch-startup-2026-12.md）。本版改为两层：
 本模块只维护进程内状态，和 `crosssection` 同款：
   `observe()` 写入，`format_terminal_block()` / `snapshot_payload()` 读取。
 
+存档（m033，2026-12-12）：
+  · `observe()` 把当轮命中写进 `mainboard_launch_hit`（首写冻结 + `last_*` 覆盖），
+    供 AI 分析（`--source mbl` = **今日累计**）与离线回看；`RTS_MB_PERSIST=0` 关闭。
+  · 边界不变：只服务观察，不写 recommendations / 不进飞书 / 不参与排序过门。
+
 展示口径（改前必读）：
   · 状态存**全量**命中，`MBL_TOP_N` 只在出口截断 —— 否则块头的「命中 N 只」
     与形态分布会被展示上限污染（命中 6 只打「命中 5 只」）；
@@ -46,8 +51,10 @@ from scanner.config import (
     MBL_FORM_ZT_LOOKBACK,
     MBL_FORM_ZT_PCT,
     MBL_HOLD_RATIO,
+    MBL_KEEP_DAYS,
     MBL_KLINE_DAYS,
     MBL_KLINE_WORKERS,
+    MBL_PERSIST,
     MBL_SHAKEOUT_MAX_PCT,
     MBL_STAGE_PENDING,
     MBL_STAGE_STARTED,
@@ -384,12 +391,24 @@ def detect_rebound(hist: list[dict[str, Any]], quote: Mapping[str, Any]) -> dict
     }
 
 
-def _fmt_money(v: float | None) -> str:
+def _fmt_money_bare(v: float | None) -> str:
+    """金额（元）→ `+1.02亿` / `-753万` / `—`（**不带前缀**，供 AI 素材的列值）。
+
+    单位换算是**唯一实现**：终端画像（`_fmt_money`）与 AI 行（`--source mbl`）都从这里来，
+    否则两处各写一份「万/亿」会给出不同量级（本项目最忌讳的那种静默漂移）。
+    """
     if v is None:
-        return "资金—"
+        return "—"
     sign = "+" if v > 0 else "-"
     mag = abs(v)
-    return f"主力{sign}{mag / 1e8:.2f}亿" if mag >= 1e8 else f"主力{sign}{mag / 1e4:.0f}万"
+    return f"{sign}{mag / 1e8:.2f}亿" if mag >= 1e8 else f"{sign}{mag / 1e4:.0f}万"
+
+
+def _fmt_money(v: float | None) -> str:
+    """终端画像用：`主力+1.02亿` / `资金—`（列名已说「主力」，素材侧改用 `_fmt_money_bare`）。"""
+    if v is None:
+        return "资金—"
+    return f"主力{_fmt_money_bare(v)}"
 
 
 def _row_from(board: Mapping[str, Any], quote: Mapping[str, Any], evidence: Mapping[str, Any],
@@ -435,6 +454,101 @@ def _row_from(board: Mapping[str, Any], quote: Mapping[str, Any], evidence: Mapp
         "main_net": main_net,
         "rank_change": _num(board.get("rank_change")) or 0.0,
     }
+
+
+def _persist_hits(conn: Any, date: str, rows: list[dict[str, Any]], stamp: str) -> None:
+    """当轮命中行 → `mainboard_launch_hit`（观察存档，m033）。失败由调用方 fail-open。
+
+    ⚠ **首写冻结 + last_* 覆盖**（与 B 段 `offboard_launch_log` 同纪律）：
+    冻结列只在 INSERT 时写（`ON CONFLICT DO UPDATE` 只更新 last_*）—— 它记录的是
+    「当初以什么身份被推出」，不是当前值；拿冻结列当实时价会得出过期的判断。
+    """
+    stamp_full = f"{date} {stamp}"
+    conn.executemany(
+        "INSERT INTO mainboard_launch_hit("
+        "date, symbol, name, round_time, first_stage, first_percent, price,"
+        " form, form_note, profile, main_net,"
+        " last_stage, last_percent, last_price, last_main_net, last_seen, updated_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        " ON CONFLICT(date, symbol) DO UPDATE SET"
+        "  last_stage=excluded.last_stage, last_percent=excluded.last_percent,"
+        "  last_price=excluded.last_price, last_main_net=excluded.last_main_net,"
+        "  last_seen=excluded.last_seen, updated_at=excluded.updated_at",
+        [
+            (
+                date,
+                str(r.get("symbol") or ""),
+                str(r.get("name") or ""),
+                stamp,
+                str(r.get("stage") or ""),
+                _num(r.get("percent")),
+                _num(r.get("price")),
+                str(r.get("form_letter") or ""),
+                str(r.get("form_note") or ""),
+                str(r.get("profile") or ""),
+                _num(r.get("main_net")),
+                str(r.get("stage") or ""),
+                _num(r.get("percent")),
+                _num(r.get("price")),
+                _num(r.get("main_net")),
+                stamp_full,
+                stamp_full,
+            )
+            for r in rows
+            if r.get("symbol")
+        ],
+    )
+    # 按天淘汰：ISO 日期字典序 = 时间序（与 crosssection_store 同款语义）
+    conn.execute(
+        "DELETE FROM mainboard_launch_hit WHERE date NOT IN ("
+        "SELECT DISTINCT date FROM mainboard_launch_hit ORDER BY date DESC LIMIT ?)",
+        (MBL_KEEP_DAYS,),
+    )
+    conn.commit()
+
+
+def load_hits(conn: Any, date: str) -> list[dict[str, Any]] | None:
+    """当日**累计**进入过启动点的票（AI / 离线读侧，只读）。
+
+    返回 `None` = **读不了**（表未建 / 库异常），`[]` = 读了、当天没有记录 ——
+    两者必须分开：前者是「这层没在工作」（该报错），后者是「今天没有启动点」（正常结果）。
+    把前者当 `[]` 会把「没装上表」读成「今天没异动」，正是本项目反复踩的那类坑。
+
+    行内的形态名已用 `MBL_FORM_LABELS` 还原（单源，不另拼一份）。
+    """
+    try:
+        rows = conn.execute(
+            "SELECT symbol, name, round_time, first_stage, first_percent, price, form,"
+            " form_note, profile, main_net, last_stage, last_percent, last_price,"
+            " last_main_net, last_seen"
+            " FROM mainboard_launch_hit WHERE date=? ORDER BY round_time, symbol",
+            (date,),
+        ).fetchall()
+    except EXTERNAL_FAILURES as e:
+        logger.warning("主板启动点存档不可读（m033 未应用？）: %s: %s", type(e).__name__, e)
+        return None
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        out.append(
+            {
+                "symbol": r[0],
+                "name": r[1] or r[0],
+                "round_time": r[2] or "",
+                "first_stage": r[3] or "",
+                "first_percent": r[4],
+                "price": r[5],
+                "form": form_label(str(r[6] or "")),
+                "form_note": r[7] or "",
+                "profile": r[8] or "",
+                "main_net": r[9],
+                "last_stage": r[10] or "",
+                "last_percent": r[11],
+                "last_price": r[12],
+                "last_main_net": r[13],
+                "last_seen": r[14] or "",
+            }
+        )
+    return out
 
 
 def observe(conn: Any, adapter: Any, board_items: list[dict] | None) -> None:
@@ -505,8 +619,9 @@ def observe(conn: Any, adapter: Any, board_items: list[dict] | None) -> None:
 
     rows.sort(key=lambda r: (-(r["main_net"] or 0), -(r["rank_change"] or 0), r["symbol"]))
     forms.sort(key=lambda f: f["symbol"])
+    stamp = now.strftime("%H:%M:%S")
     _state.update({
-        "time": now.strftime("%H:%M:%S"),
+        "time": stamp,
         "rows": rows,
         "checked": checked,
         "missing": missing,
@@ -514,6 +629,13 @@ def observe(conn: Any, adapter: Any, board_items: list[dict] | None) -> None:
         "flow_missing": flow_missing,
         "forms": forms,
     })
+    if MBL_PERSIST and rows:
+        # 观察存档（m033）：面板每轮整份覆盖 ⇒ 不落库就永远拿不到「今日累计」。
+        # ⚠ 写库失败**不能**影响渲染（观察层绝不影响主循环）：只告警。
+        try:
+            _persist_hits(conn, today, rows, stamp)
+        except EXTERNAL_FAILURES as e:
+            logger.warning("主板启动点存档写入失败（不影响展示）: %s: %s", type(e).__name__, e)
 
 
 def note() -> str:
@@ -671,6 +793,7 @@ __all__ = [
     "detect_wash",
     "form_label",
     "format_terminal_block",
+    "load_hits",
     "note",
     "observe",
     "snapshot_payload",

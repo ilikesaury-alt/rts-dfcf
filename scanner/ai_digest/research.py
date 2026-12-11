@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -40,6 +41,8 @@ from typing import Any
 
 from scanner.config import now_beijing
 from scanner.utils import EXTERNAL_FAILURES
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["ResearchContext", "ToolSpec", "build_tools"]
 
@@ -662,6 +665,15 @@ def _tool_get_fund_flow(args: dict[str, Any], ctx: ResearchContext) -> str:
     all_syms = syms
     syms = syms[:_MAX_SYMBOLS_PER_CALL]
     trunc_note = _note_truncated(all_syms)
+    # ① 请求域注册（2026-12-12）：东财 f62 的取数域是**创业板全集 ∪ 注册码**，而本工具
+    #    是「按票查」。候选现可来自主板（`--source mbl` 主板连扳启动点）⇒ 不注册就永远
+    #    查不到，且输出只是一句「无资金流数据」（把「取数域没有它」读成「没有资金」）。
+    try:
+        from scanner.market_extra import register_fund_flow_codes
+
+        register_fund_flow_codes(syms)
+    except EXTERNAL_FAILURES as e:  # 注册失败只影响取数域广度，不拦查询
+        logger.warning("资金流请求域注册失败（不影响其余工具）: %s: %s", type(e).__name__, e)
 
     from scanner.config import now_beijing
 

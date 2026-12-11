@@ -441,3 +441,114 @@ def test_zt_threshold_is_single_sourced(monkeypatch):
     monkeypatch.setattr(mb, "MBL_FORM_ZT_PCT", 9.5)
     assert mb.classify_form(hist)[0] == "A", "阈值调到 9.5 后两根都算涨停"
     assert MBL_FORM_ZT_PCT == 9.8, "生产值仍是 9.8（实证报告 §八.1）"
+
+
+# ── 观察存档（m033：今日累计）──────────────────────────────────────────────
+
+
+def _hits(db, date="2026-11-26"):
+    return db.execute(
+        "SELECT symbol, round_time, first_stage, first_percent, form, profile, main_net,"
+        " last_stage, last_percent, last_seen FROM mainboard_launch_hit"
+        " WHERE date=? ORDER BY symbol",
+        (date,),
+    ).fetchall()
+
+
+def test_hit_is_persisted_with_frozen_first_columns(db):
+    """首写冻结 + `last_*` 覆盖：AI 要能看出「进场时待启动 → 后来已启动」。
+
+    ⚠ 冻结列记录「当初以什么身份被推出」，拿它当实时价会得出过期判断。
+    """
+    _insert_flow(db, symbol="SZ002187", price=9.30, percent=4.0, main_net=1.2e8)
+    board = [{"symbol": "SZ002187", "name": "广博股份", "percent": 4.0, "current": 9.30}]
+    mb.observe(db, _Adapter(_wash_bars()), board)  # 10:00，+4% ⇒ 待启动
+
+    rows = _hits(db)
+    assert len(rows) == 1
+    sym, t0, stage0, pct0, form, profile, net0, last_stage, last_pct, _seen = rows[0]
+    assert sym == "SZ002187" and t0 == "10:00:00"
+    assert stage0 == "待启动" and pct0 == 4.0
+    assert form == "C" and "洗盘后企稳" in profile and net0 == 1.2e8
+    assert (last_stage, last_pct) == ("待启动", 4.0)
+
+    # 同一只票下一轮涨到 6.5% ⇒ 已启动；冻结列不得被改写
+    db.execute("UPDATE market_extra_cache SET payload_json=?",
+               (json.dumps({"price": 9.9, "percent": 6.5, "main_net": 1.5e8, "name": "广博股份"},
+                           ensure_ascii=False),))
+    db.commit()
+    mb.observe(db, _Adapter(_wash_bars()),
+               [{"symbol": "SZ002187", "name": "广博股份", "percent": 6.5, "current": 9.9}])
+
+    rows = _hits(db)
+    assert len(rows) == 1, "一票一天一行（主键 date,symbol）"
+    sym, t0, stage0, pct0, _form, _profile, net0, last_stage, last_pct, seen = rows[0]
+    assert (stage0, pct0) == ("待启动", 4.0), "首写冻结：进场那一刻的事实不许被覆盖"
+    assert net0 == 1.2e8
+    assert (last_stage, last_pct) == ("已启动", 6.5), "last_* 覆盖：现状要能看出来"
+    assert seen.startswith("2026-11-26 10:00:00")
+
+
+def test_persist_can_be_disabled(db):
+    _insert_flow(db, symbol="SZ002187", price=9.30, percent=4.0, main_net=1.2e8)
+    board = [{"symbol": "SZ002187", "name": "广博股份", "percent": 4.0, "current": 9.30}]
+    try:
+        mb.MBL_PERSIST = False
+        mb.observe(db, _Adapter(_wash_bars()), board)
+    finally:
+        mb.MBL_PERSIST = True
+    assert _hits(db) == []
+    # 展示不受影响（开关只管存档）
+    assert len(mb._state["rows"]) == 1
+
+
+def test_persist_failure_does_not_break_display(db):
+    """写库失败只告警：观察层绝不影响主循环（本轮照常出结果）。"""
+    import sqlite3 as _sqlite3
+
+    class _BadWrite:
+        def __init__(self, real):
+            self._real = real
+
+        def execute(self, *a, **k):
+            return self._real.execute(*a, **k)
+
+        def executemany(self, *a, **k):
+            raise _sqlite3.OperationalError("disk I/O error")
+
+        def commit(self):
+            return self._real.commit()
+
+    _insert_flow(db, symbol="SZ002187", price=9.30, percent=4.0, main_net=1.2e8)
+    board = [{"symbol": "SZ002187", "name": "广博股份", "percent": 4.0, "current": 9.30}]
+    mb.observe(_BadWrite(db), _Adapter(_wash_bars()), board)
+    assert len(mb._state["rows"]) == 1
+    assert "主板连扳启动点" in mb.format_terminal_block()
+
+
+def test_load_hits_returns_labels_and_old_days_are_pruned(db):
+    """读侧把形态字母还原成标签（单源），并演示按天淘汰。"""
+    _insert_flow(db, symbol="SZ002187", price=9.30, percent=4.0, main_net=1.2e8)
+    board = [{"symbol": "SZ002187", "name": "广博股份", "percent": 4.0, "current": 9.30}]
+    mb.observe(db, _Adapter(_wash_bars()), board)
+
+    hits = mb.load_hits(db, "2026-11-26")
+    assert len(hits) == 1
+    assert hits[0]["form"] == "C 深度调整", "DB 存字母，读侧用 MBL_FORM_LABELS 单源还原"
+    assert hits[0]["last_stage"] == "待启动"
+
+    # 预置一条超保留期的老日期；下次落库应把超出 MBL_KEEP_DAYS 的天整日淘汰
+    from scanner.config import MBL_KEEP_DAYS
+
+    for i in range(MBL_KEEP_DAYS + 5):
+        day = f"2025-{1 + i // 28:02d}-{1 + i % 28:02d}"
+        db.execute(
+            "INSERT OR IGNORE INTO mainboard_launch_hit(date, symbol, round_time)"
+            " VALUES(?, '.', '09:30:00')",
+            (day,),
+        )
+    db.commit()
+    mb.observe(db, _Adapter(_wash_bars()), board)
+    days = [r[0] for r in db.execute("SELECT DISTINCT date FROM mainboard_launch_hit").fetchall()]
+    assert len(days) <= MBL_KEEP_DAYS
+    assert "2025-01-01" not in days

@@ -50,10 +50,13 @@ from scanner.utils import EXTERNAL_FAILURES
 from scanner.view.model import COLS_HOT, COLS_POOL
 
 __all__ = [
+    "MblBlock",
     "PanelRegion",
     "PanelSnapshot",
     "exclude_regions",
+    "load_mbl_md",
     "load_panel_md",
+    "parse_mbl_text",
     "parse_panel_text",
     "parse_panel_md",
 ]
@@ -435,6 +438,151 @@ def parse_panel_text(text: str) -> PanelSnapshot | None:
     if not regions:
         return None
     return PanelSnapshot(date=date, time=time, regions=tuple(regions), dropped=dropped)
+
+
+# ── 主板连扳启动点区（`◆` 区块，2026-12-12）─────────────────────────────────
+#
+# 为什么单独一套：这一区同样**不是** `view/render._table_row` 的表格，而是
+# `mainboard_launch_watch.format_terminal_block()` 手工拼的：
+#
+#     ◆ 主板连扳启动点 · 13:48:33 | 检查 19 只主板榜票 | 命中 2 只
+#       — 待启动（结构成立·今日未拉升）
+#         1. SZ000158 常山北明 13.88 +4.98% | [B 涨停后回调] 洗盘后企稳·…企稳·主力+5.37亿
+#       — 已启动（今日已拉升·确认）
+#         1. SH600410 华胜天成 20.10 +9.98% | [C 深度调整] 反包启动·强日…
+#       <note() 口径行>
+#       形态分布 A 间隔式×9 B 涨停后回调×1 …
+#
+# 列宽切格那套解不了 ⇒ 按行形态解析（与 `≡` 区同一思路）。
+#
+# ⚠ 面板**每轮整份覆盖**，故这里拿到的是**最近一轮**，不是全天累计。命中 0 时块里只有
+#   首行 + 形态分布，必须能区分「块在、命中 0」与「块根本不在」（后者=扫描器没跑或
+#   `RTS_MB_LAUNCH=0`）—— 前者是「今天没有启动点」，后者是「这层没在工作」。
+_MBL_REGION_RE = re.compile(r"^\s*◆\s*主板连扳启动点\s*(?:·\s*(?P<time>\d{2}:\d{2}:\d{2}))?\s*\|?(?P<head>.*)$")
+_MBL_STAGE_RE = re.compile(r"^\s*—\s*(?P<stage>待启动|已启动)")
+_MBL_ROW_RE = re.compile(
+    r"^\s*\d{1,3}\.\s+(?P<symbol>(?:SH|SZ|BJ)?\d{6})\s+(?P<name>\S+)\s+"
+    r"(?P<price>[\d.]+|—)\s+(?P<pct>[+-]?\d+(?:\.\d+)?%|—%)\s*\|\s*"
+    r"\[(?P<form>[^\]]*)\]\s*(?P<profile>.*)$"
+)
+_MBL_HITS_RE = re.compile(r"命中\s*(\d+)\s*只")
+_MBL_CHECKED_RE = re.compile(r"检查\s*(\d+)\s*只")
+
+#: 主板块的列（送进提示词的「本区列」，与 `_region_lines` 渲染逐项同序）。
+_MBL_COLS: tuple[str, ...] = ("价格", "涨幅", "阶段", "形态", "画像")
+
+
+@dataclass(frozen=True)
+class MblBlock:
+    """面板里 `◆ 主板连扳启动点` 一区的结构化产物（**最近一轮**）。"""
+
+    date: str
+    time: str
+    checked: int
+    """本轮检查过的主板榜票数（0 = 一只 K 线都没取到，本轮未判定）。"""
+
+    hits: int
+    """命中总数（可 > `len(rows)`：终端只展示前 `MBL_TOP_N` 只）。"""
+
+    rows: tuple[dict[str, Any], ...] = ()
+    header: str = ""
+    note: str = ""
+    form_histogram: str = ""
+
+    @property
+    def blind(self) -> bool:
+        """本轮一只都没判定（K 线全废）—— 与「命中 0 只」不是一回事。"""
+        return self.checked == 0
+
+    def snapshot(self) -> PanelSnapshot:
+        """→ `PanelSnapshot`（`research` 输入复用既有面板管线，不另写一套）。"""
+        regions = (
+            (
+                PanelRegion(
+                    title=f"主板连扳启动点 — 命中 {self.hits} 只",
+                    columns=_MBL_COLS,
+                    rows=self.rows,
+                    note=self.note,
+                ),
+            )
+            if self.rows
+            else ()
+        )
+        return PanelSnapshot(date=self.date, time=self.time, regions=regions)
+
+
+def parse_mbl_text(text: str) -> MblBlock | None:
+    """面板原文 → 主板连扳启动点区；没有该块 ⇒ None（调用方据此报「这层没在工作」）。"""
+    lines = text.splitlines()
+    date = ""
+    for line in lines:
+        m = _SNAPSHOT_HEAD_RE.match(line.strip())
+        if m:
+            date = m.group(1)
+            break
+
+    for i, line in enumerate(lines):
+        m = _MBL_REGION_RE.match(line)
+        if not m:
+            continue
+        header = (m.group("head") or "").strip()
+        time = (m.group("time") or "").strip()
+        hits_m = _MBL_HITS_RE.search(header)
+        checked_m = _MBL_CHECKED_RE.search(header)
+        rows: list[dict[str, Any]] = []
+        note = ""
+        hist = ""
+        stage = ""
+        for raw in lines[i + 1 :]:
+            if raw.strip().startswith("◆"):  # 下一区：停
+                break
+            st = _MBL_STAGE_RE.match(raw)
+            if st:
+                stage = st.group("stage")
+                continue
+            rm = _MBL_ROW_RE.match(raw)
+            if rm:
+                rows.append(
+                    {
+                        "symbol": rm.group("symbol"),
+                        "name": rm.group("name"),
+                        "价格": rm.group("price"),
+                        "涨幅": rm.group("pct"),
+                        "阶段": stage or "—",
+                        "形态": f"[{rm.group('form')}]",
+                        "画像": rm.group("profile").strip(),
+                    }
+                )
+                continue
+            s = raw.strip()
+            if s.startswith("形态分布 "):
+                hist = s
+            elif s.startswith("待启动 = "):  # note() 口径原文
+                note = s
+        return MblBlock(
+            date=date,
+            time=time,
+            # `检查 N 只` 只在正常判定轮出现；`⚠ K线全部取不到` 时 checked 记 0
+            checked=int(checked_m.group(1)) if checked_m else 0,
+            hits=int(hits_m.group(1)) if hits_m else 0,
+            rows=tuple(rows),
+            header=header,
+            note=note,
+            form_histogram=hist,
+        )
+    return None
+
+
+def load_mbl_md() -> tuple[MblBlock | None, str]:
+    """按项目单源取面板存档路径 → `(主板块, 路径文案)`（文件不存在 ⇒ `(None, path)`）。"""
+    from scanner.panel_md import panel_md_path
+
+    path = panel_md_path()
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except EXTERNAL_FAILURES:
+        return None, str(path)
+    return parse_mbl_text(text), str(path)
 
 
 def parse_panel_md(path: str | Path) -> PanelSnapshot | None:

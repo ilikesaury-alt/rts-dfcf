@@ -190,3 +190,24 @@ def test_close_settle_boundary() -> None:
     assert research_mod._local_snapshot_final(datetime.datetime(2026, 11, 11, 15, 5)) is False
     assert research_mod._local_snapshot_final(datetime.datetime(2026, 11, 11, 15, 6)) is True
     assert research_mod._local_snapshot_final(datetime.datetime(2026, 11, 11, 10, 30)) is False
+
+
+def test_requested_codes_are_registered_in_the_fetch_domain(
+    conn: sqlite3.Connection, freeze, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """主板票不在创业板 f62 取数域 ⇒ 查前必须先注册，否则永远「无资金流数据」。
+
+    2026-12-12：AI 现在能吃到主板候选（`--source mbl` 主板连扳启动点），而东财 f62 的
+    取数域是「创业板全集 ∪ 注册码」。不注册时工具不会报错，只会说这句话 —— 把
+    「取数域里没有它」读成「主力没动」，是最难发现的那类错。
+    """
+    import scanner.market_extra as me
+
+    registered: list[list[str]] = []
+    monkeypatch.setattr(me, "register_fund_flow_codes", lambda codes: registered.append(list(codes)))
+    monkeypatch.setattr(me, "fetch_fund_flow_rank", lambda **k: {})
+    freeze(datetime.datetime(2026, 11, 11, 16, 0))  # 收盘后 ⇒ 走联网分支
+
+    run_tool(_tool(), {"symbols": ["SH600410"]}, _ctx(conn))
+
+    assert registered and registered[0] == ["SH600410"], registered

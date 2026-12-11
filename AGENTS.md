@@ -155,6 +155,8 @@ python -m scanner.hot_watch --offline-demo   # 12 条内置样本逐条核对，
   剩 0.87x），衡量的是**晋级概率**不是次日涨幅 —— 命中样本约 61% 次日不晋级；
   **盘中口径未验证**（实证是收盘口径）。阈值单源 `config_mainboard_launch.py`；
   依据见 `docs/research/mbl-launch-startup-2026-12.md`。
+  **存档 m033**：`observe()` 把命中写 `mainboard_launch_hit`（**首写冻结** + `last_*` 覆盖，
+  `RTS_MB_PERSIST=0` 关），供 `ai_digest --source mbl`（今日累计）与离线回看；面板只有最近一轮。
 - **终端「一键复制」（按 c）**：本轮「v1 池选 + 沪深飙升三段」两区**完整原文**进剪贴板
   （`scanner/terminal_copy.py`；从 tee 面板文本按 `◆` 区标题切块，只去 ANSI；改区标题须同批改关键词）。
 
@@ -271,7 +273,7 @@ scanner/
   crosssection_view.py      # ≡ 段纯渲染/排序投影（画像/分节/列/两道展示闸，三出口共用）
   crosssection_store.py     # ≡ 段落库/次日标签/离线读（不持进程内状态）
   crosssection_daily.py     # ≡ 段日级组：「今日优选池」（每轮现算·准入不排名·不落库）
-  mainboard_launch_watch.py # 主板连扳启动点观察区（◆ 段；纯展示、不写库、不进飞书；形态标签7类+启动判据2条）
+  mainboard_launch_watch.py # 主板连扳启动点观察区（◆ 段；只写自己的 hit 存档 m033，不进飞书/主结论）
   announcement_cache.py     # 公告缓存单源（m025）：读侧无前视 + 水位；替掉按票冻结的 12MB JSON
   announcement_prefetch.py  # 候选票公告预取（m025 写侧·主循环旁路）：daemon 线程 + 按票/整批节流
   onboard_anomaly.py        # 榜内异动段（标签回填同款三防呆）
