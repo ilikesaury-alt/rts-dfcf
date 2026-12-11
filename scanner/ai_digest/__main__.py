@@ -377,7 +377,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         default="auto",
         help="auto/panel=终端面板原文（股票池.md：v1 池选 + 沪深飙升三段，保留全部列与各区口径）；"
         "print=终端最后一次打印的榜外行；view=桌面版 view_snapshot；log=launch_log 整日过门账；"
-        "cs-terminal=进过终端持续组 ∧ 进过顶部/中部分位的跨轮投影（终端展示规则逐轮筛）；"
+        "cs-terminal=进过终端持续组 ∧ 进过顶部分位的跨轮投影（终端展示规则逐轮筛）；"
         "cs-pick=终端今日优选回放（当轮 p95+ ∪ 粘性3轮，准入/排序/截断全走 select_pick 单源，"
         "默认 10 只；终端只展示 5 只）。"
         "两者均只读 v_cs_intraday·无次日标签·显式指定才出；面板源 ≡ 区仍剔除（2026-11-24 决策）",
@@ -386,8 +386,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument(
         "--rounds",
         type=int,
-        default=5,
-        help="cs-terminal 专属：看最近几轮的持续组（默认 5 轮 ≈ 5 分钟；其他源忽略）",
+        default=10,
+        help="cs-terminal 专属：看最近几轮的持续组（默认 10 轮 ≈ 10 分钟；其他源忽略）",
     )
     p.add_argument(
         "--limit",
@@ -472,7 +472,7 @@ def main(argv: list[str] | None = None) -> int:
         f"（终端最后一次打印的行，顺序即屏幕顺序）{_freshness(info.get('time') or '', info['date'])}",
         "view": f"view_snapshot {info['date']} {info['time']}（桌面版快照 · 含留存行/实时值）",
         "log": f"offboard_launch_log {info['date']}（整日过门账 · 信号值冻结快照）",
-        "cs-terminal": f"横截面终端持续组∩顶/中分位 {info['date']} {info['time']}"
+        "cs-terminal": f"横截面终端持续组∩顶部分位 {info['date']} {info['time']}"
         f"（v_cs_intraday · 最近 {args.rounds} 轮 · 终端展示规则逐轮筛 · 无次日标签）"
         f"{_freshness(info.get('time') or '', info['date'])}",
         "cs-pick": f"横截面今日优选回放 {info['date']} {info['time']}"
@@ -486,7 +486,7 @@ def main(argv: list[str] | None = None) -> int:
     # 提前到这里：归档文件与终端报告共用同一个标题（单一来源）。
     _research_title = {
         "panel": "终端面板 · AI 调研（v1 池选 + 沪深飙升）",
-        "cs-terminal": f"横截面终端持续组∩顶/中分位 · AI 调研（最近{args.rounds}轮·终端展示规则）",
+        "cs-terminal": f"横截面终端持续组∩顶部分位 · AI 调研（最近{args.rounds}轮·终端展示规则）",
         "cs-pick": "横截面今日优选回放 · AI 调研（复用 select_pick）",
     }.get(info["source"], "自选清单 · AI 调研")
     report_title = {
@@ -779,7 +779,7 @@ def main(argv: list[str] | None = None) -> int:
         if panel is not None:
             if info["source"] in ("cs-terminal", "cs-pick"):
                 _kind = {
-                    "cs-terminal": "终端持续组∩顶/中投影",
+                    "cs-terminal": "终端持续组∩顶部投影",
                     "cs-pick": "今日优选回放",
                 }[info["source"]]
                 print(
