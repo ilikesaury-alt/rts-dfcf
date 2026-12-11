@@ -2,7 +2,7 @@
 
 守四类契约：
   1. 入组口径 = 终端持续组：persist≥门槛 ∧ 资金/涨幅/噪音闸 ∧ signal_sort_key 前 CS_TOP_PERSIST；
-  2. 顶部口径 = 窗口内任一轮 pct_rank≥CS_PCT_BAND_TOP（_pct_band 单源）；
+  2. 顶/中口径 = 窗口内任一轮 pct_rank≥CS_PCT_BAND_MID（_pct_band 单源）；
   3. 交集跨轮、不必同一轮；展示值取最新轮快照；
   4. 防前视/单源画像：只读 v_cs_intraday，画像走 profile_text。
 """
@@ -58,10 +58,10 @@ class TestTerminalRules:
         row = snap.regions[0].rows[0]
         assert row["symbol"] == "SZ300001"
         assert row["入组轮数"] == str(6 - CS_PERSIST_MIN + 1)
-        assert row["顶部轮数"] == "6"
+        assert row["高分位轮数"] == "6"
 
     def test_fund_gate_blocks_entry(self, db):
-        """资金闸：main_net 不足 ⇒ 不进终端持续组（但仍可能算顶部）。"""
+        """资金闸：main_net 不足 ⇒ 不进终端持续组（但仍可能算顶/中分位）。"""
         for i in range(6):
             _row(db, 100000 + i * 100, "SZ300001", net=1e6)  # < 300 万
         snap = build_cs_terminal_panel(db, limit=5, rounds=6)
@@ -75,14 +75,14 @@ class TestTerminalRules:
         snap = build_cs_terminal_panel(db, limit=5, rounds=6)
         assert snap.regions[0].rows == ()
 
-    def test_top_and_entry_can_be_different_rounds(self, db):
+    def test_high_band_and_entry_can_be_different_rounds(self, db):
         """跨轮交集不必同一轮：前几轮顶部、后几轮才达标进组，仍入选。"""
         for i in range(8):
-            # 顶部只在第 1 轮（rank 后期降到中部），进组在最后几轮（persist≥5）
-            _row(db, 100000 + i * 100, "SZ300001", rank=0.995 if i == 0 else 0.98)
+            # 顶部只在第 1 轮（rank 后期降到边缘 0.95，不计顶/中），进组在最后几轮
+            _row(db, 100000 + i * 100, "SZ300001", rank=0.995 if i == 0 else 0.95)
         snap = build_cs_terminal_panel(db, limit=5, rounds=8)
         row = snap.regions[0].rows[0]
-        assert row["顶部轮数"] == "1"
+        assert row["高分位轮数"] == "1"
         assert int(row["入组轮数"]) >= 1
 
     def test_sorted_by_entry_desc(self, db):
@@ -95,12 +95,20 @@ class TestTerminalRules:
         assert [r["symbol"] for r in rows] == ["SZ300001", "SZ300002"]
         assert int(rows[0]["入组轮数"]) > int(rows[1]["入组轮数"])
 
-    def test_no_top_ever_means_empty(self, db):
-        """窗口内从未顶部 ⇒ 即使进过组也不在交集。"""
+    def test_no_high_band_ever_means_empty(self, db):
+        """窗口内从未进过顶/中分位 ⇒ 即使进过组也不在交集。"""
         for i in range(6):
-            _row(db, 100000 + i * 100, "SZ300001", rank=0.98)  # 中部
+            _row(db, 100000 + i * 100, "SZ300001", rank=0.95)  # 边缘（<0.97）
         snap = build_cs_terminal_panel(db, limit=5, rounds=6)
         assert snap.regions[0].rows == ()
+
+    def test_mid_band_counts_as_high_band(self, db):
+        """中部（0.97≤pct<0.99）现计入高分位：进过组且中部 ⇒ 入选。"""
+        for i in range(6):
+            _row(db, 100000 + i * 100, "SZ300001", rank=0.98)  # 中部
+        rows = build_cs_terminal_panel(db, rounds=6).regions[0].rows
+        assert [r["symbol"] for r in rows] == ["SZ300001"]
+        assert rows[0]["高分位轮数"] == "6"
 
     def test_snapshot_is_last_entry_round_not_latest(self, db):
         """核心修复：最后进组后掉出 p95+，仍入选，展示值=最后进组那轮，不是最新轮。
@@ -151,6 +159,20 @@ class TestTerminalRules:
             _row(db, 100000 + i * 100, "SZ300824", rank=0.995)
         assert build_cs_terminal_panel(db, limit=5, rounds=CS_PERSIST_MIN - 1).regions[0].rows == ()
 
+    def test_no_truncate_by_default(self, db):
+        """2026-12-11 决策：最近 N 轮所有进过组且顶部/中部的票全量展示，不取前 10。
+
+        3 批 × 4 只，每只连续 3 轮在榜（persist 达标），每轮≤5 只进组 ⇒ 12 只进组∩顶/中。
+        """
+        for batch in range(3):
+            for i in range(4):
+                sym = f"SZ30{batch * 4 + i:04d}"
+                for k in range(3):
+                    _row(db, 100000 + (batch * 3 + k) * 100, sym, rank=0.995)
+        assert len(build_cs_terminal_panel(db, rounds=9).regions[0].rows) == 12
+        # 显式给 limit 才截断（CLI --limit 语义保留）。
+        assert len(build_cs_terminal_panel(db, limit=5, rounds=9).regions[0].rows) == 5
+
     def test_empty_db(self, db):
         snap = build_cs_terminal_panel(db)
         assert snap.regions == ()
@@ -167,9 +189,9 @@ class TestDiscipline:
         snap = build_cs_terminal_panel(db, limit=1, rounds=6)
         region = snap.regions[0]
         assert region.columns == COLS_CS_TERMINAL
-        assert "入组轮数" in region.columns and "顶部轮数" in region.columns
+        assert "入组轮数" in region.columns and "高分位轮数" in region.columns
         assert set(region.rows[0]) >= {
-            "symbol", "name", "现价", "涨幅", "快照轮次", "入组轮数", "顶部轮数", "分节", "画像"
+            "symbol", "name", "现价", "涨幅", "快照轮次", "入组轮数", "高分位轮数", "分节", "画像"
         }
         assert "快照轮次" in region.columns and "当日轮次" not in region.columns
         # ③④：note 原样进提示词，模型必须看到数据龄期 + 快照历史值声明。

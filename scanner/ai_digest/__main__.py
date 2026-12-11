@@ -47,6 +47,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -353,7 +354,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         default="auto",
         help="auto/panel=终端面板原文（股票池.md：v1 池选 + 沪深飙升三段，保留全部列与各区口径）；"
         "print=终端最后一次打印的榜外行；view=桌面版 view_snapshot；log=launch_log 整日过门账；"
-        "cs-terminal=进过终端持续组 ∧ 出现过顶部的跨轮投影（终端展示规则逐轮筛）；"
+        "cs-terminal=进过终端持续组 ∧ 进过顶部/中部分位的跨轮投影（终端展示规则逐轮筛）；"
         "cs-pick=终端今日优选回放（当轮 p95+ ∪ 粘性3轮，准入/排序/截断全走 select_pick 单源，"
         "默认 10 只；终端只展示 5 只）。"
         "两者均只读 v_cs_intraday·无次日标签·显式指定才出；面板源 ≡ 区仍剔除（2026-11-24 决策）",
@@ -362,8 +363,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument(
         "--rounds",
         type=int,
-        default=10,
-        help="cs-terminal 专属：看最近几轮的持续组（默认 10 轮 ≈ 10 分钟；其他源忽略）",
+        default=5,
+        help="cs-terminal 专属：看最近几轮的持续组（默认 5 轮 ≈ 5 分钟；其他源忽略）",
     )
     p.add_argument(
         "--limit",
@@ -388,11 +389,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.symbols is not None or args.clipboard or args.symbols_file:
         return _run_symbols(args)
 
+    t0 = time.monotonic()
     try:
         info = _resolve_rows(args)
     except OffboardSourceError as e:
         print(f"[!] {e}")
         return 4
+    t_resolve = time.monotonic()
 
     # 硬时效闸（研究模式、非 --materials/--demo）：行情已变就别再给「现在」的判断。
     # log 整日账没有时刻（time=""）⇒ 不参与，避免把刻意的历史回放挡掉。
@@ -446,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
         f"（终端最后一次打印的行，顺序即屏幕顺序）{_freshness(info.get('time') or '', info['date'])}",
         "view": f"view_snapshot {info['date']} {info['time']}（桌面版快照 · 含留存行/实时值）",
         "log": f"offboard_launch_log {info['date']}（整日过门账 · 信号值冻结快照）",
-        "cs-terminal": f"横截面终端持续组∩顶部 {info['date']} {info['time']}"
+        "cs-terminal": f"横截面终端持续组∩顶/中分位 {info['date']} {info['time']}"
         f"（v_cs_intraday · 最近 {args.rounds} 轮 · 终端展示规则逐轮筛 · 无次日标签）"
         f"{_freshness(info.get('time') or '', info['date'])}",
         "cs-pick": f"横截面今日优选回放 {info['date']} {info['time']}"
@@ -460,7 +463,7 @@ def main(argv: list[str] | None = None) -> int:
     # 提前到这里：归档文件与终端报告共用同一个标题（单一来源）。
     _research_title = {
         "panel": "终端面板 · AI 调研（v1 池选 + 沪深飙升）",
-        "cs-terminal": f"横截面终端持续组∩顶部 · AI 调研（最近{args.rounds}轮·终端展示规则）",
+        "cs-terminal": f"横截面终端持续组∩顶/中分位 · AI 调研（最近{args.rounds}轮·终端展示规则）",
         "cs-pick": "横截面今日优选回放 · AI 调研（复用 select_pick）",
     }.get(info["source"], "自选清单 · AI 调研")
     report_title = {
@@ -514,6 +517,7 @@ def main(argv: list[str] | None = None) -> int:
             from scanner.ai_digest.agent import run_research
             from scanner.ai_digest.research import ResearchContext
 
+            t_prep0 = time.monotonic()
             print(
                 f"[i] 调研模式：模型将自行调用工具查市场数据（模型 {cfg.model}，最多 {args.max_calls} 次调用）…",
                 file=sys.stderr,
@@ -523,6 +527,7 @@ def main(argv: list[str] | None = None) -> int:
             conn = connect_readonly(resolve_db_path())
             try:
                 panel, rows_for_model, _feats, user_prompt_research = _prepare_research_inputs(conn, info, args)
+                t_prep1 = time.monotonic()
                 # ⚠ 工具自己懒加载雪球 session（`ResearchContext.get_session`）——
                 #   适配器没有公开 session 属性，取 `.session` 会 AttributeError。
                 # `as_of` = 信号日：回放历史日时，工具/特征只许看到该日收盘前已知的标签。
@@ -542,11 +547,16 @@ def main(argv: list[str] | None = None) -> int:
                     # 既浪费一次全表查询，又会因两条路径算出的特征不同而让巡检基准漂移。
                     prefetch_features=False,
                 )
+                t_done = time.monotonic()
             finally:
                 conn.close()
             text = result.text
             tool_summary = result.tool_summary()
             tool_blob = result.tool_output_blob
+            print(
+                f"[i] 耗时：取数 {t_resolve - t0:.1f}s / 特征·提示词 {t_prep1 - t_prep0:.1f}s / 模型+工具 {t_done - t_prep1:.1f}s",
+                file=sys.stderr,
+            )
             print(
                 f"[i] 调研完成：{len(result.tool_calls)} 次工具调用 / {result.rounds} 轮"
                 f"（报告：{'总结器重构' if result.summarized else '调研阶段直出'}"
@@ -743,7 +753,7 @@ def main(argv: list[str] | None = None) -> int:
         if panel is not None:
             if info["source"] in ("cs-terminal", "cs-pick"):
                 _kind = {
-                    "cs-terminal": "终端持续组∩顶部投影",
+                    "cs-terminal": "终端持续组∩顶/中投影",
                     "cs-pick": "今日优选回放",
                 }[info["source"]]
                 print(

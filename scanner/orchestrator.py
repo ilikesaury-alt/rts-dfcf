@@ -205,7 +205,13 @@ def scan_with_raw(raw: list[dict], conn: sqlite3.Connection, adapter) -> ScanRes
     try:
         from scanner.market_extra import collect_market_extra
 
-        market_extra = collect_market_extra(conn, [c.stock.symbol for c in all_candidates])
+        # ensure_universe=True：候选池为空的轮也要落全市场 f62 —— 横截面默认
+        # xueqiu 源不拉资金流，≡段/B段/榜内异动段的资金闸都读这张快照；
+        # 旧写法空候选整块 return ⇒ 开盘几分钟内静默 fail-open（2026-12-11）。
+        # 进程 TTL 300s 兜底，稳态不增加请求量。
+        market_extra = collect_market_extra(
+            conn, [c.stock.symbol for c in all_candidates], ensure_universe=True
+        )
         _prof_stage("sw_market_extra")
     except EXTERNAL_FAILURES as e:
         print(f"  [!] 行情增强数据收集失败（忽略，不影响扫描）: {e}")

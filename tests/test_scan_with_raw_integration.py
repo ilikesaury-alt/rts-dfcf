@@ -86,6 +86,31 @@ def test_scan_with_raw_writes_observation_tables_and_no_recommendations(monkeypa
     assert conn.execute("SELECT COUNT(*) FROM recommendations WHERE date=?", (today,)).fetchone()[0] == 0
 
 
+def test_scan_with_raw_always_ensures_universe_fund_flow(monkeypatch, conn):
+    """空候选轮也必须落全市场 f62（2026-12-11 开盘资金闸静默 fail-open）。
+
+    横截面默认 xueqiu 源不拉资金流；`collect_market_extra` 缺 `ensure_universe`
+    时遇空候选直接 return ⇒ market_extra_cache 零行 ⇒ ≡段/B段资金闸无数据。
+    """
+    calls: list[dict] = []
+
+    def _spy(conn_arg, symbols, **kw):
+        calls.append(kw)
+        return {}
+
+    monkeypatch.setattr(orch, "score_stock", lambda *a, **k: (None, None, None, None))
+    monkeypatch.setattr(orch, "fetch_all_klines", lambda *a, **k: {})
+    monkeypatch.setattr(orch, "compute_driving_concepts", lambda *a, **k: {})
+    monkeypatch.setattr(orch, "ENABLE_CORE_DIP", False)
+    monkeypatch.setattr("scanner.market_extra.collect_market_extra", _spy)
+    monkeypatch.setattr("scanner.fundamentals.collect_fund_risk", lambda *a, **k: {})
+
+    orch.scan_with_raw([], conn, _FakeAdapter())
+
+    assert len(calls) == 1
+    assert calls[0].get("ensure_universe") is True
+
+
 def test_scan_with_raw_fills_current_from_quote_when_raw_zero(monkeypatch, conn):
     """市值/行情字典带 current 时回填 StockInfo.current（价格门依赖它）。"""
     raw = [{

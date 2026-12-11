@@ -25,7 +25,7 @@ from typing import Any
 from scanner.ai_digest.panel import COLS_CROSSSECTION, PanelRegion, PanelSnapshot
 from scanner.ai_digest.source import _freshness
 from scanner.config_crosssection import (
-    CS_PCT_BAND_TOP,
+    CS_PCT_BAND_MID,
     CS_PERSIST_MIN,
     CS_PICK_MAX_N,
     CS_PICK_STICKY_ROUNDS,
@@ -142,20 +142,20 @@ def _median_pct(rows: list[dict[str, Any]]) -> float | None:
     return statistics.median(pcts) if pcts else None
 
 
-#: 终端持续组投影的列：入组/顶部轮数 + 快照轮次（展示值取自最后一次进组那轮）。
+#: 终端持续组投影的列：入组/高分位轮数 + 快照轮次（展示值取自最后一次进组那轮）。
 COLS_CS_TERMINAL: tuple[str, ...] = (
-    "代码", "名称", "现价", "涨幅", "快照轮次", "入组轮数", "顶部轮数", "分节", "画像",
+    "代码", "名称", "现价", "涨幅", "快照轮次", "入组轮数", "高分位轮数", "分节", "画像",
 )
 
 
 def build_cs_terminal_panel(
     conn: sqlite3.Connection,
-    limit: int = 10,
+    limit: int | None = None,
     *,
-    rounds: int = 10,
+    rounds: int = 5,
     date: str | None = None,
 ) -> PanelSnapshot:
-    """**终端展示规则**的跨轮投影：进过终端持续组 ∧ 出现过顶部分位。
+    """**终端展示规则**的跨轮投影：进过终端持续组 ∧ 进过顶部/中部分位。
 
     2026-12-07 用户决策：「以终端展示的规则获取数据，把我看到的给 AI；
     不是只读面板最后一轮，也不是纯落库派生」。故逐轮**复用终端同一套判定**：
@@ -163,9 +163,12 @@ def build_cs_terminal_panel(
     - 进入终端持续组 = `persist>=CS_PERSIST_MIN` ∧ 过资金闸/涨幅闸/噪音闸 ∧
       按 `signal_sort_key` 排序取前 `CS_TOP_PERSIST`（与终端 `≡` 块同源）；
       `persist` 取落库的进程内过滤前计数（m032），不再离线数落库行数漏票；
-    - 出现过顶部 = 窗口内某轮 `pct_rank>=CS_PCT_BAND_TOP`（`_pct_band` 单源）；
-    - 两条件**跨轮取交集**，不要求同一轮；去重后按入组轮数降序取前 `limit`
-      （**不要求最新轮仍在榜**——今日实测 8 只，上次误加 latest 过滤砍成 3 只）；
+    - 进过顶部/中部 = 窗口内某轮 `pct_rank>=CS_PCT_BAND_MID`（`_pct_band` 单源，
+      即顶部或中部；边缘不计）；
+    - 两条件**跨轮取交集**，不要求同一轮；去重后按入组轮数降序**全量展示**
+      （2026-12-11 用户决策「不要截断，最近 5 轮所有进过组且顶部/中部的都展示」；
+      `limit=None` 默认不截断，显式给 `limit` 才取前 N）；
+      **不要求最新轮仍在榜**（上次误加 latest 过滤砍成 3 只）；
 
     展示值取**该票最后一次进入终端持续组那一轮**的快照（现价/涨幅/画像
     profile_text 单源），即「我最后看到它的样子」，并在「快照轮次」列如实标注。
@@ -180,7 +183,7 @@ def build_cs_terminal_panel(
 
     persist: dict[str, int] = defaultdict(int)
     entered: dict[str, int] = defaultdict(int)  # 窗口内进入终端持续组的轮数
-    topped: dict[str, int] = defaultdict(int)  # 窗口内出现顶部的轮数
+    high_band: dict[str, int] = defaultdict(int)  # 窗口内进过顶部/中部的轮数
     last_shown: dict[str, dict[str, Any]] = {}  # 每票最后一次进组的派生快照
     for s in seqs:
         med = _median_pct(all_rounds[s])
@@ -192,10 +195,10 @@ def build_cs_terminal_panel(
             persist[str(r["symbol"])] += 1  # 老行回退用；新行由 stored_persist 直接读落库值
         if s not in win:
             continue
-        # 顶部：窗口内任一轮 pct_rank≥阈值即记一次（单源 _pct_band）。
+        # 顶部/中部：窗口内任一轮 pct_rank≥CS_PCT_BAND_MID 即记一次（单源 _pct_band）。
         for d in derived:
-            if _pct_band(d) == "顶部":
-                topped[str(d["symbol"])] += 1
+            if _pct_band(d) in ("顶部", "中部"):
+                high_band[str(d["symbol"])] += 1
         # 进组：与终端相同的准入 + 三闸 + 排序 + top3 截断。
         shown = sorted(
             (
@@ -214,9 +217,10 @@ def build_cs_terminal_panel(
             last_shown[sym] = d
 
     # 两条件跨轮交集，去重；不要求最新轮仍在榜。展示值 = 最后一次进组快照。
-    both = [s for s in entered if s in topped and s in last_shown]
-    both.sort(key=lambda s: (-entered[s], -topped[s], s))
-    selected = both[: max(0, limit)]
+    both = [s for s in entered if s in high_band and s in last_shown]
+    both.sort(key=lambda s: (-entered[s], -high_band[s], s))
+    # 默认全量展示（limit=None）：用户口径「最近 N 轮所有进组且顶部/中部的都展示，不截断」。
+    selected = both if limit is None else both[: max(0, limit)]
 
     rows: list[dict[str, Any]] = []
     for sym in selected:
@@ -224,7 +228,7 @@ def build_cs_terminal_panel(
         row = _row(snapshot)
         row["快照轮次"] = _hhmm(int(snapshot["round_seq"]))
         row["入组轮数"] = str(entered[sym])
-        row["顶部轮数"] = str(topped[sym])
+        row["高分位轮数"] = str(high_band[sym])
         rows.append(row)
 
     hhmm = _hhmm(seq)
@@ -232,14 +236,17 @@ def build_cs_terminal_panel(
         f"最近 {len(win)} 轮 · 终端展示规则跨轮投影 · 只读 v_cs_intraday（无次日标签）· "
         f"入组轮数=进终端持续组(persist≥{CS_PERSIST_MIN}+资金/涨幅/噪音闸+排序前{CS_TOP_PERSIST})的轮次 · "
         f"轮次取落库进程内计数（m032 与终端同源，老行回退数行数） · "
-        f"顶部轮数=pct≥{CS_PCT_BAND_TOP:g} 的轮次 · 两者跨轮取交集（不必同一轮）· "
-        f"去重后按入组轮数降序取前 {limit}（不要求最新轮仍在榜）· "
+        f"高分位轮数=pct≥{CS_PCT_BAND_MID:g}（顶部或中部）的轮次 · 两者跨轮取交集（不必同一轮）· "
+        f"去重后按入组轮数降序{'全量展示（不截断）' if limit is None else f'取前 {limit}'}（不要求最新轮仍在榜）· "
         f"展示值=最后一次进组那轮快照，快照轮次如实标注（profile_text 单源）· "
         f"**不是今日优选**（终端口径非优选口径） · "
         f"{_snapshot_caveat(day, hhmm, last_entry=True)}"
     )
     region = PanelRegion(
-        title=f"横截面异动 · 终端持续组 ∩ 顶部（最近{len(win)}轮·入组次数降序 Top{limit}）",
+        title=(
+            f"横截面异动 · 终端持续组 ∩ 顶/中分位（最近{len(win)}轮·入组次数降序·"
+            f"{'全量' if limit is None else f'Top{limit}'}）"
+        ),
         columns=COLS_CS_TERMINAL,
         rows=tuple(rows),
         note=note,

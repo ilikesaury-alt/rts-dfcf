@@ -204,7 +204,8 @@ def _resolve_rows(args: argparse.Namespace) -> dict[str, Any]:
                 # 默认 None ⇒ 走 cs_source.CS_PICK_AI_DEFAULT=10；--limit 才收窄。
                 snap = build_cs_pick_panel(conn, limit=args.limit)
             else:
-                snap = build_cs_terminal_panel(conn, limit=args.limit or 10, rounds=args.rounds)
+                # limit=None（默认）⇒ 全量展示最近 N 轮所有进组∩顶/中分位的票，不截断。
+                snap = build_cs_terminal_panel(conn, limit=args.limit, rounds=args.rounds)
         finally:
             conn.close()
         rows = [dict(r) for reg in snap.regions for r in reg.rows]
