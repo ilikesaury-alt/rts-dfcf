@@ -7,6 +7,7 @@ AI 素材三出口复用，任一端重拼即第二口径。阈值单源仍是 `
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Iterable
 from typing import Any, Mapping
 
 from scanner.config import (
@@ -524,6 +525,56 @@ def _display_flow_ok(s: Mapping[str, Any]) -> bool:
     if not isinstance(main_net, (int, float)) or not math.isfinite(main_net):
         return True
     return float(main_net) > CS_DISPLAY_MIN_MAIN_NET
+
+
+#: 展示闸的**判定顺序**（= 短路顺序：前一闸挡住就不再查下一闸）。
+#: ⚠ 终端 `_keep` 与面板两组过滤此前是**三处各写一遍合取**（`flow and pct and noise`）——
+#:   加第 4 道闸时只改一处，另一出口就会继续展示被剔的票（且计数也对不上）。
+#:   现统一走 `display_ok` / `count_hidden_by_gate`，两个出口只可能同口径。
+DISPLAY_GATE_ORDER: tuple[str, ...] = ("flow", "pct", "noise")
+
+
+def _gate_funcs() -> list[tuple[str, Callable[[Mapping[str, Any]], bool]]]:
+    """闸名 → 判定函数，**每次现取**模块属性。
+
+    不缓存函数对象：`DISPLAY_GATES = (("noise", _display_noise_ok), ...)` 这种写法会把
+    import 期的对象焊死，测试/回滚 monkeypatch `_display_noise_ok` 后不再生效
+    （守卫会变成「看着在测、其实没测」）。
+    """
+    impl: dict[str, Callable[[Mapping[str, Any]], bool]] = {
+        "flow": _display_flow_ok,
+        "pct": _display_pct_ok,
+        "noise": _display_noise_ok,
+    }
+    return [(name, impl[name]) for name in DISPLAY_GATE_ORDER]
+
+
+def display_hidden_gate(s: Mapping[str, Any]) -> str | None:
+    """该票被哪一道展示闸挡下 ⇒ `"flow"` / `"pct"` / `"noise"`；可展示 ⇒ `None`。
+
+    ⚠ **每票只记第一道**（短路顺序）：同一票同时资金不足且涨幅过高很常见，
+    按闸各记一次会得出「剔除总数 > 信号数」这种无法对账的首行（与「剔除必留痕」
+    的初衷相反：数字看着有，却加不出总量）。
+    """
+    for name, ok in _gate_funcs():
+        if not ok(s):
+            return name
+    return None
+
+
+def display_ok(s: Mapping[str, Any]) -> bool:
+    """能否占展示位（两个展示出口的**唯一**判据）。"""
+    return display_hidden_gate(s) is None
+
+
+def count_hidden_by_gate(signals: Iterable[Mapping[str, Any]]) -> dict[str, int]:
+    """按闸归因计数（互斥 ⇒ **三类之和 = 被挡下的只数**，可加总对账）。"""
+    out: dict[str, int] = dict.fromkeys(DISPLAY_GATE_ORDER, 0)
+    for s in signals:
+        gate = display_hidden_gate(s)
+        if gate:
+            out[gate] += 1
+    return out
 
 
 def is_pick_candidate(s: Mapping[str, Any]) -> bool:

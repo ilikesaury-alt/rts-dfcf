@@ -79,6 +79,8 @@ function csSummary(cs: NonNullable<RegionsResponse["regions"]["crosssection"]>):
     // hidden_mid 是「未进展示组」的补数（含轮次不足、组帽溢出、资金闸），不把它误说成单一原因。
     parts.push(`未进展示组 ${cs.hidden_mid}`);
   }
+  // 三闸**互斥归因**（Python `count_hidden_by_gate`，按 资金→涨幅→噪音 顺序取第一道）：
+  // 三者之和 = 被挡下的只数，可直接相加；`hidden_mid` 是它的超集补数，别与这三项相加。
   if (typeof cs.hidden_flow === "number" && cs.hidden_flow > 0) {
     parts.push(`资金闸未展示 ${cs.hidden_flow}`);
   }

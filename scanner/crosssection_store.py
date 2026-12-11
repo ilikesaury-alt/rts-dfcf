@@ -295,4 +295,10 @@ def _print_db_health(conn: sqlite3.Connection, date: str, health_snapshot: dict)
         return
     rounds, rows, first, last = (row[0], row[1], row[2], row[3]) if row else (0, 0, None, None)
     print(f"日期 {date} | 轮次 {rounds} | 信号行 {rows} | round_seq {first or '—'} → {last or '—'}")
-    print(f"进程内健康摘要：{json.dumps(health_snapshot, ensure_ascii=False)}")
+    # ⚠ 这是**本 CLI 进程**的状态快照：CLI 是新进程、不跑 observe ⇒ 它恒为初始值
+    #   （`state` 永远是初始态），不代表正在跑的扫描器。不写明会被读成「扫描器哑了」。
+    print(
+        "本 CLI 进程状态（新进程恒为初始值，≠ 运行中扫描器的实时状态；"
+        "实时状态看终端 ≡ 块首行）："
+        f"{json.dumps(health_snapshot, ensure_ascii=False)}"
+    )

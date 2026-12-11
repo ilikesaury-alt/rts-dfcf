@@ -530,11 +530,16 @@ class TestForceFetch:
 
 
 class TestCLI:
-    def test_health_runs_offline(self, monkeypatch, db):
+    def test_health_runs_offline(self, monkeypatch, db, capsys):
         import scanner.db.schema as schema_mod
 
         monkeypatch.setattr(schema_mod, "get_conn", lambda *a, **k: db)
         assert cs.main(["--health", "--date", "2026-11-13"]) == 0
+        out = capsys.readouterr().out
+        # 进程内字段属**本 CLI 进程**（新进程 ⇒ 初始值），必须写明，否则会被读成
+        # 「运行中的扫描器 state=no_data」这种假故障。
+        assert "本 CLI 进程状态" in out
+        assert "≠ 运行中扫描器" in out
 
     def test_default_prints_latest_round(self, monkeypatch, db, capsys):
         db.execute(
@@ -1590,8 +1595,10 @@ class TestNoiseGate:
     def test_gate_does_not_change_signal_set_or_db(self, monkeypatch, db):
         """闸是**纯展示层**：信号集合与落库行为不受闸影响（只挡展示位）。
 
-        ⚠ 闸在 `crosssection.py` 里是 `from ... import _display_noise_ok` **绑定**的，
-        故要 patch `cs` 模块的属性（patch `cs_view` 不生效 —— 那是另一份引用）。
+        ⚠ patch 目标必须是 `cs_view._display_noise_ok`：闸表在
+        `crosssection_view._gate_funcs()` 里**按名现取**模块属性（不缓存函数对象），
+        所以这里 patch 立刻生效。反过来，patch `cs._display_noise_ok`（模块级重导出）
+        不会有任何效果 —— 守卫会「看着在测、其实没测」。
         """
         monkeypatch.setattr(cs_view, "CS_DISPLAY_MAX_PERCENT", 100.0)
         feed = _Feed()
@@ -1605,7 +1612,7 @@ class TestNoiseGate:
 
         # 同样的输入，关掉闸再跑一遍 ⇒ 信号集合与落库行数**完全相同**
         # （闸只影响「谁占展示位」，不改信号、不改落库）。
-        monkeypatch.setattr(cs, "_display_noise_ok", lambda s: True)
+        monkeypatch.setattr(cs_view, "_display_noise_ok", lambda s: True)
         feed2 = _Feed()
         _install_feed(monkeypatch, feed2)
         _run_rounds(monkeypatch, db, feed2, 12)
@@ -1708,3 +1715,145 @@ def test_terminal_header_marks_stale_fund_gate(monkeypatch):
     header = cs.format_terminal_block().splitlines()[0]
     assert header.startswith("≡ 横截面异动")
     assert "⚠资金闸未生效" in header
+
+
+class TestDisplayGateSingleSource:
+    """展示闸**单源** + 剔除数**互斥**归因（2026-12-12 审计修复）。
+
+    此前终端 `_keep` 与面板两组过滤各写一遍 `flow and pct and noise`（三处合取），
+    剔除数也各算一遍「不合格只数」⇒ 同一票同时资金不足 + 涨幅过高会在
+    资金闸与涨幅闸**各记一次**，首行数字加出来比被挡的票还多（无法对账）。
+    """
+
+    @staticmethod
+    def _render(sigs: list[dict]) -> str:
+        sigs = sorted(sigs, key=cs.signal_sort_key)
+        with cs._lock:
+            cs._state["last_signals"] = sigs
+        cs._set_health(enabled=True, state="ok", warmup=True, valid_rows=20, signals=len(sigs))
+        return cs.format_terminal_block()
+
+    @staticmethod
+    def _sig(symbol: str, **kw) -> dict:
+        base = TestDisplayGrouping._sig(symbol, persist=kw.pop("persist", 7))
+        base.update(kw)
+        return base
+
+    def test_double_failing_stock_is_counted_under_first_gate(self):
+        """A 票同时「资金不足」+「涨幅过高」⇒ 只记资金闸；B 票只差涨幅 ⇒ 记涨幅闸。
+
+        断言三类之和 == 被挡下的只数（可加总 = 剔除留痕的真正意义）。
+        """
+        sigs = [
+            self._sig("SZ300001", main_net=-8e6, percent=9.9),  # 两道都不合格
+            self._sig("SZ300002", main_net=8e6, percent=9.9),   # 只差涨幅
+        ]
+        header = self._render(sigs).splitlines()[0]
+        assert "资金闸1" in header
+        assert "涨幅闸1" in header, "涨幅闸不得把已被资金闸记过的那只再算一次"
+        assert "噪音闸" not in header
+
+        from scanner.crosssection_view import count_hidden_by_gate
+
+        counts = count_hidden_by_gate(sigs)
+        assert sum(counts.values()) == 2, counts
+
+    def test_terminal_and_panel_report_the_same_gate_counts(self):
+        """两个展示出口的剔除数必须同源 —— 否则面板与终端会各说一套。"""
+        sigs = [
+            self._sig("SZ300001", main_net=-8e6, percent=9.9),
+            self._sig("SZ300002", main_net=8e6, percent=9.9),
+            self._sig("SZ300003", main_net=8e6, percent=1.0),
+        ]
+        header = self._render(sigs).splitlines()[0]
+        payload = cs.snapshot_payload()
+        assert payload["hidden_flow"] == 1 and payload["hidden_pct"] == 1
+        assert f"资金闸{payload['hidden_flow']}" in header
+        assert f"涨幅闸{payload['hidden_pct']}" in header
+        # 通过的第三只确实占了展示位
+        assert any(r["symbol"] == "SZ300003" for r in payload["groups"]["persist"])
+
+
+def test_no_data_round_labels_rows_as_previous_round(monkeypatch, db):
+    """取数失败轮不清空上一轮的结果，但**必须交代来源**。
+
+    此前首行写「有效 0 只 / 信号 0」却照旧列着上一轮的票，读者无从分辨哪一轮的。
+    """
+    feed = _Feed()
+    _install_feed(monkeypatch, feed)
+    _run_rounds(monkeypatch, db, feed, 6)  # 第 6 轮（10:05:00）产出首个信号
+    assert "SZ" + ROCKET in cs.format_terminal_block()
+    assert cs._state["signals_time"] == "10:05:00"
+
+    # 下一轮（10:06:00）：取数返回空（上游全挂）
+    monkeypatch.setattr(me, "fetch_fund_flow_rank", lambda *, force=False: {})
+    _advance(monkeypatch, 6)
+    h = cs.observe(db, [])
+    assert h["state"] == "no_data"
+
+    block = cs.format_terminal_block()
+    assert "无有效快照" in block
+    # 行仍在（不清空 ⇒ 不闪空白），但归属被写明是哪一轮的
+    assert "SZ" + ROCKET in block
+    assert "10:05:00 的上一轮结果" in block, "不得把上一轮的行当成当前轮的结果"
+
+
+class TestXueqiuPartialPagination:
+    """翻页必须**完整**：残缺的分母不能当全集用（2026-12-12 审计修复）。
+
+    分位分母是 `CS_XQ_RANK_WINDOW`（15×100=1500 = 创业板全集）。中途断页只取到前
+    100 只 ⇒ p95 在残缺分母上凭空算出「异动」；而 `persist` 是当日单调累计且不回退
+    ⇒ 假信号会全天污染 persist 与「今日优选」的 ≥30 轮门槛。故断页即整轮丢弃。
+    """
+
+    def test_partial_pagination_is_dropped(self, monkeypatch):
+        class _HalfFailing:
+            def get(self, url, params=None, timeout=None):
+                if int(params["page"]) == 1:
+                    return _FakeResponse({"data": {"list": [_xq_row("SZ300001", "A", 1.0)]}})
+                return _FakeResponse({}, status_code=500)
+
+        monkeypatch.setattr(cs, "_xq_get_session", lambda: _HalfFailing())
+        monkeypatch.setattr(cs, "CS_XQ_PAGES", 3)
+        assert cs._fetch_from_xueqiu() == {}, "断页 ⇒ 整轮丢弃，不得返回残缺全集"
+
+    def test_empty_page_is_normal_end_not_failure(self, monkeypatch):
+        """空页 = 末页（正常结束）—— 不能误判成中断而丢掉已取到的数据。"""
+        sess = _FakeXqSession({1: [_xq_row("SZ300001", "A", 1.0)], 2: []})
+        monkeypatch.setattr(cs, "_xq_get_session", lambda: sess)
+        monkeypatch.setattr(cs, "CS_XQ_PAGES", 5)
+        assert set(cs._fetch_from_xueqiu()) == {"SZ300001"}
+
+    def test_non_json_page_is_dropped_not_raised(self, monkeypatch):
+        """上游回非 JSON（WAF 页）⇒ 判失败并整轮丢弃（不抛、不吞编程错误）。"""
+        class _HtmlSession:
+            def get(self, url, params=None, timeout=None):
+                class _R:
+                    status_code = 200
+
+                    def json(self):
+                        raise ValueError("expecting value")
+
+                return _R()
+
+        monkeypatch.setattr(cs, "_xq_get_session", lambda: _HtmlSession())
+        assert cs._fetch_from_xueqiu() == {}
+
+
+def test_gate_conjunction_is_not_reimplemented_outside_the_single_source():
+    """三闸合取**只许**出现在 `crosssection_view.display_hidden_gate`。
+
+    实测曾有 4 份拷贝：终端 `_keep`、面板两组过滤、AI 素材 `cs_source`，外加单源本身。
+    加第 4 道闸时必然漏掉其中一份（某出口继续展示被剔的票，且计数对不上）。
+    守卫口径：除单源文件外，`scanner/` 里不得再出现 `_display_noise_ok(` 的调用 ——
+    要判「能不能展示」就调 `display_ok()` / `count_hidden_by_gate()`。
+    """
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent / "scanner"
+    offenders = [
+        str(p.relative_to(root))
+        for p in sorted(root.rglob("*.py"))
+        if p.name != "crosssection_view.py" and "_display_noise_ok(" in p.read_text(encoding="utf-8")
+    ]
+    assert not offenders, f"这些文件又自己拼了一遍三闸合取：{offenders}"

@@ -4,9 +4,10 @@
 
 雪球飙升榜（`hot_stock/new_list.json?order_by=rank_change`）是**热度榜**——排序键
 是排名跃升，天然滞后：票先动、后上榜。本模块提供一条**与榜单解耦**的并列观察通道：
-每一轮取东财 `ulist.np/get` 的创业板全集报价快照（`market_extra.fetch_fund_flow_rank`，
-零新增外部接口/字段），在本地环形缓冲里做**横向（同一轮全市场分位）+ 纵向（相邻轮
-差分）**比较，把「榜外、但当轮价量异动最靠前」的票以 `≡` 段打印出来。
+每轮取创业板全集的报价快照（默认雪球 screener `type=cyb` 分页；`RTS_CROSSSECTION_SOURCE=
+eastmoney` 回退东财 `ulist.np/get`，零新增外部接口/字段），在本地环形缓冲里做
+**横向（同一轮全集分位）+ 纵向（相邻轮差分）**比较，把「榜外、但当轮价量异动最靠前」
+的票以 `≡` 段打印出来。
 
 本层输出是**当前截面快照**：不承诺、也不度量对飙升榜的领先时长（`appearances` 无上榜时刻，
 榜内票在信号侧被剔除，无法核对领先时长）。「持续」只是抗闪烁的展示分组，不是跟踪轨迹。
@@ -105,7 +106,8 @@
 
 `RTS_CROSSSECTION=0` 整体关闭；`RTS_CROSSSECTION_TTL_SEC` 调快照节流。
 离线核对：`python -m scanner.crosssection [--date YYYY-MM-DD] [--json] [--health]`
-（只读库、不联网、不改库）。
+（只读库、不联网、不改库）；`--health` 的进程内字段是**本 CLI 进程**的初始值，
+不代表运行中扫描器的实时状态。
 """
 
 from __future__ import annotations
@@ -180,7 +182,6 @@ from scanner.crosssection_view import (  # noqa: F401 - 同上
     _consistency,
     _display_flow_ok,
     _display_group,
-    _display_noise_ok,
     _display_pct_ok,
     _flow_gate_note,
     _fmt_main_net,
@@ -191,6 +192,8 @@ from scanner.crosssection_view import (  # noqa: F401 - 同上
     _section,
     _signal_row,
     _volume_price,
+    count_hidden_by_gate,
+    display_ok,
     pick_display_row,
     profile_text,
     signal_sort_key,
@@ -221,6 +224,9 @@ _state: dict[str, Any] = {
     "stale_rounds": 0,
     "last_stale_warn_ts": 0.0,
     "last_signals": [],
+    #: `last_signals` 是**哪一轮**（HH:MM:SS）产出的。`no_data` 轮不清空 last_signals
+    #: （避免一闪就空白），故终端必须交代「下面是上一轮的结果」，不能拿本轮时刻标它。
+    "signals_time": "",
     # 「今日优选」候选集（方案 A：粘性窗口后 = 当轮信号 ∪ 粘性票），每轮重算。
     "pick_candidates": [],
     # 当日各票「出现过信号」的轮次数（层内持续性，2026-11-16）。跨日清零。
@@ -367,8 +373,10 @@ def _advance_reentry_counts(reentries: dict[str, int], seen: set[str], prev: set
 # 且 `percent5m` 是原生字段（东财 ulist 根本没有这个字段，f11/f22 恒为 0）。
 #
 # ⚠ 口径差异（必须记住）：东财是真全市场分位（分母 ~1500），雪球是「前 N 页内位次」
-# （分母 CS_XQ_RANK_WINDOW=200）。尾部（percent5m<=0）拿不到真实分位 —— 但本层
-# 只留 >=CS_P95 的票，那部分必落在前 N 页内，故不影响入选集合，只影响展示的分位值。
+# （分母 `CS_XQ_RANK_WINDOW = CS_XQ_PAGES × CS_XQ_PAGE_SIZE`，默认 15×100=1500，
+# 即创业板全集）。尾部（percent5m<=0）拿不到真实分位 —— 但本层只留 >=CS_P95 的票，
+# 那部分必落在前 N 页内，故不影响入选集合，只影响展示的分位值。
+# 🔴 **翻页必须完整**：中途断页得到的是残缺分母 ⇒ 整轮丢弃（见 `_fetch_from_xueqiu` 尾段）。
 
 _xq_session: Any = None
 _xq_lock = threading.Lock()
@@ -388,6 +396,10 @@ def _xq_get_session() -> Any:
 def _fetch_from_xueqiu() -> dict[str, dict]:
     """从雪球 screener 取创业板 `percent5m` 降序前 N 页。
 
+    **失败契约**：网络/HTTP/非 JSON 失败一律返回 `{}`（不抛）；若已取到部分页才失败，
+    同样返回 `{}` —— 截断的全集不能当全集用（分位分母被砍 ⇒ 凭空 p95+；`persist`
+    当日单调累计不回退 ⇒ 假信号全天污染优选池）。空页 = 末页，**正常结束**。
+
     返回结构与东财路径**完全同形**（`{6位码或xq符号: 报价dict}`），供下游
     `_valid_snapshot` / `_speed_pct` 等原样消费 —— 这是换源不改口径的关键。
 
@@ -405,6 +417,9 @@ def _fetch_from_xueqiu() -> dict[str, dict]:
     session = _xq_get_session()
     base = "https://stock.xueqiu.com/v5/stock/screener/quote/list.json"
     out: dict[str, dict] = {}
+    #: 哪个页失败了（None = 全部正常结束）。**非空 + 已有数据 = 截断的全集**，
+    #: 不能当全集用（见尾段说明）。
+    failed_page: int | None = None
     for page in range(1, max(1, CS_XQ_PAGES) + 1):
         try:
             resp = session.get(
@@ -419,16 +434,26 @@ def _fetch_from_xueqiu() -> dict[str, dict]:
                 },
                 timeout=15,
             )
-            if resp.status_code != 200:
-                logger.warning("横截面雪球取数 HTTP %s（第 %d 页）", resp.status_code, page)
-                break
-            data = (resp.json() or {}).get("data") or {}
-            rows = data.get("list") or []
-        except Exception as e:  # noqa: BLE001 - 诚实吞掉并降级，由调用点判空
+        except EXTERNAL_FAILURES as e:
             logger.warning("横截面雪球取数失败（第 %d 页）: %s: %s", page, type(e).__name__, e)
+            failed_page = page
             break
+        if resp.status_code != 200:
+            logger.warning("横截面雪球取数 HTTP %s（第 %d 页）", resp.status_code, page)
+            failed_page = page
+            break
+        # 形状防御放在解析处，而不是用 `except Exception` 兜（项目硬规则：只 catch
+        # `EXTERNAL_FAILURES`，编程错误必须冒泡）—— 上游偶发回 list/None/非 JSON。
+        try:
+            payload = resp.json()
+        except ValueError as e:  # 非 JSON（WAF 页）
+            logger.warning("横截面雪球取数非 JSON（第 %d 页）: %s", page, e)
+            failed_page = page
+            break
+        data = payload.get("data") if isinstance(payload, dict) else None
+        rows = (data.get("list") if isinstance(data, dict) else None) or []
         if not rows:
-            break
+            break  # 空页 = 末页（正常结束，不是失败）
         for row in rows:
             sym = _normalize_symbol(row.get("symbol"))
             if not sym:
@@ -456,13 +481,27 @@ def _fetch_from_xueqiu() -> dict[str, dict]:
         # 已取够 CS_XQ_RANK_WINDOW 就停（省请求）
         if len(out) >= CS_XQ_RANK_WINDOW:
             break
+    if failed_page is not None and out:
+        # 🔴 截断的全集**不能当全集用**：分位分母是 `CS_XQ_RANK_WINDOW=1500`，中途断在第 2 页
+        #   就只剩 100 只 ⇒ p95+ 会在残缺分母上凭空算出「异动」，而 `persist` 是当日
+        #   **单调累计且不回退**的 ⇒ 假信号会在全天污染 persist 与「今日优选」准入门槛
+        #   （≥30 轮）。宁可丢这一轮（下一轮 60s 后重试）也不污染当日口径。
+        logger.warning(
+            "横截面雪球取数中断（第 %s 页失败，已取 %d 只 / 全集 %d）"
+            " ⇒ 本轮整轮丢弃、不产出信号",
+            failed_page,
+            len(out),
+            CS_XQ_RANK_WINDOW,
+        )
+        return {}
     return out
 
 
 def fetch_crosssection_snapshot(*, force: bool = False) -> dict[str, dict]:
     """**本层取数唯一入口**：按 `CS_SOURCE` 选择源，返回同形快照。
 
-    - `xueqiu`（默认）：雪球 screener 服务端排序，2 页/轮，原生 percent5m。
+    - `xueqiu`（默认）：雪球 screener 服务端排序，`CS_XQ_PAGES` 页/轮（默认 15 页
+      = 创业板全集），原生 percent5m；**任一页失败即整轮丢弃**（残缺分母不可用）。
     - `eastmoney`：东财 ulist 全量 + 本地环形缓冲差分（旧路径，保留可回退）。
     """
     if CS_SOURCE == "eastmoney":
@@ -824,6 +863,7 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
             _state["date"] = today
             _state["stale_rounds"] = 0
             _state["last_signals"] = []
+            _state["signals_time"] = ""
             _state["persist"] = _hydrate_persist(conn, today)
             _state["reentries"], _state["seen_persist"], _state["prev_persist"] = _hydrate_reentry_state(conn, today)
             # 跨日活跃度（2026-12-08）：窗口 = today 之前最近 CS_ACT_WINDOW_DAYS 个
@@ -1029,6 +1069,12 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
         # 「重进持续组」：离开展示持续组后再次进入才 +1，首次进入不计。
         # 只写信号字段供画像使用 —— 不进 signal_sort_key、不落库、不改信号集合。
         def _shown(group_counts: dict[str, int]) -> set[str]:
+            """本轮「在位」的持续组票（供重进计数）。
+
+            ⚠ 刻意**不带噪音闸**（不用 `display_ok`）：噪音闸 2026-12-03 才加，而重进
+            的语义是「持续组在位」而非「占展示位」—— 与 `_hydrate_reentry_state`
+            的恢复口径逐字一致。改成 `display_ok` 会让重进计数与重启后恢复的口径分叉。
+            """
             return {
                 s["symbol"]
                 for s in signals
@@ -1062,6 +1108,7 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
     pick_candidates = _build_pick_candidates(signals)
     with _lock:
         _state["last_signals"] = signals
+        _state["signals_time"] = stamp
         _state["pick_candidates"] = pick_candidates
     return _set_health(
         enabled=True,
@@ -1145,7 +1192,10 @@ def snapshot_payload() -> dict[str, Any]:
     唯一的分叉是「怎么排版」（终端拼字符串、面板下发列 + 行），这正是 D1 的允许范围。
 
     ⚠ 中间组（2~`CS_PERSIST_MIN-1` 轮）**不展示**，与终端一致；它不是「没异动」，
-    而是「尚未证明持续性」—— 终端会打印一句说明，面板侧见 `hidden_mid` 计数。
+    而是「尚未证明持续性」—— 终端会打印一句说明。
+    ⚠ `hidden_mid` 是「未进展示组」的**补数**（含中间组 + 被闸剔 + 被组帽截），
+    **不是**中间组计数；按闸可加总的是 `hidden_flow/pct/noise`（互斥归因，单源
+    `crosssection_view.count_hidden_by_gate`）。
     """
     h = health()
     if not h.get("enabled", True) or h.get("state") in ("disabled", "non_trading"):
@@ -1157,20 +1207,25 @@ def snapshot_payload() -> dict[str, Any]:
     persist_rows = [
         s
         for s in signals
-        if _display_group(s) == _GROUP_PERSIST and _display_flow_ok(s) and _display_pct_ok(s) and _display_noise_ok(s)
+        if _display_group(s) == _GROUP_PERSIST and display_ok(s)
     ][:CS_TOP_PERSIST]
     new_rows = [
         s
         for s in signals
-        if _display_group(s) == _GROUP_NEW and _display_flow_ok(s) and _display_pct_ok(s) and _display_noise_ok(s)
+        if _display_group(s) == _GROUP_NEW and display_ok(s)
     ][:CS_TOP_NEW]
     shown = {id(s) for s in persist_rows + new_rows}
-    hidden_mid = sum(1 for s in signals if id(s) not in shown)
-    shown_groups = (s for s in signals if _display_group(s) in (_GROUP_PERSIST, _GROUP_NEW))
-    gate_stats = [(not _display_flow_ok(s), not _display_pct_ok(s), not _display_noise_ok(s)) for s in shown_groups]
-    hidden_flow = sum(1 for f, _, _ in gate_stats if f)
-    hidden_pct = sum(1 for _, p, _ in gate_stats if p)
-    hidden_noise = sum(1 for _, _, n in gate_stats if n)
+    # `hidden_mid`（线缆名沿用）：**未进展示组的补数**，不是「中间组计数」——
+    # 它含①轮次不足的中间组 ②被闸剔掉的 ③被组帽（CS_TOP_*）截掉的。
+    # 前端文案按「补数」写（`App.tsx`），下面三个 hidden_* 才是可按闸加总的部分。
+    hidden_rest = sum(1 for s in signals if id(s) not in shown)
+    grouped = [s for s in signals if _display_group(s) in (_GROUP_PERSIST, _GROUP_NEW)]
+    gate_hidden = count_hidden_by_gate(grouped)
+    hidden_flow, hidden_pct, hidden_noise = (
+        gate_hidden["flow"],
+        gate_hidden["pct"],
+        gate_hidden["noise"],
+    )
     # 当轮环境（相对强度的基准）：p95+ 榜外票的涨幅中位 + 上涨家数占比。
     # 普涨日（宽度高）本层相对信号失效 ⇒ 面板/终端据此提示「今天该不该信这块」。
     _mm = [s.get("mkt_median") for s in signals if s.get("mkt_median") is not None]
@@ -1193,7 +1248,7 @@ def snapshot_payload() -> dict[str, Any]:
         "top_persist": CS_TOP_PERSIST,
         "top_new": CS_TOP_NEW,
         "display_flow_min": CS_DISPLAY_MIN_MAIN_NET,
-        "hidden_mid": hidden_mid,
+        "hidden_mid": hidden_rest,
         "hidden_flow": hidden_flow,
         "hidden_pct": hidden_pct,
         "hidden_noise": hidden_noise,
@@ -1248,21 +1303,24 @@ def format_terminal_block() -> str:
 
     with _lock:
         signals = list(_state["last_signals"])
+        signals_time = str(_state.get("signals_time") or "")
         pick_candidates = list(_state.get("pick_candidates") or [])
+    if state == "no_data" and signals:
+        # 取数失败的一轮不清空上一轮结果（否则每 60s 闪一次空白），但**必须交代来源**
+        # —— 否则首行写着「有效 0 只 / 信号 0」却列着一串行，读者无从分辨这是哪一轮的。
+        lines.append(f"  （下面 {len(signals)} 只是 {signals_time or '—'} 的上一轮结果，本轮未刷新）")
     # 已按 `signal_sort_key` 排序（分组码在最前）⇒ 按组切片即保持组内顺序。
     persist_all = [s for s in signals if _display_group(s) == _GROUP_PERSIST]
     new_all = [s for s in signals if _display_group(s) == _GROUP_NEW]
 
-    # 展示层资金闸 + 涨幅闸 + **噪音排除闸**：只挡明确不达标的票；信号仍全部落库、
-    # 排序键不变。三闸都是「剔掉不看的」，不给方向 —— 不制造第二结论源。
-    def _keep(s: Mapping[str, Any]) -> bool:
-        return _display_flow_ok(s) and _display_pct_ok(s) and _display_noise_ok(s)
-
-    persist_rows = [s for s in persist_all if _keep(s)][:CS_TOP_PERSIST]
-    new_rows = [s for s in new_all if _keep(s)][:CS_TOP_NEW]
-    hidden_flow = sum(1 for s in persist_all + new_all if not _display_flow_ok(s))
-    hidden_pct = sum(1 for s in persist_all + new_all if not _display_pct_ok(s))
-    hidden_noise = sum(1 for s in persist_all + new_all if not _display_noise_ok(s))
+    # 展示层五道闸（封板在更早的 eligible 阶段）：只挡明确不达标的票；信号仍全部落库、
+    # 排序键不变。判据单源 `crosssection_view.display_ok`（与面板同一个函数）——
+    # 此前两出口各写一遍合取，加闸时必有一端漏掉。
+    persist_rows = [s for s in persist_all if display_ok(s)][:CS_TOP_PERSIST]
+    new_rows = [s for s in new_all if display_ok(s)][:CS_TOP_NEW]
+    # 剔除数按**第一道挡下的闸**归因（互斥、可加总）——与面板 `hidden_*` 同源。
+    hidden = count_hidden_by_gate(persist_all + new_all)
+    hidden_flow, hidden_pct, hidden_noise = hidden["flow"], hidden["pct"], hidden["noise"]
     top = (persist_rows + new_rows)[:CS_TOP_N]
 
     def _row(i: int, s: Mapping[str, Any]) -> str:

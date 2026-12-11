@@ -36,12 +36,10 @@ from scanner.crosssection_store import stored_persist
 from scanner.crosssection_view import (
     _GROUP_PERSIST,
     _consistency,
-    _display_flow_ok,
     _display_group,
-    _display_noise_ok,
-    _display_pct_ok,
     _pct_band,
     _volume_price,
+    display_ok,
     profile_text,
     signal_sort_key,
 )
@@ -199,15 +197,12 @@ def build_cs_terminal_panel(
         for d in derived:
             if _pct_band(d) == "顶部":
                 high_band[str(d["symbol"])] += 1
-        # 进组：与终端相同的准入 + 三闸 + 排序 + top3 截断。
+        # 进组：与终端**同一个**单源判据 + 排序 + top3 截断。
+        # ⚠ 三闸合取不许在这儿再写一遍（`flow and pct and noise` 曾是第 4 份拷贝）：
+        #   加第 4 道闸时端子/面板会同时改，而 AI 素材这份会被漏掉 ⇒ AI 看到票、
+        #   终端看不到（同一批数据两个口径）。
         shown = sorted(
-            (
-                d for d in derived
-                if _display_group(d) == _GROUP_PERSIST
-                and _display_flow_ok(d)
-                and _display_pct_ok(d)
-                and _display_noise_ok(d)
-            ),
+            (d for d in derived if _display_group(d) == _GROUP_PERSIST and display_ok(d)),
             key=signal_sort_key,
         )[:CS_TOP_PERSIST]
         for d in shown:
