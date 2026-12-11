@@ -541,3 +541,33 @@ def test_system_history_is_as_of_safe() -> None:
     allrows = _system_history(conn, ["SZ300001"], as_of="2026-11-20")["SZ300001"]
     assert "系统史 3次" in allrows and "最近11-15" in allrows, allrows
     conn.close()
+
+
+def test_stale_backfill_runs_in_parallel() -> None:
+    """多只陈旧票补日线必须**并发**：每只一次网络请求，串行等于把往返相加。
+
+    这是用户等在第一屏之前才花出去的秒数（实测面板 14 只里常有 5~7 只陈旧）。
+    """
+    import time
+
+    import scanner.ai_digest.research as research_mod
+    from scanner.ai_digest.agent import _backfill_stale_features
+
+    syms = [f"SZ3006{i:02d}" for i in range(4)]
+    feats = {s: SymbolFeatures(symbol=s, stale_days=10) for s in syms}
+    remote = [
+        {"date": f"2026-11-{d:02d}", "close": 10.0 + d * 0.1, "high": 11.0, "volume": 1000.0}
+        for d in range(1, 16)
+    ]
+    original = research_mod._remote_bars
+    try:
+        research_mod._remote_bars = lambda ctx, sym, n: (time.sleep(0.2), remote)[1]  # type: ignore[assignment]
+        t0 = time.time()
+        got = _backfill_stale_features(feats, object())  # type: ignore[arg-type]
+        dt = time.time() - t0
+    finally:
+        research_mod._remote_bars = original  # type: ignore[assignment]
+
+    assert all(got[s].backfilled for s in syms), "每只都应补到真值"
+    assert all(got[s].pct_5d is not None for s in syms)
+    assert dt < 0.6, f"4 只 × 0.2s 串行要 0.8s，实测 {dt:.2f}s"

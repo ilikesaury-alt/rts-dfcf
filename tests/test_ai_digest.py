@@ -1444,6 +1444,23 @@ def test_kline_batch_over_budget_keeps_every_symbol_visible():
     conn.close()
 
 
+def test_truncate_cuts_on_line_boundary_not_mid_number():
+    """输出超预算时只在**行边界**切：半截数字会被模型当成真值引用。
+
+    幻觉巡检也拦不住它——基准里就是同一串半截字符。故宁可少留一行，不留半行。
+    """
+    from scanner.ai_digest import research as R
+
+    line = "SZ300001 主力净额 12345万 涨幅 +3.21%"
+    text = "\n".join([line] * 400)  # 远超预算，且切点必然落在某行中间
+    out = R._truncate(text)
+    assert out.endswith("字符）")
+    body = out.rsplit("\n…（", 1)[0]
+    for kept in body.splitlines():
+        assert kept == line, f"截断出了半行：{kept!r}"
+    assert len(body) <= R._MAX_TOOL_CHARS
+
+
 def test_concepts_batch_over_budget_keeps_every_symbol_visible(monkeypatch):
     """20 票 × 20+ 个概念标签会超 3000 字符预算 ⇒ 不许让尾部一刀切切掉最后几只票。
 

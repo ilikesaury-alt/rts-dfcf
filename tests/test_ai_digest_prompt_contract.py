@@ -63,3 +63,14 @@ def test_research_brief_uses_the_single_suffix() -> None:
     assert BRIEF_INSTRUCTION not in plain
     summary = agent.build_summary_messages("候选清单", "", brief=True)[1]["content"]
     assert BRIEF_RESEARCH_INSTRUCTION in summary
+
+
+def test_research_report_format_requires_the_code() -> None:
+    """每票必须以 6 位代码开头 —— 决策账本（`decisions.parse_decisions`）按代码入账。
+
+    实测（2026-12-11 真跑）：模型把三只票全写成「七彩化学：…」不带代码 ⇒
+    `decision_audit` 报「未覆盖 3」、对账脚本记 0 只票。两个出报告的地方（调研阶段直出
+    与总结器）都要写死这条。
+    """
+    for prompt in (agent.RESEARCH_SYSTEM_PROMPT, agent.SUMMARY_SYSTEM_PROMPT):
+        assert "6 位代码" in prompt

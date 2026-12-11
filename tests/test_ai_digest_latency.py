@@ -255,7 +255,12 @@ def test_budget_exhausted_uses_summarizer_not_study_context():
     assert final_tools is None, "总结阶段不得再给工具"
     assert final_msgs[0]["content"] == SUMMARY_SYSTEM_PROMPT, "收尾必须用总结器提示词，而非调研上下文"
     assert res.summarized is True
-    assert res.text == "总结报告"
+    # 预算用尽（恰好把 2 次调用用完、没有任何「被挡下」的调用）也必须带确定性告警——
+    # 以前 `budget_exhausted = bool(skipped)` 在这条路上是 False，报告与模型自收尾无法区分。
+    assert res.budget_exhausted is True
+    assert res.stop_reason == "budget_calls"
+    assert res.text.startswith("⚠ 工具调用预算耗尽"), res.text[:40]
+    assert res.text.endswith("总结报告")
     # 工具输出全文仍是幻觉巡检基准
     assert "get_kline" in res.tool_output_blob
 
@@ -278,7 +283,10 @@ def test_summarize_off_returns_without_extra_call():
         conn.close()
     assert calls["n"] == 1, "默认不得为了排版多花一轮调用"
     assert res.summarized is False
-    assert res.text == "模型自己的结论"
+    # 正文 = 模型原话（banner 是代码写的，见 `ResearchResult.body`）；
+    # 一次工具都没调 ⇒ 必须标「零取证」（否则与真调研过的报告无法区分）。
+    assert res.body == "模型自己的结论"
+    assert res.text.startswith("⚠ 本次没有调用任何工具")
 
 
 def test_summarize_always_adds_exactly_one_call():
@@ -379,19 +387,23 @@ def test_cached_same_key_runs_once():
 def test_time_budget_stops_new_rounds(monkeypatch):
     """`max_seconds` 到点后不再开新一轮，用已有证据收尾，并在报告头**确定性**标注。
 
-    用**假时钟**（每次调用 +0.02s）而不是真 sleep：真 sleep 在满载 CI 上会抖，
+    用**假时钟**（每次调用 +25s）而不是真 sleep：真 sleep 在满载 CI 上会抖，
     测试本身成为噪声源（首版就这样红过一次）。
+    预算 100s、预留 min(75, 50%)=50s ⇒ 轮次可用 50s ⇒ 第 1 轮后剩余用尽，不开第 2 轮；
+    同时校验「剩余预算被当作单次调用的 timeout」—— 否则名义预算不是墙钟上限。
     """
     clock = {"t": 0.0}
 
     def tick() -> float:
-        clock["t"] += 0.02
+        clock["t"] += 25.0
         return clock["t"]
 
     calls = {"n": 0}
+    timeouts: list[float] = []
 
     def fake_chat(cfg, messages, tools=None, timeout=None):
         calls["n"] += 1
+        timeouts.append(timeout)
         return {
             "content": None,
             "tool_calls": [{"id": "a", "name": "get_kline", "arguments": '{"symbols":["SZ300001"]}'}],
@@ -409,7 +421,7 @@ def test_time_budget_stops_new_rounds(monkeypatch):
             tools=tools,
             max_rounds=8,
             max_calls=30,
-            max_seconds=0.05,
+            max_seconds=100.0,
             summarize=True,
         )
     finally:
@@ -418,6 +430,8 @@ def test_time_budget_stops_new_rounds(monkeypatch):
     assert res.rounds == 1, f"到点后不得开第二轮，实际 {res.rounds} 轮"
     assert res.text.startswith("⚠ 已到时间预算"), res.text[:40]
     assert calls["n"] == 2, "1 轮调研 + 1 次总结器"
+    # 第 1 轮拿到的超时必须 ≤ 轮次剩余预算（否则单轮可以随意跑满 180s）
+    assert 0 < timeouts[0] <= 30.0, timeouts
 
 
 def test_tool_failure_gets_deterministic_banner(monkeypatch):
@@ -493,3 +507,129 @@ def test_repeated_tool_failures_reduce_parallelism(monkeypatch):
     finally:
         conn.close()
     assert seen == [4, 2], f"失败后应减半，实际 {seen}"
+
+
+# ── ④ 三条预算出口 / 截断 / 非法参数 ────────────────────────────────────────────
+
+
+def test_rounds_exhausted_gets_deterministic_banner(monkeypatch):
+    """轮数用尽（非次数、非时间）也必须有代码写的告警。
+
+    此前 `budget_exhausted = bool(skipped)`：模型把轮次跑光却没有任何「被挡下」的调用时，
+    报告与「模型自己收尾」在任何出口上都不可区分（审计 M2 同族）。
+    """
+    def fake_chat(cfg, messages, tools=None, timeout=None):
+        return {
+            "content": None,
+            "tool_calls": [{"id": "a", "name": "get_kline", "arguments": '{"symbols":["SZ300001"]}'}],
+        }
+
+    conn, ctx = _ctx()
+    tools = [_slow_tool("get_kline", 0.0, [])]
+    monkeypatch.setattr(agent_mod, "chat", fake_chat)
+    try:
+        res = run_research(
+            CFG, [{"symbol": "SZ300001"}], ctx, tools=tools, max_rounds=1, max_calls=30
+        )
+    finally:
+        conn.close()
+    assert res.rounds == 1
+    assert res.stop_reason == "budget_rounds"
+    assert res.budget_exhausted is True
+    assert res.text.startswith("⚠ 轮数预算耗尽"), res.text[:50]
+    assert "总结器" in res.text.splitlines()[0], "轮数用尽时报告出自总结器，必须如实说明"
+
+
+def test_malformed_tool_arguments_are_not_executed(monkeypatch):
+    """参数不是合法 JSON ⇒ 不执行、回执说清、计为失败（进报告头告警）。
+
+    此前静默按空参执行并记 `ok=True`：模型只看到「请给代码」，以为已经查过。
+    """
+    executed: list[str] = []
+
+    def fake_chat(cfg, messages, tools=None, timeout=None):
+        n = len([m for m in messages if m.get("role") == "tool"])
+        if n == 0:
+            return {
+                "content": None,
+                "tool_calls": [{"id": "a", "name": "get_kline", "arguments": "{不是 JSON"}],
+            }
+        return {"content": "结论", "tool_calls": []}
+
+    conn, ctx = _ctx()
+    tools = [_slow_tool("get_kline", 0.0, executed)]
+    monkeypatch.setattr(agent_mod, "chat", fake_chat)
+    try:
+        res = run_research(CFG, [{"symbol": "SZ300001"}], ctx, tools=tools, summarize=False)
+    finally:
+        conn.close()
+    assert executed == [], "参数非法时不得执行工具"
+    assert res.tool_calls and res.tool_calls[0]["ok"] is False
+    assert "get_kline" in res.tool_failures
+    assert "不是合法 JSON" in res.tool_output_blob
+    assert res.text.startswith("⚠ 本轮 1 个工具查询失败"), res.text[:50]
+
+
+def test_truncated_final_report_is_flagged(monkeypatch):
+    """上游在 max_tokens 处截断 ⇒ 报告头必须标注（名单可能正好断在中间）。"""
+    def fake_chat(cfg, messages, tools=None, timeout=None):
+        return {"content": "现在能买\nSZ300001 甲：证据强", "tool_calls": [], "finish_reason": "length"}
+
+    conn, ctx = _ctx()
+    monkeypatch.setattr(agent_mod, "chat", fake_chat)
+    try:
+        res = run_research(CFG, [{"symbol": "SZ300001"}], ctx, tools=[], summarize=False)
+    finally:
+        conn.close()
+    assert res.truncated is True
+    assert res.text.startswith("⚠ 模型输出在上游被截断"), res.text[:50]
+
+
+def test_small_time_budget_still_runs_one_round(monkeypatch):
+    """小预算不得被「收尾预留」吃光：`--max-seconds 45` 至少要跑一轮调研。
+
+    实测（真实网关）：旧实现固定预留 75s ⇒ 45s 预算下 **0 轮**，报告头写着「0 轮」，
+    但正文看起来仍像一份正常调研报告。预留随预算封顶（≤ 一半）才符合直觉。
+    """
+    def fake_chat(cfg, messages, tools=None, timeout=None):
+        return {
+            "content": None,
+            "tool_calls": [{"id": "a", "name": "get_kline", "arguments": '{"symbols":["SZ300001"]}'}],
+        }
+
+    timeouts: list[float] = []
+
+    def fake_chat_rec(cfg, messages, tools=None, timeout=None):
+        timeouts.append(timeout)
+        return fake_chat(cfg, messages, tools=tools, timeout=timeout)
+
+    conn, ctx = _ctx()
+    tools = [_slow_tool("get_kline", 0.0, [])]
+    monkeypatch.setattr(agent_mod, "chat", fake_chat_rec)
+    try:
+        res = run_research(
+            CFG, [{"symbol": "SZ300001"}], ctx, tools=tools,
+            max_rounds=1, max_calls=30, max_seconds=45.0, summarize=False,
+        )
+    finally:
+        conn.close()
+    assert res.rounds == 1, "小预算也必须跑一轮（预留不得超过总预算一半）"
+    assert timeouts and timeouts[0] < agent_mod.TIMEOUT_S, "单轮超时必须被预算压住"
+
+
+def test_banner_numbers_are_not_treated_as_model_output():
+    """报告头里代码写的秒数/轮数不得被当成模型编造的数字。
+
+    实测：`--max-seconds 45` 的报告头含「45s / 0 轮」，拿整份 text 去巡检时这两个数字
+    每次都查无出处 ⇒ 每次误报「编造数字」。守卫变噪声 = 没有守卫（AGENTS.md 同款纪律）。
+    """
+    from scanner.ai_digest.agent import ResearchResult
+    from scanner.ai_digest.material import unverified_numbers
+
+    banner = "⚠ 已到时间预算（45s / 0 轮），以下基于已取得的证据，可能有未查项："
+    res = ResearchResult(
+        text=f"{banner}\n\nSZ300001 量比 2.31", rounds=0, banner=banner, stop_reason="time"
+    )
+    basis = "SZ300001 量比 2.31"
+    assert unverified_numbers(res.text, basis) == ["0", "45"], "整份 text 会误判 banner"
+    assert unverified_numbers(res.body, basis) == [], "正文里的数字都在基准里"

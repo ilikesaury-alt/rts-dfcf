@@ -137,3 +137,43 @@ def test_symbols_benchmark_includes_prompt(
     assert cli._run_symbols(args) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["unverified_numbers"] == []
+
+
+class TestTruncation:
+    """上游 `finish_reason=length`（max_tokens 截断）不得静默通过。
+
+    截断的报告与完整报告在人读产物上无法区分（名单可能正好断在中间），是审计
+    2026-11-12 M2 的同一族问题 —— 必须由代码显式处理。
+    """
+
+    def test_finish_reason_is_captured_from_last_chunk(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """流式最后一个 chunk 只带 `finish_reason`、`delta` 为空 —— 也必须采到。"""
+        payload = json.dumps({"choices": [{"delta": {}, "finish_reason": "length"}]})
+        _mock_post(monkeypatch, [_Resp(200, f"data: {payload}\n\ndata: [DONE]\n\n".encode())])
+        assert chat(CFG, _messages())["finish_reason"] == "length"
+
+    def test_transcribe_refuses_truncated_output(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from scanner.ai_digest import llm as llm_mod
+        from scanner.ai_digest.material import OffboardMaterials
+
+        mats = OffboardMaterials(date="2026-12-10", items=(), missing=(), symbols=())
+        monkeypatch.setattr(
+            llm_mod,
+            "chat",
+            lambda *a, **kw: {"content": "半份清单", "tool_calls": [], "finish_reason": "length"},
+        )
+        with pytest.raises(AIUpstreamError, match="截断"):
+            llm_mod.transcribe(CFG, mats)
+
+    def test_short_timeout_does_not_retry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """按剩余预算压短超时时重试会把总时长放大成多倍 —— 必须只打一次。"""
+        calls = _mock_post(monkeypatch, [_Resp(429), _sse("ok")])
+        with pytest.raises(AIUpstreamError, match="429"):
+            chat(CFG, _messages(), timeout=5.0)
+        assert len(calls) == 1

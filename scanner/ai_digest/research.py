@@ -280,9 +280,17 @@ def _as_float(v: Any) -> float | None:
 
 
 def _truncate(text: str) -> str:
+    """超过字符预算就截断，但**只在行边界**切。
+
+    ⚠ 从固定下标硬切会把行尾的数字切成半截（`主力净额 12345万` → `1234`），而模型会
+    把它当成真值引用——幻觉巡检也拦不住（基里同一串半截字符）。找不到合适换行时才硬切。
+    """
     if len(text) <= _MAX_TOOL_CHARS:
         return text
-    return text[:_MAX_TOOL_CHARS] + f"\n…（输出过长已截断，原始长度 {len(text)} 字符）"
+    head = text[:_MAX_TOOL_CHARS]
+    cut = head.rfind("\n")
+    body = head[:cut] if cut > _MAX_TOOL_CHARS // 2 else head
+    return body + f"\n…（输出过长已截断，原始长度 {len(text)} 字符）"
 
 
 def _fit_blocks(blocks: list[tuple[str, list[str]]], *, drop_head: bool, reserve: int = 0) -> str:

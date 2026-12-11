@@ -104,6 +104,24 @@ def _freshness(time_str: str, date_str: str = "") -> str:
     return _source_freshness(time_str, date_str, now=now_beijing())
 
 
+#: 调研循环退出原因 → 终端/stderr 提示（与 `agent._evidence_banner` 同一套口径：
+#: 预算有三条出口，每条都要有自己的说法，不能混写成一句「预算用尽」）。
+_STOP_NOTES: dict[str, str] = {
+    "time": "；⚠ 时间预算用尽",
+    "budget_calls": "；⚠ 工具调用预算用尽",
+    "budget_rounds": "；⚠ 轮数预算用尽",
+    "model_concluded": "",
+}
+
+
+def _stop_note(result: Any) -> str:
+    """stderr 一行总结里追加的确定性标记（截断也在这里说）。"""
+    note = _STOP_NOTES.get(str(getattr(result, "stop_reason", "model_concluded")), "")
+    if getattr(result, "truncated", False):
+        note += "；⚠ 输出被截断"
+    return note
+
+
 def _run_symbols(args: argparse.Namespace) -> int:
     """`--symbols` 入口：自选清单批量调研（research 模式专属，不读榜外段）。"""
     from scanner.ai_digest.llm import AIUpstreamError, magpie_config
@@ -190,9 +208,11 @@ def _run_symbols(args: argparse.Namespace) -> int:
         conn.close()
 
     # 幻觉巡检基准 = 模型实际收到的提示词 + 全部工具输出（与主流程一致）。
-    unverified = unverified_numbers(result.text, user_prompt + "\n" + result.tool_output_blob)
+    # ⚠ 只核**正文**（`result.body`）：报告头的确定性警示是代码写的，里面的秒数/轮数
+    #   本就查无出处，拿整份 `text` 去核会每次误报「编造数字」。
+    unverified = unverified_numbers(result.body, user_prompt + "\n" + result.tool_output_blob)
 
-    audit = audit_decisions(parse_decisions(result.text, keep_duplicates=True), symbols)
+    audit = audit_decisions(parse_decisions(result.body, keep_duplicates=True), symbols)
     if not audit.ok:
         print(f"[!] 结构化检查：{audit.text()}", file=sys.stderr)
 
@@ -221,12 +241,15 @@ def _run_symbols(args: argparse.Namespace) -> int:
                 "text": result.text,
                 "unverified_numbers": unverified,
                 "tool_summary": result.tool_summary(),
+                "budget_exhausted": bool(getattr(result, "budget_exhausted", False)),
+                "stop_reason": str(getattr(result, "stop_reason", "model_concluded")),
+                "truncated": bool(getattr(result, "truncated", False)),
                 "time_exhausted": bool(getattr(result, "time_exhausted", False)),
                 "tool_failures": list(getattr(result, "tool_failures", ())),
                 "skipped_calls": int(getattr(result, "skipped_calls", 0)),
                 "decisions": [
                     {"symbol": d.symbol, "name": d.name, "group": d.group}
-                    for d in parse_decisions(result.text)
+                    for d in parse_decisions(result.body)
                 ],
                 "decision_audit": {
                     "out_of_pool": list(audit.out_of_pool),
@@ -560,7 +583,7 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"[i] 调研完成：{len(result.tool_calls)} 次工具调用 / {result.rounds} 轮"
                 f"（报告：{'总结器重构' if result.summarized else '调研阶段直出'}"
-                f"{'；⚠ 时间预算用尽' if result.time_exhausted else ''}）",
+                f"{_stop_note(result)}）",
                 file=sys.stderr,
             )
 
@@ -596,13 +619,14 @@ def main(argv: list[str] | None = None) -> int:
         check_blob = user_prompt_research + chr(10) + tool_blob
     else:
         check_blob = build_messages(mats, args.mode, brief=args.brief)[1]["content"]
-    unverified = unverified_numbers(text, check_blob)
+    # 同上：research 模式只核正文；analyze/transcribe 没有 banner 概念，逐字不变。
+    unverified = unverified_numbers(getattr(result, "body", text), check_blob)
 
     # 结构校验（research）：池外票 / 重复分组 / 未覆盖 —— 确定性判定，不依赖模型。
     audit = None
     if args.mode == "research":
         _pool = [str(r.get("symbol")) for r in rows_for_model if r.get("symbol")]
-        audit = audit_decisions(parse_decisions(text, keep_duplicates=True), _pool)
+        audit = audit_decisions(parse_decisions(getattr(result, "body", text), keep_duplicates=True), _pool)
         if not audit.ok:
             print(f"[!] 结构化检查：{audit.text()}", file=sys.stderr)
 
@@ -641,13 +665,15 @@ def main(argv: list[str] | None = None) -> int:
                 "tool_summary": tool_summary,
                 "summarized": bool(getattr(result, "summarized", False)),
                 "budget_exhausted": bool(getattr(result, "budget_exhausted", False)),
+                "stop_reason": str(getattr(result, "stop_reason", "model_concluded")),
+                "truncated": bool(getattr(result, "truncated", False)),
                 "time_exhausted": bool(getattr(result, "time_exhausted", False)),
                 "tool_failures": list(getattr(result, "tool_failures", ())),
                 "skipped_calls": int(getattr(result, "skipped_calls", 0)),
                 "decisions": (
                     [
                         {"symbol": d.symbol, "name": d.name, "group": d.group}
-                        for d in parse_decisions(text)
+                        for d in parse_decisions(getattr(result, "body", text))
                     ]
                     if args.mode == "research"
                     else []

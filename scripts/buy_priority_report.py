@@ -530,10 +530,10 @@ def run_ai_review(symbols: list[str], names: dict[str, str]) -> tuple[str, list[
     try:
         from scanner.ai_digest.material import unverified_numbers
 
-        unverified = unverified_numbers(res.text, prompt + chr(10) + res.tool_output_blob)
+        unverified = unverified_numbers(getattr(res, "body", res.text), prompt + chr(10) + res.tool_output_blob)
     except Exception:  # noqa: BLE001
         unverified = []
-    return res.text, list(unverified)
+    return getattr(res, "body", res.text), list(unverified)
 
 
 def classify_events(ann: list[dict], *, signal_date: str, lookback: int = ANN_LOOKBACK) -> list[str]:

@@ -23,6 +23,7 @@ from scanner.ai_digest.decisions import (  # noqa: E402
     GROUPS,
     UNGROUPED,
     Decision,
+    audit_decisions,
     normalize_symbol,
     parse_decisions,
 )
@@ -72,6 +73,28 @@ class TestParse:
         ]
         assert [d.name for d in ds] == ["三只松鼠", "顶固集创", "中文在线", "特锐德"]
 
+    def test_group_summary_line_after_list_is_not_counted(self) -> None:
+        """名单之后那句「现在能买：无。」是结尾总结 —— 其后复述的代码不得再计票。
+
+        实测：模型先列三只票、再写「现在能买：无。三只均无资金共振」、「再等等」之后
+        又复述两只 ⇒ 审计报 `duplicates`（假告警，且名单口径被污染）。
+        """
+        text = (
+            "现在能买\n"
+            "SZ300758 七彩化学：缩量贴前高\n"
+            "SZ301171 易点天下：资金流出\n"
+            "现在能买：无。三只均无资金共振\n"
+            "再等等\n"
+            "SZ300758 七彩化学：再看一眼\n"
+        )
+        ds = parse_decisions(text, keep_duplicates=True)
+        assert [d.symbol for d in ds] == ["SZ300758", "SZ301171"], ds
+
+    def test_group_summary_line_before_list_does_not_drop_it(self) -> None:
+        """同一句式出现在最前面时不得提前收工（后面才是真名单）。"""
+        text = "现在能买：无。\n再等等\nSZ300758 七彩化学：位置偏高\n"
+        assert [d.symbol for d in parse_decisions(text)] == ["SZ300758"]
+
     def test_summary_section_is_not_a_list(self) -> None:
         """总结段后的代码是复述 —— 计进来会把「整体判断」当成第四组票。"""
         assert all(d.symbol != "SZ300999" for d in parse_decisions(_REPORT))
@@ -95,6 +118,46 @@ class TestParse:
         assert normalize_symbol("600000") == "SH600000"
         assert normalize_symbol("830799") == "BJ830799"
         assert normalize_symbol("bj830799") == "BJ830799"
+
+    def test_panel_numbered_rows_are_parsed(self) -> None:
+        """面板编号列格式 `1 SZ300319 名称` 必须识别。
+
+        提示词（`agent._region_lines`）就是按这个格式喂给模型的，模型照抄时若不认，
+        这只票会从决策账本里静默消失（只表现为不可解释的「未覆盖」）。
+        """
+        text = "现在能买\n1 SZ300319 同花顺 缩量贴前高\n12 SZ300666 江丰电子 资金最强\n"
+        ds = parse_decisions(text)
+        assert [d.symbol for d in ds] == ["SZ300319", "SZ300666"], ds
+        assert [d.name for d in ds] == ["同花顺", "江丰电子"]
+        audit = audit_decisions(parse_decisions(text, keep_duplicates=True), ["SZ300319", "SZ300666"])
+        assert audit.ok and not audit.unmentioned
+
+    def test_name_first_rows_are_parsed(self) -> None:
+        """模型爱写「名称（代码）：…」—— 不认就把整份报告的对账记成 0 只票。
+
+        实测（2026-12-11 真跑）：三只票全写成 `七彩化学（SZ300758）：现在能买。…`，
+        `decision_audit.unmentioned` 列出全部三只，决策列表却是空的。
+        """
+        text = "现在能买\n七彩化学（SZ300758）：现在能买。\n金龙鱼(300999) 资金流出\n"
+        ds = parse_decisions(text)
+        assert [d.symbol for d in ds] == ["SZ300758", "SZ300999"], ds
+        assert [d.name for d in ds] == ["七彩化学", "金龙鱼"]
+
+    def test_bracketed_number_is_not_a_code(self) -> None:
+        """括号里的普通 6 位数（金额/占比）不得被当成股票代码。"""
+        text = "现在能买\n七彩化学（SZ300758）：能买，净额（123456）\n江丰电子（3300758）\n"
+        assert [d.symbol for d in parse_decisions(text)] == ["SZ300758"]
+
+    def test_prose_mentioning_codes_is_not_a_decision(self) -> None:
+        """叙述句里提到的代码不是决策行（裸 6 位数字一律不认）。"""
+        text = "现在能买\n七彩化学（SZ300758）：能买\n主要风险在于 300758 与 300999 这两只\n"
+        ds = parse_decisions(text)
+        assert [d.symbol for d in ds] == ["SZ300758"], ds
+
+    def test_numbered_prefix_does_not_swallow_dates(self) -> None:
+        """行首的日期/普通数字不得被当成序号或代码（否则会凭空多出票）。"""
+        ds = parse_decisions("现在能买\n2026-12-11 数据源已更新\n3 只候选里有 2 只证据不足\n")
+        assert ds == [], ds
 
 
 def _db() -> sqlite3.Connection:

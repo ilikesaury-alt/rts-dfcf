@@ -12,6 +12,11 @@ tool_calls`），我们把 `research.build_tools()` 的真实数据工具交给�
    （`research._MAX_TOOL_CHARS`）。没有封顶的话，一个「多查点」的建议能烧掉几十次外网请求。
 3. **工具失败要说人话**（「该数据本轮不可用」），不能静默返回空 —— 模型会把空数据当成
    「查过了，没有」，那是幻觉的温床。
+4. **报告头由代码写**：预算三条出口（次数/轮数/时间）、工具失败、上游截断（max_tokens）、
+   零取证都在 `_evidence_banner` 里如实标注，不靠模型自觉；这些行属代码而非模型输出，
+   故校验（幻觉巡检/决策解析）只看 `ResearchResult.body`。
+5. **预算必须是墙钟上限**：`max_seconds` 先扣收尾预留，再把剩余预算当单次调用超时
+   （`llm.chat` 在缩短的超时下不重试）。
 """
 
 from __future__ import annotations
@@ -29,12 +34,14 @@ from scanner.ai_digest.features import (
     render_feature_block,
 )
 from scanner.ai_digest.llm import (
+    TIMEOUT_S,
+    TRUNCATED_FINISH_REASONS,
     MagpieConfig,
     chat,
 )
 from scanner.ai_digest.panel import PanelRegion, PanelSnapshot
 from scanner.ai_digest.prompts import brief_suffix
-from scanner.ai_digest.research import ResearchContext, ToolSpec, build_tools, run_tool
+from scanner.ai_digest.research import ResearchContext, ToolOutput, ToolSpec, build_tools, run_tool
 from scanner.config import now_beijing
 from scanner.utils import EXTERNAL_FAILURES
 
@@ -77,6 +84,8 @@ RESEARCH_SYSTEM_PROMPT = "\n".join(
         "    删修饰词（明显/显著/较为/相对/有所）、删过程话（我查了/数据显示/综合来看）、",
         "    同一事实只说一遍。",
         "11. 不要用 Markdown 标题/列表符号/加粗；需要分段就用单个换行。",
+        "12. **每只票必须以 6 位代码开头**（如 `SZ300758 七彩化学：…`）—— 报告要按代码入账，",
+        "    只写名字的票无法对账（实测跑过：三只全写成「七彩化学：…」，对账记成 0 只票）。",
     ]
 )
 
@@ -114,6 +123,37 @@ class ResearchResult:
 
     skipped_calls: int = 0
     """因预算未执行的工具调用次数（跨轮累计）。"""
+
+    stop_reason: str = "model_concluded"
+    """调研循环的**退出原因**：`model_concluded` / `budget_calls` / `budget_rounds` / `time`。
+
+    ⚠ 为什么不能只看 `budget_exhausted` 布尔位：预算有三条出口（次数/轮数/时间），而
+    「轮数用尽」与「次数恰好用尽」这两种被截断的方式产出的报告，在结构上与模型自己
+    收尾的报告无法区分（同一类问题见 `budget_exhausted` 的注释）。三种出口都要能写进
+    报告头——那是**代码**写的告警，不靠模型自觉。
+    """
+
+    truncated: bool = False
+    """模型输出在上游被截断（`finish_reason=length`，达到 max_tokens）。
+
+    ⚠ 静默截断的报告看起来与完整报告一模一样，名单可能正好断在中间 —— 故必须由
+    `_evidence_banner` 写进报告头，而不是等读者自己发现少了一只票。
+    """
+
+    banner: str = ""
+    """报告头里**代码生成**的确定性警示（已拼进 `text` 的最前面）。
+
+    ⚠ 它不属模型输出：里面的秒数/次数（如「240s / 5 轮」）当然不会出现在提示词或
+    工具输出里 —— 拿整个 `text` 去跑幻觉巡检，这两个数字每次都会被判成「编造数字」。
+    校验只看 `body`。
+    """
+
+    @property
+    def body(self) -> str:
+        """正文（摘掉确定性 banner）—— 幻觉巡检 / 决策解析只该看这一段。"""
+        if self.banner and self.text.startswith(self.banner):
+            return self.text[len(self.banner) :].lstrip("\n")
+        return self.text
 
     def tool_summary(self) -> str:
         if not self.tool_calls:
@@ -166,6 +206,8 @@ SUMMARY_SYSTEM_PROMPT = "\n".join(
         "7. 结尾一句话整体判断：会不会动手、为什么。",
         "8. 不要用 Markdown 标题/列表符号/加粗；需要分段就用单个换行。",
         "9. **简洁是硬要求**：每只票 ≤ 60 字；删修饰词与过程话，同一事实只说一遍。",
+        "10. **每只票必须以 6 位代码开头**（`SZ300758 七彩化学：…`）—— 报告按代码对账，",
+        "    只写名字的票无法入账。",
     ]
 )
 
@@ -320,6 +362,32 @@ _SOFT_STOP_RATIO = 0.7
 #: 单次调用本身已是批量（`_MAX_SYMBOLS_PER_CALL=20`），不需要更高并发。
 _PARALLEL_WORKERS = 4
 
+#: 收尾总结的预留秒数（从 `--max-seconds` 里**先扣掉**）。
+#: 不留预算的话，`--max-seconds` 永远恒超一整个收尾调用（实测总结 18~157s，抖动极大）。
+_SUMMARY_RESERVE_S = 75.0
+
+#: 剩余轮次预算低于此值就不再开新轮 —— 不够跑完一次 LLM 往返，开了也只会被超时杀掉。
+_MIN_ROUND_S = 10.0
+
+#: 收尾总结的超时下限：预算已耗尽时也要把已有证据变成可读文字。
+_MIN_SUMMARY_S = 60.0
+
+
+def _round_timeout(remaining: float | None) -> float:
+    """单轮 LLM 调用的超时：有预算就看剩余（不超过默认值），无预算就用默认值。
+
+    ⚠ 把剩余预算当 `timeout` 传给上游，`--max-seconds` 才是真正的墙钟上限；
+    同时 `llm.chat` 在 `timeout < TIMEOUT_S` 时**不重试**（重试会把总时长放大成多倍）。
+    """
+    return TIMEOUT_S if remaining is None else min(TIMEOUT_S, remaining)
+
+
+def _summary_timeout(deadline: float | None) -> float:
+    """收尾总结的超时：优先花剩余预算，但不低于 `_MIN_SUMMARY_S`（宁可超一点也要出报告）。"""
+    if deadline is None:
+        return TIMEOUT_S
+    return max(_MIN_SUMMARY_S, min(TIMEOUT_S, deadline - time.monotonic()))
+
 
 def _run_calls_parallel(
     jobs: list[tuple[ToolSpec | None, dict[str, Any]]],
@@ -408,27 +476,47 @@ def _prefetch_features(
 #: 陈旧票补取日线时最多回溯多少天（要够算 10 日累计 + 20 日高点）。
 _BACKFILL_DAYS = 25
 
+#: 陈旧票补取的并发上限（每只票一次雪球 K 线请求）。
+#: 实测面板 14 只里常有 5~7 只陈旧，串行等于把网络往返**相加**；与 `_PARALLEL_WORKERS`
+#: 同量级是为了不把雪球打限频（每只票只有 1 个请求，不存在放大）。
+_BACKFILL_WORKERS = 4
+
+
+def _remote_bars_or_none(ctx: ResearchContext, symbol: str) -> list[dict[str, Any]] | None:
+    """线程安全地取一只票的远程日线：失败返回 None（补取是增强，不是前置条件）。"""
+    from scanner.ai_digest.research import _remote_bars
+
+    try:
+        return _remote_bars(ctx, symbol, _BACKFILL_DAYS)
+    except EXTERNAL_FAILURES:
+        return None
+
 
 def _backfill_stale_features(
     feats: dict[str, SymbolFeatures],
     ctx: ResearchContext,
 ) -> dict[str, SymbolFeatures]:
-    """对陈旧/无本地数据的票联网补日线，用真值重算特征（失败的保持置空）。"""
+    """对陈旧/无本地数据的票联网补日线，用真值重算特征（失败的保持置空）。
+
+    补取**并行**（每只票一次请求，`_BACKFILL_WORKERS` 封顶）：这是用户等在第一屏之前
+    才花出去的秒数。特征重算仍在主线程完成 —— `features_from_bars` 是纯函数，
+    公式只有一份，两处不会漂移。
+    """
     stale = [s for s, f in feats.items() if f.is_stale or f.pct_5d is None]
     if not stale:
         return feats
 
-    from scanner.ai_digest.research import _remote_bars
+    if len(stale) > 1:
+        from concurrent.futures import ThreadPoolExecutor
 
-    for sym in stale:
-        try:
-            # 复用 `research._remote_bars` —— 它已处理好「循环内闭包捕获」与缓存键
-            # （`ruff B023` 正是这个坑），且与 `get_kline` 共享同一缓存条目。
-            bars = _remote_bars(ctx, sym, _BACKFILL_DAYS)
-        except EXTERNAL_FAILURES:
-            continue  # 补不到就保持置空（调用侧会点名，模型自己走工具）
+        with ThreadPoolExecutor(max_workers=min(_BACKFILL_WORKERS, len(stale))) as pool:
+            bars_list = list(pool.map(lambda s: _remote_bars_or_none(ctx, s), stale))
+    else:
+        bars_list = [_remote_bars_or_none(ctx, stale[0])]
+
+    for sym, bars in zip(stale, bars_list, strict=True):
         if not bars:
-            continue
+            continue  # 补不到就保持置空（调用侧会点名，模型自己走工具）
         # 把远程 bar 归一成 `(date, close, high, volume)` 旧→新，交给
         # `features.features_from_bars` —— 公式只有一份，两处不会漂移。
         ordered = sorted(bars, key=lambda x: str(x["date"]))
@@ -449,32 +537,71 @@ def _failed_tools(calls: list[dict[str, Any]]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(str(c.get("name") or "?") for c in calls if not c.get("ok", True)))
 
 
-def _evidence_banner(
+def _stop_reason(
     *,
     time_exhausted: bool,
-    budget_exhausted: bool,
+    skipped_total: int,
+    rounds: int,
+    max_rounds: int,
+    calls: int,
+    max_calls: int,
+) -> str:
+    """循环停在哪儿（四个取值见 `ResearchResult.stop_reason`）。
+
+    ⚠ 只在**没拿到模型结论**的出口调用：`budget_calls` 不能只看 `skipped_total`——
+    模型也可能恰好把预算用完而没有任何被挡下的调用（`len(calls) == max_calls`），
+    那时同样是被掐断的，之前完全没有告警（审计 2026-11-12 M2 同族）。
+    """
+    if time_exhausted:
+        return "time"
+    if skipped_total or calls >= max_calls:
+        return "budget_calls"
+    if rounds >= max_rounds:
+        return "budget_rounds"
+    return "model_concluded"
+
+
+def _evidence_banner(
+    *,
+    stop_reason: str = "model_concluded",
+    truncated: bool = False,
+    tool_calls: int = 0,
     failures: tuple[str, ...],
     skipped_total: int,
     max_calls: int,
     rounds: int,
+    max_rounds: int,
     max_seconds: float | None,
 ) -> str:
     """报告头的**确定性**证据警示（不依赖模型，任何读者都能看到）。
 
     为什么必须放在正文之前：缺证据的报告在结构上与完整报告无法区分 —— 模型会把
     「没查到」写成「无明显风险」，读者无从分辨（审计 2026-11-12 M2 同一教训）。
+    预算的三条出口、上游截断、工具失败**各自一句**，不混写（读者要能分辨缺在哪）。
     """
     lines: list[str] = []
-    if time_exhausted:
+    if stop_reason == "time":
         lines.append(
             f"⚠ 已到时间预算（{max_seconds or 0:.0f}s / {rounds} 轮），"
             "以下基于已取得的证据，可能有未查项："
         )
-    if budget_exhausted:
+    elif stop_reason == "budget_calls":
+        extra = f"，{skipped_total} 次未执行" if skipped_total else ""
         lines.append(
-            f"⚠ 工具预算耗尽（{max_calls} 次调用 / {rounds} 轮，{skipped_total} 次未执行），"
+            f"⚠ 工具调用预算耗尽（{max_calls} 次 / {rounds} 轮{extra}），"
             "以下基于已取得的证据，可能有未查项："
         )
+    elif stop_reason == "budget_rounds":
+        lines.append(
+            f"⚠ 轮数预算耗尽（{rounds}/{max_rounds} 轮，模型未能自己收尾），"
+            "以下由总结器基于已取得的证据撰写，可能有未查项："
+        )
+    if truncated:
+        lines.append("⚠ 模型输出在上游被截断（达到 max_tokens），结论不完整，名单可能缺尾：")
+    if tool_calls == 0:
+        # 一次工具都没调也可能出报告（预算不足或模型直接收尾），
+        # 而「零取证」的结论与调了十次工具的报告在结构上同样无法区分。
+        lines.append("⚠ 本次没有调用任何工具（结论仅基于候选清单，无外部证据）：")
     if failures:
         lines.append(
             f"⚠ 本轮 {len(failures)} 个工具查询失败（{'、'.join(failures)}），相关结论缺少证据："
@@ -517,6 +644,8 @@ def run_research(
     出错就当没有，不影响调研。
     `max_seconds`：**总时长预算**（None/<=0 = 不限）。到点后不再开新一轮，直接用已有
     证据收尾 —— 轮数/调用数是「次数预算」，拦不住单轮 157s 的抖动（实测见过）。
+    该预算**含收尾总结**（先扣 `_SUMMARY_RESERVE_S`，否则预算恒超一个完整的 LLM 往返），
+    且作为单次调用的 `timeout` 传给上游：名义预算必须真的是墙钟上限。
     """
     tool_list = tools if tools is not None else build_tools()
     schemas = [t.schema() for t in tool_list]
@@ -550,15 +679,26 @@ def run_research(
     soft_stop_warned = False
     soft_stop_at = max(1, int(max_calls * _SOFT_STOP_RATIO))
 
+    #: 轮次可用的截止时刻：收尾总结要用的那部分**先扣掉**。
+    #: 不扣的话「跑满轮次 + 再打一次总结」必然超预算（实测总结 18~157s）。
+    #: 但预留**不得超过总预算的一半** —— 否则小预算（如 `--max-seconds 45`）会被预留吃光，
+    #: 一轮调研都不跑却照旧出报告（看起来像正常调研）。
+    round_deadline = (
+        None
+        if deadline is None
+        else deadline - min(_SUMMARY_RESERVE_S, float(max_seconds or 0) * 0.5)
+    )
+
     #: 并发度：本轮出现 ≥2 个工具失败（多为限频/反爬）就减半，避免越挫越凶。
     workers = _PARALLEL_WORKERS
 
     while rounds < max_rounds and len(calls) < max_calls:
-        if deadline is not None and time.monotonic() >= deadline:
+        remaining = None if round_deadline is None else round_deadline - time.monotonic()
+        if remaining is not None and remaining < _MIN_ROUND_S:
             time_exhausted = True
             break
         rounds += 1
-        resp = chat(cfg, messages, tools=schemas)
+        resp = chat(cfg, messages, tools=schemas, timeout=_round_timeout(remaining))
         tool_calls = resp.get("tool_calls") or []
         content = resp.get("content")
 
@@ -569,19 +709,28 @@ def run_research(
             # 的痛点是慢，不该为了排版默认加一轮。
             blob_now = "\n".join(blob_parts)
             text = (content or "").strip()
+            truncated = resp.get("finish_reason") in TRUNCATED_FINISH_REASONS
             if summarize_always:
-                resp = chat(cfg, build_summary_messages(user, blob_now, brief=brief), tools=None)
+                resp = chat(
+                    cfg,
+                    build_summary_messages(user, blob_now, brief=brief),
+                    tools=None,
+                    timeout=_summary_timeout(deadline),
+                )
                 text = (resp.get("content") or "").strip() or text
+                truncated = resp.get("finish_reason") in TRUNCATED_FINISH_REASONS
             if not text:
                 text = "（模型未给出结论）"
             failures = _failed_tools(calls)
             banner = _evidence_banner(
-                time_exhausted=False,
-                budget_exhausted=False,
+                stop_reason="model_concluded",
+                truncated=truncated,
+                tool_calls=len(calls),
                 failures=failures,
                 skipped_total=skipped_total,
                 max_calls=max_calls,
                 rounds=rounds,
+                max_rounds=max_rounds,
                 max_seconds=max_seconds,
             )
             return ResearchResult(
@@ -592,6 +741,8 @@ def run_research(
                 summarized=bool(summarize_always),
                 tool_failures=failures,
                 skipped_calls=skipped_total,
+                truncated=truncated,
+                banner=banner,
             )
 
         # 模型的 assistant 轮次必须回放（含它要调的工具），否则下一轮它看不到自己请求过什么。
@@ -611,27 +762,45 @@ def run_research(
         # 预算耗尽：只执行装得下的那几个，其余如实告知（**不静默丢**）。
         room = max_calls - len(calls)
         runnable, skipped = tool_calls[:room], tool_calls[room:]
+        #: 对齐 `runnable` 的 `(name, args)`；参与执行的子集另记位置（并行结果按位置回填）。
+        meta: list[tuple[str, dict[str, Any]]] = []
         jobs: list[tuple[ToolSpec | None, dict[str, Any]]] = []
-        names: list[str] = []
-        for tc in runnable:
+        job_positions: list[int] = []
+        bad_args: dict[int, str] = {}
+        for pos, tc in enumerate(runnable):
             name = tc.get("name") or ""
             raw_args = tc.get("arguments") or "{}"
             try:
                 args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-            except json.JSONDecodeError:
-                args = {}
+                if not isinstance(args, dict):  # 模型偶尔把参数写成字符串/数组
+                    raise TypeError("参数必须是 JSON 对象")
+            except (json.JSONDecodeError, TypeError, ValueError) as e:
+                # ⚠ 以前静默按空参执行：工具只回一句「请给代码」，而这次调用被记为**成功**
+                #   ⇒ 模型以为「已查过、没数据」（幻觉温床），报告头也无任何告警。
+                meta.append((name, {}))
+                bad_args[pos] = (
+                    f"（本次未执行 {name}：工具参数不是合法 JSON（{type(e).__name__}），"
+                    "请按 schema 重新发起这一项）"
+                )
+                continue
+            meta.append((name, args))
             jobs.append((next((t for t in tool_list if t.name == name), None), args))
-            names.append(name)
+            job_positions.append(pos)
 
         # 同一轮里的多个调用**并行**执行（省 LLM 往返，见 `_run_calls_parallel`）。
         _tool_t0 = time.monotonic()
-        outputs = _run_calls_parallel(jobs, ctx, max_workers=workers)
+        exec_outputs = _run_calls_parallel(jobs, ctx, max_workers=workers)
         if jobs:
             print(
                 f"[i] 工具取数 {time.monotonic() - _tool_t0:.1f}s（{len(jobs)} 个）",
                 file=sys.stderr,
             )
-        for tc, name, args, out in zip(runnable, names, [j[1] for j in jobs], outputs, strict=True):
+        outputs: list[Any] = [""] * len(runnable)
+        for pos, out in zip(job_positions, exec_outputs, strict=True):
+            outputs[pos] = out
+        for pos, msg in bad_args.items():
+            outputs[pos] = ToolOutput(msg, False)
+        for tc, (name, args), out in zip(runnable, meta, outputs, strict=True):
             tool_ok = getattr(out, "ok", None)
             if tool_ok is None:  # 测试/fake 返回纯 str 时退回旧启发式，不破坏既有 mock
                 tool_ok = bool(out) and "失败" not in out[:40]
@@ -676,20 +845,37 @@ def run_research(
     #   现在把它换成只看证据的总结器 ⇒ **调用次数不变**，但上下文从「12 个工具 schema +
     #   全部来回」缩成「候选清单 + 证据全文」，更快也更聚焦。没有靠加调用换简洁。
     blob = "\n".join(blob_parts)
-    budget_exhausted = bool(skipped)
-    failures = _failed_tools(calls)
-    banner = _evidence_banner(
+    reason = _stop_reason(
         time_exhausted=time_exhausted,
-        budget_exhausted=budget_exhausted,
-        failures=failures,
         skipped_total=skipped_total,
-        max_calls=max_calls,
         rounds=rounds,
-        max_seconds=max_seconds,
+        max_rounds=max_rounds,
+        calls=len(calls),
+        max_calls=max_calls,
     )
+    budget_exhausted = reason in ("budget_calls", "budget_rounds")
+    failures = _failed_tools(calls)
+
+    def banner_for(truncated_out: bool = False) -> str:
+        """报告头警示。**参数只在这一处拼** —— 收尾前后各需要一份，写两遍就会漂移
+        （实测：第二处漏传 `tool_calls` 时，报告头一边说「用了 3 次调用」一边说
+        「本次没有调用任何工具」）。只有「截断」是收尾之后才知道的。"""
+        return _evidence_banner(
+            stop_reason=reason,
+            truncated=truncated_out,
+            tool_calls=len(calls),
+            failures=failures,
+            skipped_total=skipped_total,
+            max_calls=max_calls,
+            rounds=rounds,
+            max_rounds=max_rounds,
+            max_seconds=max_seconds,
+        )
+
+    banner = banner_for()
     if not summarize:
         return ResearchResult(
-            text=_with_banner("（已达工具调用上限，本次未生成结论）", banner),
+            text=_with_banner("（已达预算上限，本次未生成结论）", banner),
             rounds=rounds,
             tool_calls=calls,
             tool_output_blob=blob,
@@ -697,9 +883,21 @@ def run_research(
             time_exhausted=time_exhausted,
             tool_failures=failures,
             skipped_calls=skipped_total,
+            stop_reason=reason,
+            banner=banner,
         )
-    resp = chat(cfg, build_summary_messages(user, blob, brief=brief), tools=None)
+    resp = chat(
+        cfg,
+        build_summary_messages(user, blob, brief=brief),
+        tools=None,
+        # 收尾总结的可用超时：优先花剩余预算，但**留一个下限**（
+        # 预算耗尽还静默无报告是最坏的结果；宁可超几十秒，也要把已有证据变成可读文字）。
+        timeout=_summary_timeout(deadline),
+    )
     text = (resp.get("content") or "").strip() or "（模型未给出结论）"
+    truncated = resp.get("finish_reason") in TRUNCATED_FINISH_REASONS
+    if truncated:
+        banner = banner_for(truncated_out=True)
     return ResearchResult(
         text=_with_banner(text, banner),
         rounds=rounds,
@@ -710,4 +908,7 @@ def run_research(
         time_exhausted=time_exhausted,
         tool_failures=failures,
         skipped_calls=skipped_total,
+        stop_reason=reason,
+        truncated=truncated,
+        banner=banner,
     )

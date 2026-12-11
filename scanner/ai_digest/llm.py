@@ -32,6 +32,8 @@ from scanner.utils import EXTERNAL_FAILURES
 
 __all__ = [
     "AIUpstreamError",
+    "TIMEOUT_S",
+    "TRUNCATED_FINISH_REASONS",
     "MagpieConfig",
     "BRIEF_INSTRUCTION",
     "BRIEF_RESEARCH_INSTRUCTION",
@@ -55,6 +57,12 @@ TIMEOUT_S = 180.0
 #: 只对 429 / 5xx / 网络错误退避重试，401/403 等确定性故障直接抛。
 _MAX_ATTEMPTS = 3
 _RETRY_BASE_S = 1.0
+
+#: 上游「输出被截断」的 `finish_reason`（达到 max_tokens）。
+#: ⚠ 静默截断的报告与人读产物上的**完整**报告无法区分：名单可能正好断在中间。
+#:   故一定要显式处理 —— `transcribe` 报错拒绝展示，`agent.run_research` 在报告头
+#:   打确定性告警（两边都用这一个常量，不在其他地方写字符串字面量）。
+TRUNCATED_FINISH_REASONS: tuple[str, ...] = ("length",)
 
 #: 等待注入点：测试里 patch 成 no-op，避免既有失败路径测试真实 sleep。
 _sleep = time.sleep
@@ -181,8 +189,14 @@ def chat(
 
     重试必须幂等：`temperature=0` 且请求无副作用，重发同一批 messages 安全。
     `max_attempts=1` 可关掉重试（测试确定性失败路径时用）。
+
+    ⚠ **`timeout < TIMEOUT_S` 时不重试**：那是调用方在按剩余预算压超时
+    （`agent.run_research` 的 `--max-seconds`）。此时重试 3 次 = 把总时长放大三倍，
+    名义预算就形同虚设；正常长超时（整次请求）仍按原策略退避重试。
     """
     attempts = max(1, max_attempts)
+    if timeout < TIMEOUT_S:
+        attempts = 1
     for attempt in range(1, attempts + 1):
         try:
             return _chat_once(cfg, messages, tools=tools, timeout=timeout)
@@ -207,7 +221,10 @@ def _chat_once(
 ) -> dict[str, Any]:
     """单次聊天调用（支持 tool-calling）。
 
-    → `{"content": str|None, "tool_calls": [{"id","name","arguments"}]}`。
+    → `{"content": str|None, "tool_calls": [{"id","name","arguments"}], "finish_reason": str|None}`。
+
+    ⚠ `finish_reason` 必须往上传：`length` = 输出被 max_tokens 截断，而截断的报告
+    与完整报告在结构上无区别（见 `TRUNCATED_FINISH_REASONS`）。
 
     ⚠ 网关**支持** tool-calling（实测 `finish_reason="tool_calls"`，参数 JSON 正确解析），
     这是「让模型自己取真实市场数据」得以实现的唯一前提（见 `agent.run_research`）。
@@ -259,6 +276,8 @@ def _chat_once(
     #   流式持续有字节 ⇒ 不触发，且能顺带拿到首字节延迟。
     content_parts: list[str] = []
     calls_by_index: dict[int, dict[str, Any]] = {}
+    #: 流式最后一个 chunk 才带 `finish_reason`（往往 `delta` 为空）⇒ 不能只看带内容的 chunk。
+    finish_reason: str | None = None
     # ⚠ **必须显式按 UTF-8 解码**：`requests` 对 `text/*` 且无 charset 的响应默认按
     #   ISO-8859-1 解码 ⇒ SSE 里的中文全是乱码（实测：正文整篇变「è¯´æå®…」）。
     #   2026-11-03 踩到过：流式解析全对，但内容是 mojibake。
@@ -281,7 +300,11 @@ def _chat_once(
             choices = chunk.get("choices") or []
             if not choices:
                 continue
-            delta = choices[0].get("delta") or {}
+            choice = choices[0]
+            fr = choice.get("finish_reason")
+            if isinstance(fr, str) and fr:
+                finish_reason = fr
+            delta = choice.get("delta") or {}
             piece = delta.get("content")
             if isinstance(piece, str):
                 content_parts.append(piece)
@@ -311,7 +334,7 @@ def _chat_once(
         f"{len(content or '')} 字）",
         file=sys.stderr,
     )
-    return {"content": content, "tool_calls": calls}
+    return {"content": content, "tool_calls": calls, "finish_reason": finish_reason}
 
 
 def transcribe(
@@ -324,6 +347,11 @@ def transcribe(
 ) -> str:
     """调用模型，返回文本。任何失败一律抛 `AIUpstreamError`（CLI 转退出码 2）。"""
     resp = chat(cfg, build_messages(materials, mode, brief=brief), timeout=timeout)
+    if resp.get("finish_reason") in TRUNCATED_FINISH_REASONS:
+        # 截断的转述会像一份完整清单（少几条、句子断在中间）—— 宁可失败，不展示半份。
+        raise AIUpstreamError(
+            "模型输出被截断（达到 max_tokens 上限），不完整的转述不予展示；请用 --brief 或减少素材后重试。"
+        )
     text = resp.get("content")
     if not isinstance(text, str) or not text.strip():
         raise AIUpstreamError("模型服务返回空内容。")
