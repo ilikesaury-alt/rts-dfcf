@@ -96,6 +96,14 @@ export type MainboardLaunch = {
   note?: string;
   /** 形态分布（A~G 共 7 类，纯展示不过滤）。 */
   form_histogram?: string;
+  /** 本轮主板榜票数（`checked + missing`）。 */
+  candidates?: number;
+  /** 截断前的命中总数 —— `rows`/`pending`/`started` 是**展示集**（前 `MBL_TOP_N` 只）。 */
+  hits?: number;
+  /** K 线取不到/不足的只数（既不算 checked，也不等于「没命中」）。 */
+  missing?: number;
+  /** 无当日资金流的只数（判据②对它们未生效）。 */
+  flow_missing?: number;
   /** 待启动：结构成立·今日未拉升（洗盘后企稳，不看当日涨幅）。 */
   pending?: Row[];
   /** 已启动：今日已拉升·确认（反包启动）。 */

@@ -87,8 +87,19 @@ export type MainboardLaunch = {
   enabled: boolean;
   time?: string;
   checked?: number;
+  /** 本轮主板榜票数（checked + missing）。 */
+  candidates?: number;
+  /** 截断前命中总数（rows/pending/started 是展示集）。 */
+  hits?: number;
+  /** K 线取不到/不足的只数。 */
+  missing?: number;
+  /** 无当日资金流的只数（判据②对它们未生效）。 */
+  flow_missing?: number;
   note?: string;
+  form_histogram?: string;
   rows?: Row[];
+  pending?: Row[];
+  started?: Row[];
 };
 
 export type Ctx = {

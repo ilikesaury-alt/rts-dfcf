@@ -251,3 +251,193 @@ def test_no_mainboard_candidates_prints_nothing(db):
     mb.observe(db, _Adapter(_bars()), board)
     assert mb._state["checked"] == 0
     assert mb.format_terminal_block() == ""
+
+
+# ── 输入校验 / 统计口径 / 数据缺口 ─────────────────────────────────────────────
+
+
+class _SleepyAdapter:
+    """每只票睡 `delay` 秒的适配器（量并发，不量实现）。"""
+
+    def __init__(self, delay, bars):
+        self.delay = delay
+        self.bars = bars
+        self.calls = []
+
+    def fetch_kline(self, symbol, days=15):
+        import time
+
+        self.calls.append(symbol)
+        time.sleep(self.delay)
+        return self.bars
+
+
+class _BoomAdapter:
+    """只对指定票抛错的适配器（其余照常）。"""
+
+    def __init__(self, boom, bars):
+        self.boom = set(boom)
+        self.bars = bars
+
+    def fetch_kline(self, symbol, days=15):
+        if symbol in self.boom:
+            raise OSError("kline down")
+        return self.bars
+
+
+def test_hk_five_digit_code_is_not_mainboard(db):
+    """榜单里混有港股（5 位码 `00100`）—— 不许被当成「001 深主板」。
+
+    实测 2026-12-11 飙升榜 32 条里有 `00100`/`03993`/`06651` 与 7 只 ETF；旧实现
+    取后 6 位做前缀判定，`00100` 命中「001」⇒ 白取一次 K 线，还计入 checked 与形态分布。
+    """
+    assert mb._is_mainboard("00100") is False
+    assert mb._is_mainboard("SZ000158") is True
+    assert mb._is_mainboard("SZ159509") is False  # ETF
+    assert mb._is_mainboard("SH513100") is False  # ETF
+
+    board = [
+        {"symbol": "00100", "name": "某港股", "percent": 9.9},
+        {"symbol": "SZ000158", "name": "常山北明", "percent": 1.0, "current": 10.0},
+    ]
+    mb.observe(db, _Adapter(_bars()), board)
+    assert mb._state["candidates"] == 1, "港股不得进候选"
+
+
+def test_delisting_name_is_excluded(db):
+    """退市整理期的票不该出现在「启动点」里。"""
+    assert mb._is_mainboard("SH600001", "退市海润") is False
+    assert mb._is_mainboard("SH600001", "*ST海润") is False
+    assert mb._is_mainboard("SH600001", "海润光伏") is True
+
+
+def test_hit_count_is_not_capped_by_display_limit(db):
+    """命中数 > MBL_TOP_N 时，块头/形态分布必须是**真实**命中数。
+
+    以前 `observe` 直接存 `rows[:MBL_TOP_N]`，块头再打 `len(rows)`
+    ⇒ 命中 6 只显示「命中 5 只」，形态分布也少算一只（统计口径被展示上限污染）。
+    """
+    from scanner.config import MBL_TOP_N
+
+    syms = [f"SZ00000{i}" for i in range(1, MBL_TOP_N + 2)]  # TOP_N+1 只
+    board = []
+    for s in syms:
+        _insert_flow(db, symbol=s, price=9.3, percent=4.0, main_net=1.2e8)
+        board.append({"symbol": s, "name": f"票{s[-1]}", "percent": 4.0, "current": 9.3})
+    mb.observe(db, _Adapter(_wash_bars()), board)
+
+    assert len(mb._state["rows"]) == MBL_TOP_N + 1, "状态必须存全量命中"
+    block = mb.format_terminal_block()
+    assert f"命中 {MBL_TOP_N + 1} 只" in block
+    assert f"（展示前 {MBL_TOP_N}）" in block
+    assert block.count("SZ00000") == MBL_TOP_N, "终端只展示前 N 只"
+    assert f"C 深度调整×{MBL_TOP_N + 1}" in block, "形态分布要按全量算"
+
+    payload = mb.snapshot_payload()
+    assert payload["hits"] == MBL_TOP_N + 1
+    assert len(payload["rows"]) == MBL_TOP_N
+
+
+def test_kline_fetch_failure_is_counted_not_called_checked(db):
+    """K 线取不到的票既不算「检查过」，也不能静默吞（否则「取不到」读成「没命中」）。"""
+    _insert_flow(db, symbol="SZ000158", price=9.9, percent=1.0, main_net=1e8)
+    board = [
+        {"symbol": "SZ000158", "name": "能取到", "percent": 1.0, "current": 10.0},
+        {"symbol": "SZ000002", "name": "取不到", "percent": 1.0, "current": 10.0},
+    ]
+    mb.observe(db, _BoomAdapter({"SZ000002"}, _wash_bars()), board)
+
+    assert mb._state["checked"] == 1
+    assert mb._state["missing"] == 1
+    block = mb.format_terminal_block()
+    assert "检查 1 只主板榜票" in block
+    assert "K线缺 1 只" in block
+
+
+def test_all_kline_failures_still_print_a_warning(db):
+    """所有 K 线都取不到 ⇒ 必须留痕（否则与「本轮没跑」无法区分）。"""
+    board = [
+        {"symbol": "SZ000158", "name": "甲", "percent": 1.0, "current": 10.0},
+        {"symbol": "SZ000002", "name": "乙", "percent": 1.0, "current": 10.0},
+    ]
+    mb.observe(db, _BoomAdapter({"SZ000158", "SZ000002"}, _wash_bars()), board)
+
+    assert mb._state["checked"] == 0
+    block = mb.format_terminal_block()
+    assert "K线全部取不到" in block
+    assert "主板榜票 2 只" in block
+
+
+def test_missing_fund_flow_is_reported_and_wash_still_works(db):
+    """无当日资金流 ⇒ 判据②不可能命中，必须写进块头；判据①（洗盘）不受影响。"""
+    board = [
+        {"symbol": "SZ000158", "name": "甲", "percent": 1.0, "current": 10.0},
+        {"symbol": "SZ000002", "name": "乙", "percent": 1.0, "current": 10.0},
+    ]
+    mb.observe(db, _Adapter(_wash_bars()), board)  # 没有任何 fund_flow 行
+
+    assert mb._state["flow_missing"] == 2
+    block = mb.format_terminal_block()
+    assert "资金流缺 2 只" in block
+    assert "判据②对它们未生效" in block
+    # 判据①不依赖资金流 ⇒ 两只都还能命中（但主力显示「—」）
+    assert len(mb._state["rows"]) == 2
+    assert "资金—" in block
+
+
+def test_kline_fetch_is_parallel(db):
+    """首轮多票 K 线必须并发：串行等于把网络往返相加（实测 16 只 × 0.15s 卡主循环）。"""
+    import time
+
+    board = [
+        {"symbol": f"SZ00000{i}", "name": f"票{i}", "percent": 1.0, "current": 10.0}
+        for i in (1, 2, 3, 4)
+    ]
+    adapter = _SleepyAdapter(0.2, _bars())
+    t0 = time.time()
+    mb.observe(db, adapter, board)
+    dt = time.time() - t0
+
+    assert len(adapter.calls) == 4
+    assert dt < 0.6, f"4 只 × 0.2s 串行要 0.8s，实测 {dt:.2f}s"
+
+
+def test_kline_is_cached_per_symbol_within_day(db):
+    """同一只票当日内只取一次（第二轮的并发/请求量都必须归零）。"""
+    board = [{"symbol": "SZ000158", "name": "甲", "percent": 1.0, "current": 10.0}]
+    adapter = _SleepyAdapter(0.0, _bars())
+    mb.observe(db, adapter, board)
+    mb.observe(db, adapter, board)
+    assert adapter.calls == ["SZ000158"]
+
+
+def test_note_is_derived_from_config():
+    """说明文字必须由 config 派生 —— 手抄阈值会在改配置后继续念旧口径。"""
+    from scanner.config import (
+        MBL_CURRENT_MIN_PCT,
+        MBL_STRONG_MIN_PCT,
+        MBL_TOP_N,
+        MBL_WASH_T1_MIN_PCT,
+        MBL_WASH_T2_MAX_PCT,
+    )
+
+    text = mb.note()
+    for v in (MBL_WASH_T2_MAX_PCT, MBL_WASH_T1_MIN_PCT, MBL_STRONG_MIN_PCT, MBL_CURRENT_MIN_PCT):
+        assert f"{v:g}" in text, f"阈值 {v} 未出现在说明里"
+    assert f"展示前 {MBL_TOP_N} 只" in text
+
+
+def test_zt_threshold_is_single_sourced(monkeypatch):
+    """「涨停」判定阈值只认 config.MBL_FORM_ZT_PCT（原先硬编码 9.8）。"""
+    from scanner.config import MBL_FORM_ZT_PCT
+
+    hist = [
+        {"date": "2026-11-1", "open": 10, "high": 10.97, "low": 9.9, "close": 10.97, "percent": 9.9, "volume": 1e7},
+        {"date": "2026-11-2", "open": 10, "high": 11, "low": 10, "close": 10.5, "percent": -1.0, "volume": 1e7},
+        {"date": "2026-11-3", "open": 10, "high": 10.6, "low": 10, "close": 10.2, "percent": 9.7, "volume": 1e7},
+    ]
+    # 9.9 / 9.7 都不达 → 不是 A 类
+    assert mb.classify_form(hist)[0] != "A"
+    monkeypatch.setattr(mb, "MBL_FORM_ZT_PCT", 9.5)
+    assert mb.classify_form(hist)[0] == "A", "阈值调到 9.5 后两根都算涨停"
+    assert MBL_FORM_ZT_PCT == 9.8, "生产值仍是 9.8（实证报告 §八.1）"

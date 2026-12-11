@@ -19,6 +19,13 @@ docs/research/mbl-launch-startup-2026-12.md）。本版改为两层：
 
 本模块只维护进程内状态，和 `crosssection` 同款：
   `observe()` 写入，`format_terminal_block()` / `snapshot_payload()` 读取。
+
+展示口径（改前必读）：
+  · 状态存**全量**命中，`MBL_TOP_N` 只在出口截断 —— 否则块头的「命中 N 只」
+    与形态分布会被展示上限污染（命中 6 只打「命中 5 只」）；
+  · 数据缺口与「没命中」分开报：K 线取不到（`missing`）、无当日资金流
+    （`flow_missing`，判据②对它们不可能命中）都写进块头；
+  · K 线首轮**并发取**（`MBL_KLINE_WORKERS`），同一只票当日内只取一次。
 """
 
 from __future__ import annotations
@@ -37,8 +44,10 @@ from scanner.config import (
     MBL_FORM_PULLBACK_DIST,
     MBL_FORM_ZT_COUNT,
     MBL_FORM_ZT_LOOKBACK,
+    MBL_FORM_ZT_PCT,
     MBL_HOLD_RATIO,
     MBL_KLINE_DAYS,
+    MBL_KLINE_WORKERS,
     MBL_SHAKEOUT_MAX_PCT,
     MBL_STAGE_PENDING,
     MBL_STAGE_STARTED,
@@ -59,15 +68,21 @@ logger = logging.getLogger(__name__)
 
 _MAINBOARD_PREFIXES = ("000", "001", "002", "003", "600", "601", "603", "605")
 
+#: 启动判定最少需要的 bar 数（T-2/T-1 + 强日回溯 + 当日快照）。
+_MIN_BARS = 4
+
 _state: dict[str, Any] = {
     "date": "",
     "time": "",
-    "rows": [],
-    "forms": [],
-    "checked": 0,
+    "rows": [],          # 命中行（**全量**，展示截断在出口做）
+    "forms": [],         # 未命中的形态标签（纯展示/分布）
+    "candidates": 0,     # 本轮主板榜票数
+    "checked": 0,        # 实际参与判定的只数（有足够 K 线）
+    "missing": 0,        # 因 K 线取不到/不足而未参与判定的只数
+    "flow_missing": 0,   # 无当日资金流快照的只数（判据②对它们不可能命中）
 }
 
-_kline_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+_kline_cache: dict[str, list[dict[str, Any]]] = {}
 
 
 def _num(v: Any) -> float | None:
@@ -84,33 +99,83 @@ def _bar_get(bar: Any, key: str) -> Any:
 
 
 def _is_mainboard(symbol: str, name: str = "") -> bool:
-    code = symbol[-6:] if len(symbol) >= 6 else symbol
+    """主板 A 股 + 非 ST/退市整理。
+
+    ⚠ 必须**恰好 6 位纯数字**：飙升榜（type=10 热度榜）里混有港股（`00100`/`03993`）
+    与 ETF（`159509`/`513100`）。港股 5 位码 `00100` 会被「取后 6 位 + 前缀」误判成
+    「001 深主板」⇒ 白取一次 K 线，还把它计进 `checked` 与形态分布（实测
+    2026-12-11 榜上就有）。ETF 已被前缀挡住，港股只能靠位数挡。
+    """
+    code = symbol[-6:]
+    if len(code) != 6 or not code.isdigit():
+        return False
     if not code.startswith(_MAINBOARD_PREFIXES):
         return False
-    return "ST" not in name.upper()
+    up = name.upper()
+    return "ST" not in up and "退" not in name
 
 
-def _kline_bars(adapter: Any, symbol: str, today: str) -> list[dict[str, Any]]:
-    key = (symbol, today)
-    bars = _kline_cache.get(key)
-    if bars is None:
-        raw = adapter.fetch_kline(symbol, MBL_KLINE_DAYS + 4) or []
-        bars = [
-            {
-                "date": str(_bar_get(b, "date") or ""),
-                "open": _num(_bar_get(b, "open")),
-                "high": _num(_bar_get(b, "high")),
-                "low": _num(_bar_get(b, "low")),
-                "close": _num(_bar_get(b, "close")),
-                "percent": _num(_bar_get(b, "percent")),
-                "volume": _num(_bar_get(b, "volume")),
-            }
-            for b in raw
-            if str(_bar_get(b, "date") or "") < today
-        ]
-        bars.sort(key=lambda b: b["date"])
-        _kline_cache[key] = bars
+def _normalize_bars(raw: list[Any], today: str) -> list[dict[str, Any]]:
+    """上游 bar → 本模块字段（**只保留 `date < today`** 的历史 bar ⇒ 无前视）。"""
+    bars: list[dict[str, Any]] = [
+        {
+            "date": str(_bar_get(b, "date") or ""),
+            "open": _num(_bar_get(b, "open")),
+            "high": _num(_bar_get(b, "high")),
+            "low": _num(_bar_get(b, "low")),
+            "close": _num(_bar_get(b, "close")),
+            "percent": _num(_bar_get(b, "percent")),
+            "volume": _num(_bar_get(b, "volume")),
+        }
+        for b in raw
+        if str(_bar_get(b, "date") or "") < today
+    ]
+    bars.sort(key=lambda b: b["date"])
     return bars
+
+
+def _fetch_bars(adapter: Any, symbol: str) -> list[Any] | None:
+    """取单票原始 bar（并发工作单元）；失败返回 None（**不写缓存**，下轮重试）。"""
+    try:
+        return adapter.fetch_kline(symbol, MBL_KLINE_DAYS + 4) or []
+    except EXTERNAL_FAILURES as e:
+        logger.warning("主板启动点 K 线跳过 %s: %s: %s", symbol, type(e).__name__, e)
+        return None
+
+
+def _load_bars(adapter: Any, symbols: list[str], today: str) -> dict[str, list[dict[str, Any]]]:
+    """批量取日线：缓存优先 + 未命中的**并发取** → `{symbol: bars}`（取不到的不在字典里）。
+
+    取不到的票由调用方统一计入 `missing`（**只在这一处计数**：两边各数一次会把
+    「1 只缺 K 线」报成 2 只）。
+
+    为什么要并发：实测飙升榜主板票 16 只、单票 0.15s（冷 session 更慢）⇒ 串行首轮
+    白等 2~5s，而主循环 60s 一轮、`_prof.mark("mainboard")` 能直接看到这段。
+    同一只票当日内只取一次（缓存）；未取到的票**不写缓存**，下轮重试。
+    """
+    out: dict[str, list[dict[str, Any]]] = {}
+    pending: list[str] = []
+    for sym in dict.fromkeys(symbols):  # 去重：榜上重复码不该被取两次/计两次
+        cached = _kline_cache.get(sym)
+        if cached is None:
+            pending.append(sym)
+        else:
+            out[sym] = cached
+    if pending:
+        if len(pending) == 1:
+            raws = [_fetch_bars(adapter, pending[0])]
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=min(MBL_KLINE_WORKERS, len(pending))) as pool:
+                raws = list(pool.map(lambda s: _fetch_bars(adapter, s), pending))
+        for sym, raw in zip(pending, raws, strict=True):
+            if raw is None:
+                continue
+            bars = _normalize_bars(raw, today)
+            _kline_cache[sym] = bars
+            out[sym] = bars
+    return out
 
 
 def _bar_pct(bar: Mapping[str, Any]) -> float | None:
@@ -142,7 +207,7 @@ def classify_form(hist: list[dict[str, Any]]) -> tuple[str, str]:
     b1, b2 = hist[-1], hist[-2]
 
     zt_n = sum(1 for b in hist[-MBL_FORM_ZT_LOOKBACK:]
-               if (_bar_pct(b) or 0) >= 9.8)
+               if (_bar_pct(b) or 0) >= MBL_FORM_ZT_PCT)
     if zt_n >= MBL_FORM_ZT_COUNT:
         return "A", f"近{MBL_FORM_ZT_LOOKBACK}日{zt_n}次涨停"
 
@@ -234,7 +299,7 @@ def detect_start(bars: list[dict[str, Any]], quote: Mapping[str, Any],
 
     wash = None
     if not form or form in MBL_WASH_FORMS:
-        wash = detect_wash(bars)
+        wash = detect_wash(hist)  # 与 rebound 同一个决策窗口（不看 `hist` 以外的 bar）
     rebound = detect_rebound(hist, quote)
 
     if wash is None and rebound is None:
@@ -376,14 +441,18 @@ def observe(conn: Any, adapter: Any, board_items: list[dict] | None) -> None:
     """从本轮飙升榜主板票里筛启动点；外部取数失败按空处理。
 
     形态标签对**所有**检查过的主板票都算（纯展示不过滤）；只有启动判据
-    命中的才进 rows。
+    命中的才进 rows。命中行**全量入状态**（`MBL_TOP_N` 只在渲染时截断）——
+    否则命中 6 只时块头会写「命中 5 只」、形态分布也少算，统计口径被展示上限污染。
     """
     if not MBL_ENABLED or not board_items or not is_trading_time():
         return
     now: datetime = now_beijing()
     today = now.date().isoformat()
     if _state["date"] != today:
-        _state.update({"date": today, "time": "", "rows": [], "checked": 0, "forms": []})
+        _state.update({
+            "date": today, "time": "", "rows": [], "forms": [], "candidates": 0,
+            "checked": 0, "missing": 0, "flow_missing": 0,
+        })
         _kline_cache.clear()
 
     candidates = [
@@ -391,16 +460,23 @@ def observe(conn: Any, adapter: Any, board_items: list[dict] | None) -> None:
         if _is_mainboard(str(b.get("symbol") or ""), str(b.get("name") or ""))
     ]
     if not candidates:
-        # 本轮没有主板榜票：清空命中并归零检查数（否则会沿用上一轮的 checked，
+        # 本轮没有主板榜票：清空命中并归零计数（否则会沿用上一轮的 checked，
         # 让「本轮没取到样本」在终端长得像「检查了 N 只」）。
-        _state.update({"rows": [], "checked": 0, "forms": [],
-                       "time": now.strftime("%H:%M:%S")})
+        _state.update({
+            "rows": [], "forms": [], "candidates": 0, "checked": 0,
+            "missing": 0, "flow_missing": 0, "time": now.strftime("%H:%M:%S"),
+        })
         return
 
     quotes = get_market_extra_snapshot(conn, "fund_flow", today)
+    bars_map = _load_bars(
+        adapter, [str(b.get("symbol") or "") for b in candidates], today
+    )
     rows: list[dict[str, Any]] = []
     forms: list[dict[str, Any]] = []
     checked = 0
+    missing = 0
+    flow_missing = 0
     for b in candidates:
         symbol = str(b.get("symbol") or "")
         quote = dict(quotes.get(symbol) or {})
@@ -408,10 +484,14 @@ def observe(conn: Any, adapter: Any, board_items: list[dict] | None) -> None:
         quote.setdefault("current", b.get("current"))
         if quote.get("percent") is None:
             quote["percent"] = b.get("percent")
-        try:
-            bars = _kline_bars(adapter, symbol, today)
-        except EXTERNAL_FAILURES as e:
-            logger.warning("主板启动点 K 线跳过 %s: %s: %s", symbol, type(e).__name__, e)
+        if quote.get("main_net") is None:
+            # 没当日资金流 ⇒ 判据②（反包启动）对这只票**不可能命中**。
+            # 必须计数：否则「快照缺了」在终端长得像「没有启动点」。
+            flow_missing += 1
+        bars = bars_map.get(symbol)
+        if not bars or len(bars) < _MIN_BARS:
+            # 取不到/不足：既不算「检查过」，也不能静默吞（otherwise 计数会虚高）
+            missing += 1
             continue
         checked += 1
         hist = bars[-MBL_KLINE_DAYS:]
@@ -425,16 +505,30 @@ def observe(conn: Any, adapter: Any, board_items: list[dict] | None) -> None:
 
     rows.sort(key=lambda r: (-(r["main_net"] or 0), -(r["rank_change"] or 0), r["symbol"]))
     forms.sort(key=lambda f: f["symbol"])
-    _state.update({"time": now.strftime("%H:%M:%S"), "rows": rows[:MBL_TOP_N],
-                   "checked": checked, "forms": forms})
+    _state.update({
+        "time": now.strftime("%H:%M:%S"),
+        "rows": rows,
+        "checked": checked,
+        "missing": missing,
+        "candidates": len(candidates),
+        "flow_missing": flow_missing,
+        "forms": forms,
+    })
 
 
 def note() -> str:
+    """观察段口径说明 —— 阈值全部从 config 派生。
+
+    ⚠ 以前把 7%/8%/9.5%/5% 手抄在这里：改 `config_mainboard_launch` 后说明文字会
+    继续念旧阈值，而它正是读者用来核对屏幕上那几只票的依据。
+    """
     return (
-        "待启动 = 洗盘后企稳（T-2跌幅≥7%且T-1未连续杀跌，不看当日涨幅）；"
-        "已启动 = 反包启动（强日≥9.5%→分歧≤-5%→假破位不破强日收盘×0.95→"
-        "当日≥5%站回、主力>0）；形态标签7类仅展示；"
-        "仅飙升榜主板票，5 只上限，观察段"
+        f"待启动 = 洗盘后企稳（T-2跌幅≤{MBL_WASH_T2_MAX_PCT:g}%且T-1>{MBL_WASH_T1_MIN_PCT:g}%，"
+        "不看当日涨幅）；"
+        f"已启动 = 反包启动（强日≥{MBL_STRONG_MIN_PCT:g}%→分歧≤{MBL_SHAKEOUT_MAX_PCT:g}%→"
+        f"假破位不破强日收盘×{MBL_HOLD_RATIO:g}→当日≥{MBL_CURRENT_MIN_PCT:g}%站回、"
+        f"主力>{MBL_CURRENT_MIN_MAIN_NET:g}）；形态标签7类仅展示；"
+        f"仅飙升榜主板票，展示前 {MBL_TOP_N} 只，观察段"
     )
 
 
@@ -457,29 +551,62 @@ def _form_histogram() -> str:
     return "形态分布 " + " ".join(parts)
 
 
+def _display_rows() -> list[dict[str, Any]]:
+    """终端/面板展示用：按资金流排序后的前 `MBL_TOP_N` 只。
+
+    ⚠ 截断只在**出口**做（状态里存全量）：以前在 `observe` 里截，块头就只能看到
+    截断后的 `len(rows)`，命中 6 只时打「命中 5 只」——统计口径被展示上限污染。
+    """
+    return list(_state["rows"])[:MBL_TOP_N]
+
+
+def _missing_note() -> str:
+    """块头的「为什么少了」注解（缺 K 线 / 缺资金流）。
+
+    两个都是**数据缺口**，不是「没命中」：不写出来，读者会把「取不到」当成「没有启动点」。
+    """
+    parts: list[str] = []
+    if _state["missing"]:
+        parts.append(f"K线缺 {_state['missing']} 只")
+    if _state["flow_missing"]:
+        parts.append(f"资金流缺 {_state['flow_missing']} 只（判据②对它们未生效）")
+    return "".join(f" · {p}" for p in parts)
+
+
 def format_terminal_block() -> str:
     if not MBL_ENABLED:
         return ""
-    pending = [r for r in _state["rows"] if r.get("stage") == MBL_STAGE_PENDING]
-    started = [r for r in _state["rows"] if r.get("stage") == MBL_STAGE_STARTED]
-    if not _state["rows"]:
+    rows = _display_rows()
+    hits = len(_state["rows"])
+    if not _state["candidates"]:
+        # 非交易时段 / 飙升榜无主板票：整块不打印（避免空噪音）。
+        return ""
+    if not _state["checked"]:
+        # 一只都没判定成功（K 线全废）：必须留痕 —— 否则与「本轮没跑」无法区分。
+        return (
+            f"◆ 主板连扳启动点 · {_state['time']} | 主板榜票 {_state['candidates']} 只 | "
+            f"⚠ K线全部取不到，本轮未判定{_missing_note()}"
+        )
+
+    head = (
+        f"◆ 主板连扳启动点 · {_state['time']} | 检查 {_state['checked']} 只主板榜票 | "
+        f"命中 {hits} 只"
+    )
+    if hits > len(rows):
+        head += f"（展示前 {MBL_TOP_N}）"
+    head += _missing_note()
+    if not rows:
         # 命中 0 也要留痕：否则「本轮没跑」与「跑了没命中」在终端长得一模一样
-        # （用户为此问过一次「没显示是不是没数据」）。checked=0（非交易时段/
-        # 飙升榜无主板票）时不打印，避免空噪音。
-        if not _state["checked"]:
-            return ""
-        lines = [
-            f"◆ 主板连扳启动点 · {_state['time']} | "
-            f"检查 {_state['checked']} 只主板榜票 | 命中 0 只（无启动点）"
-        ]
+        # （用户为此问过一次「没显示是不是没数据」）。
+        lines = [head + "（无启动点）"]
         hist = _form_histogram()
         if hist:
             lines.append(f"  {hist}")
         return "\n".join(lines)
 
-    lines = [
-        f"◆ 主板连扳启动点 · {_state['time']} | 检查 {_state['checked']} 只主板榜票 | 命中 {len(_state['rows'])} 只",
-    ]
+    lines = [head]
+    pending = [r for r in rows if r.get("stage") == MBL_STAGE_PENDING]
+    started = [r for r in rows if r.get("stage") == MBL_STAGE_STARTED]
     if pending:
         lines.append("  — 待启动（结构成立·今日未拉升）")
         for i, r in enumerate(pending, 1):
@@ -505,11 +632,16 @@ def _row_line(r: Mapping[str, Any]) -> str:
 def snapshot_payload() -> dict[str, Any]:
     if not MBL_ENABLED:
         return {"enabled": False}
-    rows = _state["rows"]
+    rows = _display_rows()
     return {
         "enabled": True,
         "time": _state["time"],
         "checked": int(_state["checked"]),
+        "candidates": int(_state["candidates"]),
+        #: 截断前的命中总数（`rows`/`pending`/`started` 是截断后的展示集）
+        "hits": len(_state["rows"]),
+        "missing": int(_state["missing"]),
+        "flow_missing": int(_state["flow_missing"]),
         "note": note(),
         "form_histogram": _form_histogram(),
         "pending": [r for r in rows if r.get("stage") == MBL_STAGE_PENDING],

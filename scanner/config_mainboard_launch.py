@@ -29,6 +29,8 @@ MBL_TOP_N = 5
 # 阈值来自实证形态分布（见报告 §三）。改动前请先跑 scripts/mbl_features_full.py
 # 复核分布是否漂移。
 MBL_KLINE_DAYS = 30        # 需覆盖 MA20 与近 10 日高点（初版 14 不够）
+MBL_FORM_ZT_PCT = 9.8      # 「涨停」判定阈值（主板 10%；实证报告 §八.1：雪球 pct≥ 9.8）
+MBL_KLINE_WORKERS = 6      # 首轮 K 线并发上限（与 market_extra 同量级）；缓存命中后零请求
 MBL_FORM_HIGH_DIST = -12.0  # 距 10 日收盘高点 ≤ 此值 ⇒ 「深度调整后启动」
 MBL_FORM_MA20 = -8.0        # 收盘价相对 MA20 ≤ 此值 ⇒ 「均线下方蓄势」
 MBL_FORM_PULLBACK_DIST = -5.0  # 距 10 日高点 ≤ 此值 ⇒ 「高位回调后启动」
@@ -73,6 +75,8 @@ __all__ = [
     "MBL_ENABLED",
     "MBL_TOP_N",
     "MBL_KLINE_DAYS",
+    "MBL_FORM_ZT_PCT",
+    "MBL_KLINE_WORKERS",
     "MBL_FORM_HIGH_DIST",
     "MBL_FORM_MA20",
     "MBL_FORM_PULLBACK_DIST",

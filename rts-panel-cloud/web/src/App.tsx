@@ -226,14 +226,22 @@ function RegionList({ snapshot, activeKey, collapsed, onToggle }: RegionListProp
         <RegionCard
           anchorId={NAV_ITEMS[4].key}
           title={TITLES.mb.full}
-          sub={`检查 ${mainboard_launch.checked ?? 0} 只主板榜票 · ${mainboard_launch.time ?? ""}`}
+          // 与终端块同口径：`checked` 不含 K 线取不到的票；命中总数看 `hits`（展示集是前 N 只）。
+          sub={
+            `检查 ${mainboard_launch.checked ?? 0} 只主板榜票` +
+            ((mainboard_launch.missing ?? 0) > 0 ? `（K线缺 ${mainboard_launch.missing} 只）` : "") +
+            ((mainboard_launch.flow_missing ?? 0) > 0
+              ? `（资金流缺 ${mainboard_launch.flow_missing} 只）`
+              : "") +
+            ` · ${mainboard_launch.time ?? ""}`
+          }
           mouth={mainboard_launch.note ?? ""}
           tag="观察段"
           specs={colsOf(snapshot, "crosssection")}
           rows={[]}
           profile="crosssection"
           marks={marks}
-          count={mainboard_launch.rows?.length ?? 0}
+          count={mainboard_launch.hits ?? mainboard_launch.rows?.length ?? 0}
           foldWhenEmpty
           segments={[
             {
