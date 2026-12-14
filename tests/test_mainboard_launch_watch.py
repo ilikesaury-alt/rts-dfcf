@@ -48,6 +48,10 @@ def _reset(monkeypatch):
     mb._state.update(copy.deepcopy(_INITIAL))
     mb._kline_cache.clear()
     monkeypatch.setattr(mb, "is_trading_time", lambda now=None: True)
+    # 候选源换代（2026-12-14）：默认让池「未就绪」⇒ 走飙升榜兜底路径（原有用例口径不变），
+    # 并挡住后台预热线程（否则单测会真发 THS 请求）。池路径由专门用例显式指定。
+    monkeypatch.setattr(mb.mbl_universe, "request_warmup", lambda: None)
+    monkeypatch.setattr(mb.mbl_universe, "universe", lambda: None)
     monkeypatch.setattr(
         mb,
         "now_beijing",
@@ -239,7 +243,7 @@ def test_zero_hit_still_leaves_a_trace(db):
     assert mb._state["rows"] == []
     block = mb.format_terminal_block()
     assert block.startswith("◆ 主板连扳启动点")
-    assert "检查 1 只主板榜票" in block
+    assert "检查 1 只 |" in block
     assert "命中 0 只" in block
     # 不得出现段标题（空段会污染 `—` 段解析，且段标题后必须有行）。
     assert "— 启动点" not in block
@@ -350,7 +354,7 @@ def test_kline_fetch_failure_is_counted_not_called_checked(db):
     assert mb._state["checked"] == 1
     assert mb._state["missing"] == 1
     block = mb.format_terminal_block()
-    assert "检查 1 只主板榜票" in block
+    assert "检查 1 只 |" in block
     assert "K线缺 1 只" in block
 
 
@@ -365,7 +369,7 @@ def test_all_kline_failures_still_print_a_warning(db):
     assert mb._state["checked"] == 0
     block = mb.format_terminal_block()
     assert "K线全部取不到" in block
-    assert "主板榜票 2 只" in block
+    assert "飙升榜（池未就绪·兜底） 2 只" in block
 
 
 def test_missing_fund_flow_is_reported_and_wash_still_works(db):

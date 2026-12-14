@@ -1,7 +1,10 @@
 # scanner/config_mainboard_launch.py — 主板连扳「启动点」观察区配置
 #
-# 样本域：**飙升榜里的主板票**（000/001/002/003/600/601/603/605），不扩全市场取数域。
-# 纯展示观察层：不进信号/推荐/飞书，不读 next_day_pct，不写新表。
+# 样本域：**主板涨停池**里的近 N 日首板票（`mbl_universe.py`；池未就绪才退回飙升榜主板票）。
+# ⚠ 2026-12-14 换代理由：飙升榜按「排名跃升」上榜，而判据①要「洗盘后企稳·今日未拉升」的票
+#   ⇒ 那种票排名没动、永远上不了榜，滞后是结构性的（详见 scanner/mbl_universe.py docstring）。
+#   仍不扩全市场取数域（不做主板全量横截面扫描）。
+# 纯展示观察层：不进信号/推荐/飞书，不读 next_day_pct。
 #
 # ── 口径演进（2026-12，实证依据 docs/research/mbl-launch-startup-2026-12.md）──
 # 初版规则按**常山北明一只票**总结（强启动日 → 高位分歧 → 假破位不破强日收盘 →
@@ -38,6 +41,20 @@ MBL_KLINE_WORKERS = 6      # 首轮 K 线并发上限（与 market_extra 同量�
 # 边界不变：只服务观察（AI 读 + 离线回看），不进 recommendations / 飞书 / 排序 / 过门。
 MBL_PERSIST = os.environ.get("RTS_MB_PERSIST", "1") != "0"  # 观察存档开关（0=不写库）
 MBL_KEEP_DAYS = 60        # 存档按天保留最近 N 天（与 CS_KEEP_DAYS 同款淘汰语义）
+
+# ── 候选来源：主板涨停池（2026-12-14，替代飙升榜为主源）──
+# 为什么换：飙升榜按「排名跃升」上榜，而判据①要的是「洗盘后企稳、今日**未拉升**」——
+# 那种票排名还没动，**不可能上榜**；等它上飙升榜通常已拉升 1~2 天（滞后是结构性的）。
+# 而本模块的实证样本本来就取「首板池」（见上方洗盘判据注释）⇒ 口径本就错配。
+# 新口径：近 N 日涨停池里的**主板首板**票 = 「近期有涨停基因且尚未连板」，
+# 再叠判据①（这两天被洗 + 今日企稳）= 拉升前的启动点。数据源 THS 涨停池（日频，
+# 1 次/日 ≈ 1.8s，**后台预热**，盘中不阻塞首屏），日线走本地 `daily_kline`（离线补）。
+MBL_UNIVERSE_DAYS = int(os.environ.get("RTS_MB_UNIVERSE_DAYS", "5"))
+MBL_UNIVERSE_MAX_LIANBAN = 1   # >1（连板）已启动，无「启动点」意义
+MBL_UNIVERSE_RETRY_SEC = 600   # 池取数失败后的重试间隔（别每轮重拉 5 次历史池）
+MBL_POOL_CHECK_MAX = 120       # 单轮最多核对的池内票数（按最近涨停日新→旧、封单额降序）
+MBL_LOCAL_KLINE_FIRST = 1      # 本地 `daily_kline` 优先（离线补过就零网络）
+MBL_NET_KLINE_MAX = 20         # 本地缺 K 线时单轮允许联网补的只数（防 120 票打爆雪球）
 MBL_FORM_HIGH_DIST = -12.0  # 距 10 日收盘高点 ≤ 此值 ⇒ 「深度调整后启动」
 MBL_FORM_MA20 = -8.0        # 收盘价相对 MA20 ≤ 此值 ⇒ 「均线下方蓄势」
 MBL_FORM_PULLBACK_DIST = -5.0  # 距 10 日高点 ≤ 此值 ⇒ 「高位回调后启动」
@@ -86,6 +103,12 @@ __all__ = [
     "MBL_KLINE_WORKERS",
     "MBL_PERSIST",
     "MBL_KEEP_DAYS",
+    "MBL_UNIVERSE_DAYS",
+    "MBL_UNIVERSE_MAX_LIANBAN",
+    "MBL_UNIVERSE_RETRY_SEC",
+    "MBL_POOL_CHECK_MAX",
+    "MBL_LOCAL_KLINE_FIRST",
+    "MBL_NET_KLINE_MAX",
     "MBL_FORM_HIGH_DIST",
     "MBL_FORM_MA20",
     "MBL_FORM_PULLBACK_DIST",

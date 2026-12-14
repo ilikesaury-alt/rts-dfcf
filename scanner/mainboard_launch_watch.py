@@ -11,10 +11,12 @@ docs/research/mbl-launch-startup-2026-12.md）。本版改为两层：
            ① 洗盘后企稳：T-2 涨幅 ≤ -7% 且 T-1 跌幅 > -8%（唯一显著特征 p=0.0001）
            ② 常山北明式反包（初版规则，保留为假破位反包类的子形态）
 
-数据源：
-  · 样本：主循环已抓取的 `fetch_biaosheng()` board_items；
+数据源（2026-12-14 换代，见 `scanner/mbl_universe.py`）：
+  · 样本：**主板涨停池**（近 `MBL_UNIVERSE_DAYS` 日首板票，后台预热）为主；
+    池未就绪时退回飙升榜主板票，块头标出来源域；
   · 当日快照：`market_extra_cache.fund_flow`（既有 f62 单源，零新增请求）；
-  · 日线：`adapter.fetch_kline(symbol, MBL_KLINE_DAYS)`，按 symbol+交易日缓存，
+  · 日线：本地 `daily_kline` 优先（离线 `scripts/mbl_backfill_pool.py` 用 THS 补），
+    缺才走 `adapter.fetch_kline` 且**单轮限额** `MBL_NET_KLINE_MAX`；
     只用 `date < today` 的历史 bar ⇒ 无前视、不随盘中重复取数。
 
 本模块只维护进程内状态，和 `crosssection` 同款：
@@ -39,6 +41,7 @@ import logging
 from datetime import datetime
 from typing import Any, Mapping
 
+from scanner import mbl_universe
 from scanner.config import (
     MBL_CURRENT_MIN_MAIN_NET,
     MBL_CURRENT_MIN_PCT,
@@ -54,20 +57,24 @@ from scanner.config import (
     MBL_KEEP_DAYS,
     MBL_KLINE_DAYS,
     MBL_KLINE_WORKERS,
+    MBL_LOCAL_KLINE_FIRST,
+    MBL_NET_KLINE_MAX,
     MBL_PERSIST,
+    MBL_POOL_CHECK_MAX,
     MBL_SHAKEOUT_MAX_PCT,
     MBL_STAGE_PENDING,
     MBL_STAGE_STARTED,
     MBL_STARTED_MIN_PCT,
     MBL_STRONG_MIN_PCT,
     MBL_TOP_N,
+    MBL_UNIVERSE_DAYS,
     MBL_WASH_FORMS,
     MBL_WASH_LOOKBACK,
     MBL_WASH_T1_MIN_PCT,
     MBL_WASH_T2_MAX_PCT,
     now_beijing,
 )
-from scanner.db.queries import get_market_extra_snapshot
+from scanner.db.queries import get_cached_klines, get_market_extra_snapshot
 from scanner.trading_session import is_trading_time
 from scanner.utils import EXTERNAL_FAILURES
 
@@ -81,12 +88,13 @@ _MIN_BARS = 4
 _state: dict[str, Any] = {
     "date": "",
     "time": "",
-    "rows": [],          # 命中行（**全量**，展示截断在出口做）
-    "forms": [],         # 未命中的形态标签（纯展示/分布）
-    "candidates": 0,     # 本轮主板榜票数
-    "checked": 0,        # 实际参与判定的只数（有足够 K 线）
-    "missing": 0,        # 因 K 线取不到/不足而未参与判定的只数
-    "flow_missing": 0,   # 无当日资金流快照的只数（判据②对它们不可能命中）
+    "rows": [],  # 命中行（**全量**，展示截断在出口做）
+    "forms": [],  # 未命中的形态标签（纯展示/分布）
+    "candidates": 0,  # 本轮候选票数（池内待核 / 榜内主板）
+    "checked": 0,  # 实际参与判定的只数（有足够 K 线）
+    "missing": 0,  # 因 K 线取不到/不足而未参与判定的只数
+    "flow_missing": 0,  # 无当日资金流快照的只数（判据②对它们不可能命中）
+    "source": "",  # 本轮样本来源域（涨停池 / 飙升榜兑底）—— 不标注就会被误读
 }
 
 _kline_cache: dict[str, list[dict[str, Any]]] = {}
@@ -150,38 +158,61 @@ def _fetch_bars(adapter: Any, symbol: str) -> list[Any] | None:
         return None
 
 
-def _load_bars(adapter: Any, symbols: list[str], today: str) -> dict[str, list[dict[str, Any]]]:
-    """批量取日线：缓存优先 + 未命中的**并发取** → `{symbol: bars}`（取不到的不在字典里）。
+def _load_bars(conn: Any, adapter: Any, symbols: list[str], today: str) -> dict[str, list[dict[str, Any]]]:
+    """批量取日线：缓存 → 本地 `daily_kline` → 联网补（限额）→ `{symbol: bars}`。
 
     取不到的票由调用方统一计入 `missing`（**只在这一处计数**：两边各数一次会把
     「1 只缺 K 线」报成 2 只）。
 
-    为什么要并发：实测飙升榜主板票 16 只、单票 0.15s（冷 session 更慢）⇒ 串行首轮
-    白等 2~5s，而主循环 60s 一轮、`_prof.mark("mainboard")` 能直接看到这段。
-    同一只票当日内只取一次（缓存）；未取到的票**不写缓存**，下轮重试。
+    三级来源（2026-12-14 池化后必需）：
+      ① 进程内当日缓存（同一只票当日只处理一次）；
+      ② 本地 `daily_kline` 一次 SQL 批量读（离线 `scripts/mbl_backfill_pool.py` 补完
+         就零网络）—— 池化后单轮要核 100+ 只票，逐只联网会把 60s 节拍打穿；
+      ③ 联网（`adapter.fetch_kline`）**并发但限额** `MBL_NET_KLINE_MAX`：超出的直接
+         跳过并计入 `missing`，留待离线补。
     """
     out: dict[str, list[dict[str, Any]]] = {}
-    pending: list[str] = []
-    for sym in dict.fromkeys(symbols):  # 去重：榜上重复码不该被取两次/计两次
+    uniq = list(dict.fromkeys(symbols))
+    for sym in uniq:
         cached = _kline_cache.get(sym)
-        if cached is None:
-            pending.append(sym)
-        else:
+        if cached is not None:
             out[sym] = cached
-    if pending:
-        if len(pending) == 1:
-            raws = [_fetch_bars(adapter, pending[0])]
-        else:
-            from concurrent.futures import ThreadPoolExecutor
 
-            with ThreadPoolExecutor(max_workers=min(MBL_KLINE_WORKERS, len(pending))) as pool:
-                raws = list(pool.map(lambda s: _fetch_bars(adapter, s), pending))
-        for sym, raw in zip(pending, raws, strict=True):
-            if raw is None:
-                continue
-            bars = _normalize_bars(raw, today)
-            _kline_cache[sym] = bars
-            out[sym] = bars
+    rest = [s for s in uniq if s not in out]
+    if not rest:
+        return out
+
+    if MBL_LOCAL_KLINE_FIRST:
+        local = get_cached_klines(conn, rest)
+        pending: list[str] = []
+        for sym in rest:
+            bars = _normalize_bars(list(local.get(sym) or []), today)
+            if len(bars) >= _MIN_BARS:
+                _kline_cache[sym] = bars
+                out[sym] = bars
+            else:
+                pending.append(sym)
+    else:
+        pending = rest
+
+    if pending and MBL_NET_KLINE_MAX <= 0:
+        return out
+    pending = pending[:MBL_NET_KLINE_MAX] if MBL_NET_KLINE_MAX > 0 else []
+    if not pending:
+        return out
+    if len(pending) == 1:
+        raws = [_fetch_bars(adapter, pending[0])]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(MBL_KLINE_WORKERS, len(pending))) as pool:
+            raws = list(pool.map(lambda s: _fetch_bars(adapter, s), pending))
+    for sym, raw in zip(pending, raws, strict=True):
+        if raw is None:
+            continue
+        bars = _normalize_bars(raw, today)
+        _kline_cache[sym] = bars
+        out[sym] = bars
     return out
 
 
@@ -213,8 +244,7 @@ def classify_form(hist: list[dict[str, Any]]) -> tuple[str, str]:
         return "?", "数据不足"
     b1, b2 = hist[-1], hist[-2]
 
-    zt_n = sum(1 for b in hist[-MBL_FORM_ZT_LOOKBACK:]
-               if (_bar_pct(b) or 0) >= MBL_FORM_ZT_PCT)
+    zt_n = sum(1 for b in hist[-MBL_FORM_ZT_LOOKBACK:] if (_bar_pct(b) or 0) >= MBL_FORM_ZT_PCT)
     if zt_n >= MBL_FORM_ZT_COUNT:
         return "A", f"近{MBL_FORM_ZT_LOOKBACK}日{zt_n}次涨停"
 
@@ -236,13 +266,12 @@ def classify_form(hist: list[dict[str, Any]]) -> tuple[str, str]:
     if len(ma20_closes) >= 20 and c1:
         ma20 = sum(ma20_closes) / len(ma20_closes)
         if ma20 and (c1 / ma20 - 1) * 100 <= MBL_FORM_MA20:
-            return "D", f"低于MA20 {(c1/ma20-1)*100:.0f}%"
+            return "D", f"低于MA20 {(c1 / ma20 - 1) * 100:.0f}%"
 
     # 假破位：低点破前一日收盘但收盘拉回（实证占比最高的形态）
     c2 = b2.get("close")
     low1, close1 = b1.get("low"), b1.get("close")
-    if (c2 and low1 is not None and close1 is not None
-            and low1 < c2 and close1 >= c2 * MBL_FORM_PIERCE_RATIO):
+    if c2 and low1 is not None and close1 is not None and low1 < c2 and close1 >= c2 * MBL_FORM_PIERCE_RATIO:
         return "E", f"低点破{c2:.2f}后收回"
 
     if hi10 and c1:
@@ -285,8 +314,7 @@ def detect_wash(bars: list[dict[str, Any]]) -> dict[str, Any] | None:
     }
 
 
-def detect_start(bars: list[dict[str, Any]], quote: Mapping[str, Any],
-                 form: str = "") -> dict[str, Any] | None:
+def detect_start(bars: list[dict[str, Any]], quote: Mapping[str, Any], form: str = "") -> dict[str, Any] | None:
     """启动点判定；只用历史日线 + 当日盘中快照，不读未来数据。
 
     `form` = 形态字母（classify_form 的返回值）。判据①（洗盘后企稳）**仅适用于**
@@ -314,19 +342,23 @@ def detect_start(bars: list[dict[str, Any]], quote: Mapping[str, Any],
 
     out: dict[str, Any] = {"kind": "wash" if wash is not None else "rebound"}
     if wash is not None:
-        out.update({
-            "wash_date": wash["wash_date"],
-            "wash_pct": wash["wash_pct"],
-            "settle_date": wash["settle_date"],
-            "settle_pct": wash["settle_pct"],
-        })
+        out.update(
+            {
+                "wash_date": wash["wash_date"],
+                "wash_pct": wash["wash_pct"],
+                "settle_date": wash["settle_date"],
+                "settle_pct": wash["settle_pct"],
+            }
+        )
     if rebound is not None:
-        out.update({
-            "strong_date": rebound["strong_date"],
-            "strong_close": rebound["strong_close"],
-            "shake_date": rebound["shake_date"],
-            "shake_close": rebound["shake_close"],
-        })
+        out.update(
+            {
+                "strong_date": rebound["strong_date"],
+                "strong_close": rebound["strong_close"],
+                "shake_date": rebound["shake_date"],
+                "shake_close": rebound["shake_close"],
+            }
+        )
     return out
 
 
@@ -411,8 +443,9 @@ def _fmt_money(v: float | None) -> str:
     return f"主力{_fmt_money_bare(v)}"
 
 
-def _row_from(board: Mapping[str, Any], quote: Mapping[str, Any], evidence: Mapping[str, Any],
-              form: str, form_note: str) -> dict[str, Any]:
+def _row_from(
+    board: Mapping[str, Any], quote: Mapping[str, Any], evidence: Mapping[str, Any], form: str, form_note: str
+) -> dict[str, Any]:
     symbol = str(board.get("symbol") or "")
     name = str(board.get("name") or quote.get("name") or symbol)
     price = _num(quote.get("price") or quote.get("current"))
@@ -551,41 +584,107 @@ def load_hits(conn: Any, date: str) -> list[dict[str, Any]] | None:
     return out
 
 
-def observe(conn: Any, adapter: Any, board_items: list[dict] | None) -> None:
-    """从本轮飙升榜主板票里筛启动点；外部取数失败按空处理。
+def _pool_candidates(
+    pool: Mapping[str, Mapping[str, Any]], quotes: Mapping[str, Mapping[str, Any]], today: str
+) -> list[dict[str, Any]]:
+    """涨停池 → 候选行（与飙升榜 board_items 同形状），并按「涨停日新→旧 + 封单额降序」
+    截断到 `MBL_POOL_CHECK_MAX`。
 
-    形态标签对**所有**检查过的主板票都算（纯展示不过滤）；只有启动判据
-    命中的才进 rows。命中行**全量入状态**（`MBL_TOP_N` 只在渲染时截断）——
-    否则命中 6 只时块头会写「命中 5 只」、形态分布也少算，统计口径被展示上限污染。
+    为什么同形状：下游 `classify_form` / `detect_start` / `_row_from` 只认 `symbol`/`name`/
+    `current`/`percent`/`rank_change`，换源不该改动判据代码。
+    名字与实时价取自当日资金流快照（市场单源 `fund_flow`，零新增请求）；快照缺失时用代码兜底。
     """
-    if not MBL_ENABLED or not board_items or not is_trading_time():
+    rows: list[dict[str, Any]] = []
+    for sym, info in pool.items():
+        q = quotes.get(sym) or {}
+        zt_date = str(info.get("zt_date") or "")
+        try:
+            days_ago = (datetime.fromisoformat(today).date() - datetime.fromisoformat(zt_date).date()).days
+        except ValueError:
+            days_ago = 999
+        rows.append(
+            {
+                "symbol": sym,
+                "name": str(q.get("name") or sym),
+                "current": q.get("price"),
+                "percent": q.get("percent"),
+                "zt_date": zt_date,
+                "days_ago": days_ago,
+                "fengban_amt": _num(info.get("fengban_amt")) or 0.0,
+                "industry": str(info.get("industry") or ""),
+            }
+        )
+    rows.sort(key=lambda r: (r["days_ago"], -(r["fengban_amt"] or 0.0), r["symbol"]))
+    return rows[:MBL_POOL_CHECK_MAX]
+
+
+def observe(conn: Any, adapter: Any, board_items: list[dict] | None = None) -> None:
+    """筛启动点。候选来源（2026-12-14 换代）：
+
+      ① **主板涨停池**（主）近 `MBL_UNIVERSE_DAYS` 日首板票 —— 后台预热，就绪即用；
+      ② **飙升榜主板票**（兜底）池未就绪/预热失败时退回原口径，块头标出来源域。
+    为什么换：飙升榜要「排名跃升」才上榜，而判据①要的是「洗盘后、**未拉升**」⇒ 榜源
+    结构性滞后（详见 `scanner/mbl_universe.py` docstring）。
+
+    形态标签对**所有**检查过的票都算（纯展示不过滤）；只有启动判据命中的才进 rows。
+    命中行**全量入状态**（`MBL_TOP_N` 只在渲染时截断）——否则命中 6 只时块头会写
+    「命中 5 只」、形态分布也少算，统计口径被展示上限污染。
+    """
+    if not MBL_ENABLED or not is_trading_time():
         return
     now: datetime = now_beijing()
     today = now.date().isoformat()
     if _state["date"] != today:
-        _state.update({
-            "date": today, "time": "", "rows": [], "forms": [], "candidates": 0,
-            "checked": 0, "missing": 0, "flow_missing": 0,
-        })
+        _state.update(
+            {
+                "date": today,
+                "time": "",
+                "rows": [],
+                "forms": [],
+                "candidates": 0,
+                "checked": 0,
+                "missing": 0,
+                "flow_missing": 0,
+                "source": "",
+            }
+        )
         _kline_cache.clear()
 
-    candidates = [
-        b for b in board_items
-        if _is_mainboard(str(b.get("symbol") or ""), str(b.get("name") or ""))
+    mbl_universe.request_warmup()
+    pool = mbl_universe.universe()
+
+    board_candidates = [
+        b for b in (board_items or []) if _is_mainboard(str(b.get("symbol") or ""), str(b.get("name") or ""))
     ]
+    quotes = get_market_extra_snapshot(conn, "fund_flow", today)
+    if pool:
+        candidates = _pool_candidates(pool, quotes, today)
+        source = f"涨停池·近{MBL_UNIVERSE_DAYS}日首板"
+        pool_total = len(pool)
+    else:
+        candidates = board_candidates
+        source = "飙升榜（池未就绪·兜底）"
+        pool_total = len(board_candidates)
+
     if not candidates:
-        # 本轮没有主板榜票：清空命中并归零计数（否则会沿用上一轮的 checked，
+        # 本轮没有可用样本：清空命中并归零计数（否则会沿用上一轮的 checked，
         # 让「本轮没取到样本」在终端长得像「检查了 N 只」）。
-        _state.update({
-            "rows": [], "forms": [], "candidates": 0, "checked": 0,
-            "missing": 0, "flow_missing": 0, "time": now.strftime("%H:%M:%S"),
-        })
+        _state.update(
+            {
+                "rows": [],
+                "forms": [],
+                "candidates": 0,
+                "checked": 0,
+                "missing": 0,
+                "flow_missing": 0,
+                "source": source,
+                "pool_total": pool_total,
+                "time": now.strftime("%H:%M:%S"),
+            }
+        )
         return
 
-    quotes = get_market_extra_snapshot(conn, "fund_flow", today)
-    bars_map = _load_bars(
-        adapter, [str(b.get("symbol") or "") for b in candidates], today
-    )
+    bars_map = _load_bars(conn, adapter, [str(b.get("symbol") or "") for b in candidates], today)
     rows: list[dict[str, Any]] = []
     forms: list[dict[str, Any]] = []
     checked = 0
@@ -614,21 +713,31 @@ def observe(conn: Any, adapter: Any, board_items: list[dict] | None) -> None:
         if evidence:
             rows.append(_row_from(b, quote, evidence, form, form_note))
         else:
-            forms.append({"symbol": symbol, "name": str(b.get("name") or symbol),
-                          "form": form_label(form), "form_note": form_note})
+            forms.append(
+                {
+                    "symbol": symbol,
+                    "name": str(b.get("name") or symbol),
+                    "form": form_label(form),
+                    "form_note": form_note,
+                }
+            )
 
     rows.sort(key=lambda r: (-(r["main_net"] or 0), -(r["rank_change"] or 0), r["symbol"]))
     forms.sort(key=lambda f: f["symbol"])
     stamp = now.strftime("%H:%M:%S")
-    _state.update({
-        "time": stamp,
-        "rows": rows,
-        "checked": checked,
-        "missing": missing,
-        "candidates": len(candidates),
-        "flow_missing": flow_missing,
-        "forms": forms,
-    })
+    _state.update(
+        {
+            "time": stamp,
+            "rows": rows,
+            "checked": checked,
+            "missing": missing,
+            "candidates": len(candidates),
+            "flow_missing": flow_missing,
+            "forms": forms,
+            "source": source,
+            "pool_total": pool_total,
+        }
+    )
     if MBL_PERSIST and rows:
         # 观察存档（m033）：面板每轮整份覆盖 ⇒ 不落库就永远拿不到「今日累计」。
         # ⚠ 写库失败**不能**影响渲染（观察层绝不影响主循环）：只告警。
@@ -650,7 +759,8 @@ def note() -> str:
         f"已启动 = 反包启动（强日≥{MBL_STRONG_MIN_PCT:g}%→分歧≤{MBL_SHAKEOUT_MAX_PCT:g}%→"
         f"假破位不破强日收盘×{MBL_HOLD_RATIO:g}→当日≥{MBL_CURRENT_MIN_PCT:g}%站回、"
         f"主力>{MBL_CURRENT_MIN_MAIN_NET:g}）；形态标签7类仅展示；"
-        f"仅飙升榜主板票，展示前 {MBL_TOP_N} 只，观察段"
+        f"样本 {_state.get('source') or f'涨停池·近{MBL_UNIVERSE_DAYS}日首板'}，"
+        f"展示前 {MBL_TOP_N} 只，观察段"
     )
 
 
@@ -706,13 +816,14 @@ def format_terminal_block() -> str:
     if not _state["checked"]:
         # 一只都没判定成功（K 线全废）：必须留痕 —— 否则与「本轮没跑」无法区分。
         return (
-            f"◆ 主板连扳启动点 · {_state['time']} | 主板榜票 {_state['candidates']} 只 | "
-            f"⚠ K线全部取不到，本轮未判定{_missing_note()}"
+            f"◆ 主板连扳启动点 · {_state['time']} | 样本 {_state.get('source') or '-'} "
+            f"{_state.get('pool_total') or _state['candidates']} 只 | ⚠ K线全部取不到，本轮未判定{_missing_note()}"
         )
 
     head = (
-        f"◆ 主板连扳启动点 · {_state['time']} | 检查 {_state['checked']} 只主板榜票 | "
-        f"命中 {hits} 只"
+        f"◆ 主板连扳启动点 · {_state['time']} | 样本 {_state.get('source') or '-'} "
+        f"{_state.get('pool_total') or _state['candidates']} 只 · 核对 {_state['candidates']} 只 "
+        f"· 检查 {_state['checked']} 只 | 命中 {hits} 只"
     )
     if hits > len(rows):
         head += f"（展示前 {MBL_TOP_N}）"
@@ -747,8 +858,7 @@ def format_terminal_block() -> str:
 def _row_line(r: Mapping[str, Any]) -> str:
     price = f"{r['price']:.2f}" if r.get("price") is not None else "—"
     pct = f"{r['percent']:+.2f}%" if r.get("percent") is not None else "—%"
-    return (f"{r['symbol']} {r['name']} {price} {pct} | "
-            f"[{r.get('form') or '?'}] {r['profile']}")
+    return f"{r['symbol']} {r['name']} {price} {pct} | [{r.get('form') or '?'}] {r['profile']}"
 
 
 def snapshot_payload() -> dict[str, Any]:
@@ -785,6 +895,7 @@ def _signal_row(r: Mapping[str, Any]) -> dict[str, Any]:
         "stage": r.get("stage"),
         "form": r.get("form"),
     }
+
 
 __all__ = [
     "classify_form",

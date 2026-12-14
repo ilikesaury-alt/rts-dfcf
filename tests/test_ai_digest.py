@@ -840,6 +840,10 @@ def test_research_tools_use_real_local_data(digest_db, monkeypatch):
         return {}
 
     monkeypatch.setattr(api_mod, "fetch_kline", _no_remote_bars)
+    # 远程补取有三通道（2026-12-14 起 雪球→THS 降级）：只桩雪球会让 THS 真联网
+    import scanner.ths_api as ths_api
+
+    monkeypatch.setattr(ths_api, "fetch_kline_bars", lambda sym, days=15, **kw: [])
     monkeypatch.setattr(api_mod, "fetch_market_index", _no_index)
     monkeypatch.setattr(market_extra_mod, "fetch_zt_pool", _no_zt)
     monkeypatch.setattr(api_mod, "fetch_hot_quotes_batch", _no_quotes)
@@ -1325,6 +1329,10 @@ def test_kline_tool_labels_stale_bars_when_remote_fails(monkeypatch):
     from scanner.ai_digest import research as R
 
     monkeypatch.setattr(api_mod, "fetch_kline", lambda session, s, days=None: [])
+    # 雪球失败后还有 THS 降级通道（2026-12-14）：不桩就会真联网取到「不是降级态」的数据
+    import scanner.ths_api as ths_api
+
+    monkeypatch.setattr(ths_api, "fetch_kline_bars", lambda sym, days=15, **kw: [])
     monkeypatch.setattr(R.ResearchContext, "get_session", lambda self: object())
 
     conn = _stale_kline_conn()

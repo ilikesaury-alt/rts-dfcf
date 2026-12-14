@@ -147,16 +147,14 @@ python -m scanner.hot_watch --offline-demo   # 12 条内置样本逐条核对，
   `hot_watch_hits`；`RTS_HOT_WATCH=0` 整体关闭。
 - kline_drift（自动）：每日对 daily_kline 锚定窗口做价格 SHA256 指纹比对（雪球前复权价
   会被除权事件静默重算 → 回测跨期不可复现），漂移即告警 + 写 logs/finalize.log。
-- **主板连扳启动点**：分**两阶段**——「待启动」（洗盘后企稳：T-2≤-7% 且 T-1>-8%，
-  **不看当日涨幅** ⇒ 拉升前就能命中 = 进场时机）与「已启动」（反包启动，**当日已拉升**
-  ⇒ 结果确认）。形态标签（A~G 共 7 类）纯展示，但**判据①仅适用于 B/C 形态**
-  （`MBL_WASH_FORMS`；分形态命中晋级率 B 47.8%/C 41.5%，A 仅 30.2%、E 为 0%
-  ⇒ 收窄后样本外 1.88x→2.00x）。⚠ 判据只在「洗盘后反包」生态下有效（剔除 11 月
-  剩 0.87x），衡量的是**晋级概率**不是次日涨幅 —— 命中样本约 61% 次日不晋级；
-  **盘中口径未验证**（实证是收盘口径）。阈值单源 `config_mainboard_launch.py`；
-  依据见 `docs/research/mbl-launch-startup-2026-12.md`。
-  **存档 m033**：`observe()` 把命中写 `mainboard_launch_hit`（**首写冻结** + `last_*` 覆盖，
-  `RTS_MB_PERSIST=0` 关），供 `ai_digest --source mbl`（今日累计）与离线回看；面板只有最近一轮。
+- **主板连扳启动点**：候选源 = **近 5 日主板涨停池首板票**（`mbl_universe.py`，**不是**飙升榜——
+  榜要「排名跃升」才上，洗盘后未拉升的票永远上不去 ⇒ 结构性滞后；池未就绪才退回榜源并标出）。
+  分**两阶段**——「待启动」（洗盘后企稳：T-2≤-7% 且 T-1>-8%，**不看当日涨幅** ⇒ 拉升前就能命中）
+  与「已启动」（反包启动，**当日已拉升** ⇒ 结果确认）。形态 7 类纯展示，但**判据①仅适用 B/C 形态**
+  （`MBL_WASH_FORMS`，收窄后 1.88x→2.00x）。⚠ 只在「洗盘后反包」生态有效（剔除 11 月剩 0.87x），
+  衡量**晋级概率**不是次日涨幅（61% 不晋级）；**盘中口径未验证**（实证收盘口径）。阈值单源
+  `config_mainboard_launch.py`；依据见 `docs/research/mbl-launch-startup-2026-12.md`。
+  **存档 m033**（首写冻结 + `last_*` 覆盖，`RTS_MB_PERSIST=0` 关）供 `ai_digest --source mbl` 与回看。
 - **终端「一键复制」（按 c）**：本轮「v1 池选 + 沪深飙升三段」两区**完整原文**进剪贴板
   （`scanner/terminal_copy.py`；从 tee 面板文本按 `◆` 区标题切块，只去 ANSI；改区标题须同批改关键词）。
 
@@ -275,6 +273,7 @@ scanner/
   crosssection_store.py     # ≡ 段落库/次日标签/离线读（不持进程内状态）
   crosssection_daily.py     # ≡ 段日级组：「今日优选池」（每轮现算·准入不排名·不落库）
   mainboard_launch_watch.py # 主板连扳启动点观察区（◆ 段；只写自己的 hit 存档 m033，不进飞书/主结论）
+  mbl_universe.py           # 主板涨停池候选源（近 N 日首板票，后台预热；观察层样本域）
   announcement_cache.py     # 公告缓存单源（m025）：读侧无前视 + 水位；替掉按票冻结的 12MB JSON
   announcement_prefetch.py  # 候选票公告预取（m025 写侧·主循环旁路）：daemon 线程 + 按票/整批节流
   onboard_anomaly.py        # 榜内异动段（标签回填同款三防呆）

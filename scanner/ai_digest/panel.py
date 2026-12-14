@@ -445,7 +445,7 @@ def parse_panel_text(text: str) -> PanelSnapshot | None:
 # 为什么单独一套：这一区同样**不是** `view/render._table_row` 的表格，而是
 # `mainboard_launch_watch.format_terminal_block()` 手工拼的：
 #
-#     ◆ 主板连扳启动点 · 13:48:33 | 检查 19 只主板榜票 | 命中 2 只
+#     ◆ 主板连扳启动点 · 13:48:33 | 样本 涨停池·近5日首板 78 只 | 检查 60 只 | 命中 2 只
 #       — 待启动（结构成立·今日未拉升）
 #         1. SZ000158 常山北明 13.88 +4.98% | [B 涨停后回调] 洗盘后企稳·…企稳·主力+5.37亿
 #       — 已启动（今日已拉升·确认）
@@ -479,7 +479,7 @@ class MblBlock:
     date: str
     time: str
     checked: int
-    """本轮检查过的主板榜票数（0 = 一只 K 线都没取到，本轮未判定）。"""
+    """本轮检查过的候选票数（0 = 一只 K 线都没取到，本轮未判定）。"""
 
     hits: int
     """命中总数（可 > `len(rows)`：终端只展示前 `MBL_TOP_N` 只）。"""
