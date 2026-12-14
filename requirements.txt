@@ -16,3 +16,7 @@ akshare>=1.12,<2.0  # 可选兜底：涨停池 THS 失败时兜底 + 大盘指�
 # 可选兜底：财务风险过滤在 THS 主源失败时降级问财。未安装时自动跳过，不影响主扫描。
 # 属重依赖（连带 numpy/pandas/ipykernel），按需 `pip install pywencai`。
 # pywencai>=0.13
+# 雪球握手 TLS 指纹（2026-12-14）：xueqiu.com/hq 被腾讯 EdgeOne 人机验证挡成「200 + 验证页」
+# 时，UA/请求头/cookie 伪装全部无效，只有真实浏览器 TLS 指纹能拿到 xq_a_token。
+# 未安装时自动退回 UA 档位轮试（scanner/api.py::_handshake_via_curl_cffi）。
+curl_cffi>=0.7

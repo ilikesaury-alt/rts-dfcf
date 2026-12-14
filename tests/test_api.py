@@ -724,6 +724,21 @@ class TestSessionExpirySelfHeal:
     登录页 HTML，K 线补拉静默失败导致列表饿死。现于 _request_with_retry 统一自愈：
     检测失效信号 → 清 cookie 重建 → 重试一次。"""
 
+    @pytest.fixture(autouse=True)
+    def _offline_handshake(self, monkeypatch):
+        """隔离三条握手通道的网络与退避状态。
+
+        `_handshake` 现在会先试 curl_cffi 与外部 cookie —— 不中和就会在单测里真联网；
+        退避状态是模块级全局，不重置则前一个用例的冷却会把后一个用例挡成 False。
+        """
+        import scanner.api as api_mod
+
+        monkeypatch.setattr(api_mod, "_curl_requests_module", lambda: None)
+        monkeypatch.setattr(api_mod, "resolve_xq_cookie", lambda: "")
+        monkeypatch.setattr(api_mod, "_handshake_fail_streak", 0)
+        monkeypatch.setattr(api_mod, "_handshake_blocked_until", 0.0)
+        yield
+
     class _FakeCookies:
         def __init__(self):
             self.cleared = False
@@ -732,6 +747,9 @@ class TestSessionExpirySelfHeal:
         def clear(self):
             self.cleared = True
             self.jar.clear()
+
+        def update(self, mapping):
+            self.jar.update(mapping)
 
         def get(self, name, default=None):
             # 2026-10-21：`_has_auth_cookie` 用 cookies.get("xq_a_token") 作握手唯一判据，
@@ -947,3 +965,120 @@ class TestSessionExpirySelfHeal:
         with pytest.raises(requests.RequestException):
             _request_with_retry(sess, "https://stock.xueqiu.com/v5/x", max_retries=1)
         assert not sess.cookies.cleared
+
+    def test_edgeone_captcha_page_recognized_as_bot_challenge(self):
+        """回归（2026-12-14）：EdgeOne 把人机验证页包成 **HTTP 200 + HTML**，只种 acw_tc。
+
+        症状与 567 同款（拿不到 xq_a_token → /v5/ 恒 400016），形态不同。只按状态码
+        判会把它读成「雪球没发 cookie」，告警就会指向错误方向（cookie 过期）。
+        """
+        from scanner.api import _is_bot_challenge, _is_session_expired
+
+        def _page(text: str) -> requests.Response:
+            r = requests.Response()
+            r.status_code = 200
+            r.headers = {"Content-Type": "text/html; charset=utf-8"}
+            r._content = text.encode()
+            r.url = "https://xueqiu.com/hq"
+            return r
+
+        assert _is_bot_challenge(_page('<script>const key="EO-Bot-Captcha-Token=";</script>')) is True
+        assert _is_bot_challenge(_page("TencentEOCaptchaWidget")) is True
+        assert _is_bot_challenge(_page("<html>normal page</html>")) is False
+        # 567 老形态：不是 200，但同样是失效信号（触发自愈重建）
+        assert _is_bot_challenge(self._FakeResp(567, content_type="text/html")) is False
+        assert _is_session_expired(self._FakeResp(567, content_type="text/html")) is True
+        assert _is_session_expired(_page("EO-Bot-Captcha-Token")) is True
+
+    def test_curl_cffi_channel_preferred_and_cookies_transferred(self, monkeypatch):
+        """EdgeOne 下唯一自动通道：curl_cffi 的浏览器 TLS 指纹拿到 token 后灌回
+        调用方的 requests 会话，且不再白撞三档 UA（少三次 WAF 请求）。"""
+        import scanner.api as api_mod
+
+        class _FakeCurlResp:
+            status_code = 200
+            text = "<html>ok</html>"
+
+        class _FakeCurlSession:
+            def __init__(self, impersonate=None):
+                self.impersonate = impersonate
+                self.cookies = {"acw_tc": "a", "xq_a_token": "curl-token"}
+
+            def get(self, url, timeout=None):
+                return _FakeCurlResp()
+
+        class _FakeCurlModule:
+            Session = _FakeCurlSession
+
+        monkeypatch.setattr(api_mod, "_curl_requests_module", lambda: _FakeCurlModule)
+        sess = self._FakeSession([], handshake_token=False)
+        assert api_mod._refresh_session(sess) is True
+        assert sess.cookies.jar.get("xq_a_token") == "curl-token"
+        assert sess.calls == [], "curl_cffi 已成功，不得再走 UA 档位轮试"
+
+    def test_external_cookie_used_when_probe_passes(self, monkeypatch):
+        """人工逃生口：`.env` 的 RTS_XQ_COOKIE 验活通过时直接用，零握手请求。"""
+        import scanner.api as api_mod
+
+        monkeypatch.setattr(api_mod, "resolve_xq_cookie", lambda: "u=1; device_id=d; xq_a_token=ext")
+        monkeypatch.setattr(api_mod, "_token_usable", lambda session: True)
+        sess = self._FakeSession([], handshake_token=False)
+        assert api_mod._refresh_session(sess) is True
+        assert sess.cookies.jar.get("xq_a_token") == "ext"
+        assert sess.cookies.jar.get("device_id") == "d"
+        assert sess.calls == []
+
+    def test_stale_external_cookie_falls_back_to_handshake(self, monkeypatch):
+        """粘来的 cookie 过期（验活失败）必须回落握手 —— 否则整轮扫描白喂 400016。"""
+        import scanner.api as api_mod
+
+        monkeypatch.setattr(api_mod, "resolve_xq_cookie", lambda: "xq_a_token=stale")
+        monkeypatch.setattr(api_mod, "_token_usable", lambda session: False)
+        sess = self._FakeSession([], handshake_token=True)
+        assert api_mod._refresh_session(sess) is True
+        assert sess.cookies.jar.get("xq_a_token") == "fake-token"  # 来自握手，不是 stale
+        assert sess.calls.count(api_mod.XUEQIU_HANDSHAKE_URL) == 1
+
+    def test_token_probe_rejects_expired_session(self):
+        """验活只认「200 + data 非空」：400016 / 空体 / 非 200 一律判不可用。"""
+        from scanner.api import _token_usable
+
+        ok = self._FakeSession([self._FakeResp(200, body={"data": {"items": []}})])
+        assert _token_usable(ok) is True
+        expired = self._FakeSession([self._FakeResp(400, body={"error_code": "400016"})])
+        assert _token_usable(expired) is False
+        empty = self._FakeSession([self._FakeResp(200, body={})])
+        assert _token_usable(empty) is False
+
+    def test_failed_handshake_sets_exponential_cooldown(self, monkeypatch):
+        """防封：全通道失败后进入冷却，冷却期内不再发握手请求；连续失败时长翻倍。
+
+        没有这条退避，60s 一轮的扫描在最坏情况下每轮连打 4 次 /hq（curl + 3 档 UA），
+        等于持续给 WAF 送流量，被封时间只会变长。
+        """
+        import time as _time
+
+        import scanner.api as api_mod
+
+        sess = self._FakeSession([], handshake_token=False)
+        assert api_mod._refresh_session(sess) is False
+        assert sess.calls.count(api_mod.XUEQIU_HANDSHAKE_URL) == len(api_mod._XUEQIU_HANDSHAKE_PROFILES)
+        assert api_mod._handshake_blocked_until > _time.time()
+        first_wait = api_mod._handshake_blocked_until - _time.time()
+
+        calls_before = len(sess.calls)
+        assert api_mod._refresh_session(sess) is False  # 冷却期内直接失败
+        assert len(sess.calls) == calls_before, "冷却期内不得再发握手请求"
+
+        assert api_mod._handshake_fail_streak == 2
+        second_wait = api_mod._handshake_blocked_until - _time.time()
+        assert second_wait > first_wait
+
+    def test_successful_handshake_clears_cooldown(self, monkeypatch):
+        """握手成功后冷却状态归零 —— 否则一次历史失败会让后续恢复期被莫名跳过。"""
+        import scanner.api as api_mod
+
+        sess = self._FakeSession([], handshake_token=True)
+        assert api_mod._refresh_session(sess) is True
+        assert api_mod._handshake_fail_streak == 0
+        assert api_mod._handshake_blocked_until == 0.0

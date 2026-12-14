@@ -123,6 +123,38 @@ def _env_str(name: str, default: str) -> str:
     return v.strip() if v and v.strip() else default
 
 
+# ── 雪球握手：外部 cookie 逃生口 + 失败退避（2026-12-14）──
+# 腾讯 EdgeOne 人机验证会把握手挡在门口（判据是 TLS 指纹，UA/请求头伪装无效），
+# 故留一个外部 cookie 覆盖口：`.env` 写 RTS_XQ_COOKIE=xq_a_token=...; u=...;
+# device_id=...（浏览器 DevTools→Application→Cookies 整段复制）。注入后先做一次
+# /v5/ 轻探针验活，失效自动回落到握手 —— 不改变断链时的手动恢复路径。
+XQ_HANDSHAKE_URL = "https://xueqiu.com/hq"
+# 握手全败后的冷却基数/上限（秒）：指数退避，冷却期内不再请求 /hq，避免每轮撞 WAF。
+XQ_HANDSHAKE_COOLDOWN_BASE = _env_float("RTS_XQ_HANDSHAKE_COOLDOWN", 120.0)
+XQ_HANDSHAKE_COOLDOWN_MAX = _env_float("RTS_XQ_HANDSHAKE_COOLDOWN_MAX", 1800.0)
+
+
+def resolve_xq_cookie() -> str:
+    """外部雪球 cookie 字符串：`RTS_XQ_COOKIE` 环境变量优先，回退项目根 `.env` 同名键。
+
+    **惰性读取**（调用时才解析）：`python -m scanner.ai_digest` 这类入口先 import
+    `scanner.api` 后跑 `load_dotenv()`，import 期就把值定死会永久读成空——与
+    `ths_api.get_api_key()` 同一条理由。
+    """
+    v = os.environ.get("RTS_XQ_COOKIE", "").strip()
+    if v:
+        return v
+    try:
+        with open(os.path.join(BASE_DIR, ".env"), "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("RTS_XQ_COOKIE="):
+                    return line.split("=", 1)[1].strip()
+    except OSError:
+        return ""
+    return ""
+
+
 # ── 面板逐轮存档（panel_md）──
 # 每轮把最近一次终端面板文本整份覆盖到 <LOG_DIR>/panel_md/股票池.md（只留最新一轮）。
 PANEL_MD_ENABLED = _env_flag("RTS_PANEL_MD", True)  # 总闸：RTS_PANEL_MD=0 整体关闭
@@ -171,6 +203,10 @@ __all__ = [
     "MINUTE_FALLBACK_PHASE_DEADLINE",
     "HEADERS",
     "BASE_DIR",
+    "XQ_HANDSHAKE_URL",
+    "XQ_HANDSHAKE_COOLDOWN_BASE",
+    "XQ_HANDSHAKE_COOLDOWN_MAX",
+    "resolve_xq_cookie",
     "LOCAL_PANEL_PORT",
     "resolve_db_path",
     "resolve_log_dir",

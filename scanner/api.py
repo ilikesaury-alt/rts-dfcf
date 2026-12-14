@@ -29,6 +29,9 @@ from scanner.config import (
     SENTIMENT_WARM,
     TACTICS_MINUTE_VOL_RECENT_BARS,
     TACTICS_STEADY_RISE_MINS,
+    XQ_HANDSHAKE_COOLDOWN_BASE,
+    XQ_HANDSHAKE_COOLDOWN_MAX,
+    resolve_xq_cookie,
 )
 from scanner.models import KlineBar, make_kline_bar
 from scanner.utils import EXTERNAL_FAILURES
@@ -109,6 +112,29 @@ _XUEQIU_HANDSHAKE_PROFILES: tuple[dict[str, str], ...] = (
 
 XUEQIU_HANDSHAKE_URL = "https://xueqiu.com/hq"
 
+# ── 雪球握手：EdgeOne 人机验证（2026-12-14）──
+# 故障：`GET /hq` 从 567 拦截页升级为 **HTTP 200 + 腾讯 EdgeOne 勾选式人机验证页**
+# （页面含 TencentEOCaptchaWidget / EO-Bot-Captcha-Token，只种 acw_tc）。症状与 567 同款：
+# 拿不到 xq_a_token → 所有 /v5/ 接口 400 + 400016（new_list/kline 全灭）。
+# 实测（同机同 IP，逐档试）：三档 UA + 完整浏览器请求头 + 浏览器公开 cookie → 全是验证页；
+# `curl_cffi(impersonate="chrome")` 同一个 URL                             → 200 且带 token。
+# ⇒ 判据是 **TLS 指纹**（JA3/JA4），不是 UA/请求头/cookie；且 token 拿到后交回普通
+#   `requests` 会话调 /v5/ 一切正常（API 只认 token）——故只在握手这一步用 curl_cffi。
+# curl_cffi 是可选依赖：缺失时退回下方 UA 档位轮试（WAF 不拦时照常可用）。
+_CURL_HANDSHAKE_IMPERSONATIONS: tuple[str, ...] = ("chrome", "chrome124", "safari17_0")
+
+# 外部 cookie 验活探针（size=1，最省）：粘来的 cookie 常已过期，不验活会把整轮扫描白喂 400016。
+# 命名避开 token 字样：bandit S105 会把「名字像密钥」的 URL 常量误报成硬编码口令。
+_XQ_PROBE_URL = (
+    "https://stock.xueqiu.com/v5/stock/hot_stock/new_list.json?page=1&size=1&order=desc&order_by=rank_change&type=10"
+)
+# 人机验证页特征串（命中即证明「WAF 在握手这一步拦人」，而不是 cookie 过期）。
+_EO_CHALLENGE_MARKERS = ("EO-Bot-Captcha-Token", "TencentEOCaptchaWidget")
+
+# 握手退避状态：全败后冷却（指数退避，见 XQ_HANDSHAKE_COOLDOWN_*）。
+_handshake_fail_streak = 0
+_handshake_blocked_until = 0.0
+
 
 def _has_auth_cookie(session: requests.Session) -> bool:
     """会话里是否已有雪球鉴权 cookie（xq_a_token）。
@@ -122,12 +148,138 @@ def _has_auth_cookie(session: requests.Session) -> bool:
         return False
 
 
-def _handshake(session: requests.Session) -> bool:
-    """清空旧 cookie 后按 UA 兜底列表握手，返回是否拿到 xq_a_token。
+def _is_bot_challenge(resp: Any) -> bool:
+    """握手的响应是否是人机验证页（EdgeOne，HTTP 200 + 特征串）。
 
+    与 567 同一结论（WAF 拦在握手）、不同表现形态：2026-12-14 起 EdgeOne 把验证页
+    包成**正常 200**，只看状态码会把「被拦」读成「雪球不发 cookie」。
+    """
+    if getattr(resp, "status_code", 0) != 200:
+        return False
+    text = getattr(resp, "text", "") or ""
+    return any(marker in text for marker in _EO_CHALLENGE_MARKERS)
+
+
+def _curl_requests_module() -> Any | None:
+    """curl_cffi 的 requests 子模块（可选依赖，未安装返回 None）。
+
+    单独抽一层为了可测：测试直接 monkeypatch 本函数，不靠网络也不靠假包。
+    """
+    try:
+        from curl_cffi import requests as curl_requests
+    except ImportError:
+        return None
+    return curl_requests
+
+
+def _handshake_via_curl_cffi() -> dict[str, str] | None:
+    """用 curl_cffi 的浏览器 TLS 指纹握手，成功返回 cookie 字典（失败返回 None）。
+
+    curl_cffi 未安装直接返回 None（上层退回 requests UA 轮试）；异常归入
+    EXTERNAL_FAILURES —— curl_cffi 的 RequestsError 继承 OSError。
+    """
+    curl_requests = _curl_requests_module()
+    if curl_requests is None:
+        logger.debug("  curl_cffi 未安装，握手退回 requests UA 轮试")
+        return None
+    for impersonation in _CURL_HANDSHAKE_IMPERSONATIONS:
+        try:
+            cs = curl_requests.Session(impersonate=impersonation)
+            resp = cs.get(XUEQIU_HANDSHAKE_URL, timeout=REQUEST_TIMEOUT)
+        except EXTERNAL_FAILURES as e:
+            logger.warning("  雪球握手(curl_cffi/%s)请求失败: %s", impersonation, e)
+            continue
+        cookies = dict(dict(cs.cookies))
+        if cookies.get("xq_a_token"):
+            logger.info("  雪球握手成功(curl_cffi/%s)", impersonation)
+            return cookies
+        logger.warning(
+            "  雪球握手(curl_cffi/%s)未取得 token(HTTP %s%s)，换下一档指纹",
+            impersonation,
+            resp.status_code,
+            "，人机验证页" if _is_bot_challenge(resp) else "",
+        )
+    return None
+
+
+def _apply_cookie_string(session: requests.Session, raw: str) -> bool:
+    """把 `a=1; b=2` 形式的 cookie 串灌进会话，返回其中是否含 xq_a_token。"""
+    parsed: dict[str, str] = {}
+    for part in (raw or "").split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k = k.strip()
+        if k:
+            parsed[k] = v.strip()
+    if not parsed:
+        return False
+    session.cookies.update(parsed)
+    return bool(parsed.get("xq_a_token"))
+
+
+def _token_usable(session: requests.Session) -> bool:
+    """外部 cookie 验活：打一次 /v5/ 轻探针（size=1）。
+
+    只判 200 + `data` 非空；异常/非 200 一律视作不可用，交给握手通道重取。
+    """
+    try:
+        resp = session.get(
+            _XQ_PROBE_URL,
+            timeout=(REQUEST_CONNECT_TIMEOUT, REQUEST_TIMEOUT),
+        )
+    except EXTERNAL_FAILURES as e:
+        logger.warning("  外部 cookie 验活请求失败: %s", e)
+        return False
+    if resp.status_code != 200:
+        return False
+    try:
+        body = resp.json()
+    except (ValueError, AttributeError):
+        return False
+    return isinstance(body, dict) and body.get("data") is not None
+
+
+def _reset_handshake_backoff() -> None:
+    """握手成功后清冷却状态（失败计数归零）。"""
+    global _handshake_fail_streak, _handshake_blocked_until
+    _handshake_fail_streak = 0
+    _handshake_blocked_until = 0.0
+
+
+def _handshake(session: requests.Session, force: bool = False) -> bool:
+    """取一个可用 xq_a_token，成功即把 cookie 灌进调用方持有的 session。
+
+    三条通道按序，任一成功即返回 True：
+      1. 外部 cookie（`RTS_XQ_COOKIE`）—— 人工逃生口，先做一次 /v5/ 验活；
+      2. curl_cffi 浏览器 TLS 指纹握手 —— EdgeOne 验证页下唯一的自动通道；
+      3. requests 各档 UA 轮试 —— curl_cffi 缺失/指纹也被拦时的最后手段。
+    冷却期内（上轮全败后的指数退避）直接返回 False，不再发任何握手请求。
     调用方持有 session 引用不变；失败不抛错（由调用方决定告警/降级）。
     """
+    remaining = _handshake_blocked_until - time.time()
+    if not force and remaining > 0:
+        logger.debug("  雪球握手冷却中(剩 %.0fs)，本轮跳过握手", remaining)
+        return False
+
     session.cookies.clear()
+
+    raw_cookie = resolve_xq_cookie()
+    if raw_cookie:
+        if _apply_cookie_string(session, raw_cookie) and _token_usable(session):
+            _reset_handshake_backoff()
+            logger.info("  雪球握手成功(外部 cookie RTS_XQ_COOKIE)")
+            return True
+        logger.warning("  外部 cookie RTS_XQ_COOKIE 不可用（缺 token 或已过期），改走自动握手")
+        session.cookies.clear()
+
+    cookies = _handshake_via_curl_cffi()
+    if cookies:
+        session.cookies.update(cookies)
+        if _has_auth_cookie(session):
+            _reset_handshake_backoff()
+            return True
+
     for profile in _XUEQIU_HANDSHAKE_PROFILES:
         try:
             resp = session.get(XUEQIU_HANDSHAKE_URL, timeout=REQUEST_TIMEOUT, headers=profile)
@@ -135,30 +287,43 @@ def _handshake(session: requests.Session) -> bool:
             logger.warning("  雪球握手请求失败(%s): %s", profile["User-Agent"][:32], e)
             continue
         if _has_auth_cookie(session):
+            _reset_handshake_backoff()
             return True
         logger.warning(
-            "  雪球握手未取得 token(HTTP %s, UA=%s)，换下一档 UA 重试",
+            "  雪球握手未取得 token(HTTP %s%s, UA=%s)，换下一档 UA 重试",
             resp.status_code,
+            "，人机验证页" if _is_bot_challenge(resp) else "",
             profile["User-Agent"][:32],
         )
     return False
 
 
-def _refresh_session(session: requests.Session) -> bool:
-    """原地重建雪球 cookie（清空旧 cookie 后按 UA 兜底列表握手）。
+def _refresh_session(session: requests.Session, force: bool = False) -> bool:
+    """原地重建雪球 cookie（清空旧 cookie 后按三条通道取 token）。
 
     调用方持有的 session 引用不变（thread-local / adapter 单例均无感）。
     并发重建用锁串行，避免 intraday_fetch.parallel_fetch 多线程同时清 cookie 竞态。
 
-    返回是否拿到鉴权 token（False = 被反爬挑战拦在握手这一步，后续接口必然 400016）。
+    返回是否拿到鉴权 token（False = 被 WAF 拦在握手这一步，后续接口必然 400016）。
+    全通道失败会记下指数退避冷却，期间 `_handshake` 直接失败，不再撞 WAF。
     """
+    global _handshake_fail_streak, _handshake_blocked_until
     with _session_refresh_lock:
-        ok = _handshake(session)
-    if not ok:
-        logger.error(
-            "  雪球握手全部 UA 档位均未取得 token：疑似反爬挑战（HTTP 567「请求异常已被安全策略拦截」），"
-            "非 cookie 过期 —— 期间所有 /v5/ 接口都会返回 400016"
-        )
+        ok = _handshake(session, force=force)
+        if not ok:
+            _handshake_fail_streak += 1
+            wait = min(
+                XQ_HANDSHAKE_COOLDOWN_MAX,
+                XQ_HANDSHAKE_COOLDOWN_BASE * (2 ** (_handshake_fail_streak - 1)),
+            )
+            _handshake_blocked_until = time.time() + wait
+            logger.error(
+                "  雪球握手全部通道均未取得 token：第 %d 次失败，疑似人机验证/反爬挑战"
+                "（腾讯 EdgeOne 或 HTTP 567，非 cookie 过期）—— 期间所有 /v5/ 接口都会 400016；"
+                "%.0fs 内不再重试握手（指数退避），可在 .env 写 RTS_XQ_COOKIE 立即恢复",
+                _handshake_fail_streak,
+                wait,
+            )
     return ok
 
 
@@ -387,18 +552,17 @@ def make_session() -> requests.Session:
     """建雪球会话并握手取 token。
 
     握手失败**不抛错**：留一个无 token 的会话返回，让首次 API 调用的
-    `_is_session_expired`（400016/567）触发一次带 UA 兜底的 `_refresh_session` 自愈 ——
+    `_is_session_expired`（400016/567）触发一次 `_refresh_session` 自愈 ——
     抛错会让 `_build_adapter` 在 THS 未配置时直接 RuntimeError 起不来，
     而「起来后自愈成功」比「起不来」好。
     """
     s = requests.Session()
     s.trust_env = False
     s.headers.update(HEADERS)
-    with _session_refresh_lock:
-        ok = _handshake(s)
+    ok = _refresh_session(s)
     if not ok:
         logger.error(
-            "  雪球会话握手未取得 token（疑似反爬挑战 567），首轮 API 调用将再自愈重试一次 %s",
+            "  雪球会话握手未取得 token（疑似人机验证/反爬挑战），后续调用已进入退避冷却 %s",
             XUEQIU_HANDSHAKE_URL,
         )
     return s

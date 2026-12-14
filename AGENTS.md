@@ -166,8 +166,9 @@ python -m scanner.hot_watch --offline-demo   # 12 条内置样本逐条核对，
   `limit_down`（有 `last_close`）；`quote.json?extend=detail`（单票）才有。涨跌停价由
   `last_close` 推算，仅前 N 名补拉 detail 拿量比。
 - **雪球握手只能走 `GET /hq`**，判据是拿到 `xq_a_token`（`_has_auth_cookie`）而非 HTTP 200。
-  WAF 反爬会回 HTTP 567 只写 `acw_tc`；`/S/` 路径任何 UA 都**永远不发 token**（换入口是死路）。
-  多档 UA 轮试（`_XUEQIU_HANDSHAKE_PROFILES`）；567 已并入 `_is_session_expired`。
+  WAF 反爬会回 HTTP 567 或 **200 的 EdgeOne 人机验证页**（`_is_bot_challenge`），只写 `acw_tc`；
+  `/S/` 路径任何 UA 都**永远不发 token**（换入口是死路）。实测判据是 **TLS 指纹**（UA/请求头/
+  cookie 伪装全无效）⇒ 握手先走 `curl_cffi(impersonate=chrome)`，再退 UA 轮试；全败后指数退避。
   排查先看 `session.cookies.get_dict()` 有无 `xq_a_token`——别往「cookie 过期」方向查。
 - **东财 push2 家族有 IP 级限频**：连续手动调试可能「ulist 也不通」（直连+代理同灭
   >10 分钟），等待冷却即恢复，勿误判代码故障。资金流接口已从 clist 全市场分页迁到
