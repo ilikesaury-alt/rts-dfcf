@@ -40,6 +40,7 @@ from datetime import date
 from typing import Any
 
 from scanner.config import now_beijing
+from scanner.models import KlineBar
 from scanner.utils import EXTERNAL_FAILURES
 
 logger = logging.getLogger(__name__)
@@ -398,13 +399,34 @@ def _kline_rows_by_symbol(conn: sqlite3.Connection, syms: list[str], n: int) -> 
     return grouped
 
 
-def _remote_bars(ctx: ResearchContext, symbol: str, n: int) -> list[dict[str, Any]]:
-    """雪球实时 K 线（本地日线不足 3 根时才调用）—— 单独成函数而不是循环里的 lambda：
-    闭包在循环中捕获的是变量，`ruff B023` / `mypy` 都会在「缓存键与实查票错位」上报错。"""
+def _remote_bars(ctx: ResearchContext, symbol: str, n: int) -> list[KlineBar]:
+    """实时 K 线（本地日线不足 3 根时才调用）：雪球主源，失败降级 THS。
+
+    雪球被 WAF 567/EdgeOne 拦住时 fetch_kline 重试后返回 None；THS 走独立通道、
+    不依赖雪球 token，两者同 KlineBar 契约。返回类型写 `list[KlineBar]` 而不是
+    `list[dict[str, Any]]`：KlineBar 是 TypedDict，mypy 不把二者视为兼容。
+
+    单独成函数而不是循环里的 lambda：闭包在循环中捕获的是变量，`ruff B023` /
+    `mypy` 都会在「缓存键与实查票错位」上报错。
+    """
     from scanner.api import fetch_kline
+    from scanner.ths_api import fetch_kline_bars
 
     session = ctx.get_session()
-    return ctx.cached(f"kline_rt:{symbol}:{n}", lambda: fetch_kline(session, symbol, days=n) or [])
+
+    def _load() -> list[KlineBar]:
+        try:
+            bars = fetch_kline(session, symbol, days=n)
+        except EXTERNAL_FAILURES:
+            bars = None
+        if bars:
+            return bars
+        try:
+            return fetch_kline_bars(symbol, days=n) or []
+        except EXTERNAL_FAILURES:
+            return []
+
+    return ctx.cached(f"kline_rt:{symbol}:{n}", _load)
 
 
 def _render_kline(symbol: str, rows: list[tuple], src: str) -> tuple[str, list[str]]:

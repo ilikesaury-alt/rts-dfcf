@@ -43,6 +43,7 @@ from scanner.ai_digest.panel import PanelRegion, PanelSnapshot
 from scanner.ai_digest.prompts import brief_suffix
 from scanner.ai_digest.research import ResearchContext, ToolOutput, ToolSpec, build_tools, run_tool
 from scanner.config import now_beijing
+from scanner.models import KlineBar
 from scanner.utils import EXTERNAL_FAILURES
 
 __all__ = [
@@ -498,7 +499,7 @@ _BACKFILL_DAYS = 25
 _BACKFILL_WORKERS = 4
 
 
-def _remote_bars_or_none(ctx: ResearchContext, symbol: str) -> list[dict[str, Any]] | None:
+def _remote_bars_or_none(ctx: ResearchContext, symbol: str) -> list[KlineBar] | None:
     """线程安全地取一只票的远程日线：失败返回 None（补取是增强，不是前置条件）。"""
     from scanner.ai_digest.research import _remote_bars
 
@@ -536,7 +537,11 @@ def _backfill_stale_features(
         # 把远程 bar 归一成 `(date, close, high, volume)` 旧→新，交给
         # `features.features_from_bars` —— 公式只有一份，两处不会漂移。
         ordered = sorted(bars, key=lambda x: str(x["date"]))
-        rows = [(str(b["date"]), b["close"], b["high"], b["volume"]) for b in ordered]
+        # 显式标 None 形态：`features_from_bars` 收 `float | None`，而 list 不协变，
+        # 直接用 float 元组会被 mypy 判 incompatible（纯注解问题，值与原来一致）。
+        rows: list[tuple[str, float | None, float | None, float | None]] = [
+            (str(b["date"]), b["close"], b["high"], b["volume"]) for b in ordered
+        ]
         # ⚠ 补取的最后一根**可能正是今天盘中那根**（雪球实时 K 线会带上当日未收盘 bar）。
         #   若不判，会把「半天量」当整日量算出假的萎缩/放量 —— 与本地路径同一个坑
         #   （本地路径靠 `finalized` 字段判，远程没有这个字段，只能按日期判）。
