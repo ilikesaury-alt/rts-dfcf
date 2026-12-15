@@ -143,3 +143,34 @@ def test_observe_uses_wash_pool_when_ready(monkeypatch):
     assert mb._state["candidates"] == 1
     block = mb.format_terminal_block()
     assert "洗盘池" in block
+
+
+def test_observe_registers_wash_codes_for_fund_flow(monkeypatch):
+    """洗盘票多不在榜上 ⇒ observe 必须把它们注册进资金流取数域，否则无实时价。"""
+    monkeypatch.setattr(mb, "now_beijing", lambda: datetime(2026, 12, 15, 10, 0, tzinfo=BEIJING_TZ))
+    monkeypatch.setattr(mb, "is_trading_time", lambda now=None: True)
+    monkeypatch.setattr(mb.mbl_wash_pool, "wash_pool", lambda conn: {
+        "SH600001": {"wash_date": "2026-12-11", "wash_pct": -8.5, "settle_date": "2026-12-14", "settle_pct": -1.0},
+        "SH600002": {"wash_date": "2026-12-11", "wash_pct": -9.0, "settle_date": "2026-12-14", "settle_pct": -2.0},
+    })
+    registered: list[str] = []
+    monkeypatch.setattr(mb, "register_fund_flow_codes", lambda codes: registered.extend(codes))
+
+    class _Adapter:
+        def fetch_kline(self, symbol, days=15):
+            return []  # 全部 K 线缺失，observe 早退前仍已注册
+
+    db = _db({})
+    db.execute("CREATE TABLE market_extra_cache (symbol TEXT, data_type TEXT, date TEXT, payload_json TEXT)")
+    db.commit()
+    monkeypatch.setattr(mb, "_state", {
+        "date": "", "time": "", "rows": [], "forms": [], "candidates": 0,
+        "checked": 0, "missing": 0, "flow_missing": 0, "source": "",
+    })
+    mb._kline_cache.clear()
+    try:
+        mb.observe(db, _Adapter(), board_items=None)
+    finally:
+        db.close()
+
+    assert set(registered) == {"SH600001", "SH600002"}

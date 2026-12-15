@@ -77,6 +77,7 @@ from scanner.config import (
     now_beijing,
 )
 from scanner.db.queries import get_cached_klines, get_market_extra_snapshot
+from scanner.market_extra import register_fund_flow_codes
 from scanner.trading_session import is_trading_time
 from scanner.utils import EXTERNAL_FAILURES
 
@@ -685,6 +686,13 @@ def observe(conn: Any, adapter: Any, board_items: list[dict] | None = None) -> N
         candidates = _wash_candidates(wash, quotes)
         source = "洗盘池·T-2洗盘企稳"
         pool_total = len(wash)
+        # 洗盘票多不在飙升榜上 ⇒ 不会被主循环注册进资金流取数域，快照缺实时价/主力。
+        # 注册本轮候选，让紧随其后的 collect_market_extra（scan_with_raw 内）拉取；
+        # 幂等且按日清零，开销极小。fail-open：注册失败不影响观察层展示。
+        try:
+            register_fund_flow_codes(c["symbol"] for c in candidates)
+        except EXTERNAL_FAILURES as e:
+            logger.warning("洗盘池资金流码注册失败: %s: %s", type(e).__name__, e)
     else:
         mbl_universe.request_warmup()
         pool = mbl_universe.universe()
