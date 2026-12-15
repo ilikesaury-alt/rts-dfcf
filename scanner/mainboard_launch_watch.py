@@ -41,7 +41,7 @@ import logging
 from datetime import datetime
 from typing import Any, Mapping
 
-from scanner import mbl_universe
+from scanner import mbl_universe, mbl_wash_pool
 from scanner.config import (
     MBL_CURRENT_MIN_MAIN_NET,
     MBL_CURRENT_MIN_PCT,
@@ -70,6 +70,8 @@ from scanner.config import (
     MBL_UNIVERSE_DAYS,
     MBL_WASH_FORMS,
     MBL_WASH_LOOKBACK,
+    MBL_WASH_POOL,
+    MBL_WASH_POOL_MAX,
     MBL_WASH_T1_MIN_PCT,
     MBL_WASH_T2_MAX_PCT,
     now_beijing,
@@ -618,13 +620,40 @@ def _pool_candidates(
     return rows[:MBL_POOL_CHECK_MAX]
 
 
+def _wash_candidates(
+    wash: Mapping[str, Mapping[str, Any]], quotes: Mapping[str, Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    """洗盘池 → 候选行（与 `_pool_candidates` 同形状）。
+
+    实时价/名取当日资金流快照（缺失时用代码兜底）：判据①只看历史 bar，
+    无快照的票仍能命中「待启动」，缺资金流只影响判据②（与涨停池同纪律）。
+    """
+    rows: list[dict[str, Any]] = []
+    for sym, info in wash.items():
+        q = quotes.get(sym) or {}
+        rows.append(
+            {
+                "symbol": sym,
+                "name": str(q.get("name") or sym),
+                "current": q.get("price"),
+                "percent": q.get("percent"),
+                "wash_date": str(info.get("wash_date") or ""),
+                "rank_change": 0.0,
+            }
+        )
+    rows.sort(key=lambda r: (str(r.get("wash_date") or ""),), reverse=True)
+    return rows[:MBL_WASH_POOL_MAX]
+
+
 def observe(conn: Any, adapter: Any, board_items: list[dict] | None = None) -> None:
-    """筛启动点。候选来源（2026-12-14 换代）：
+    """筛启动点。候选来源（2026-12-15 换代）：
 
       ① **主板涨停池**（主）近 `MBL_UNIVERSE_DAYS` 日首板票 —— 后台预热，就绪即用；
-      ② **飙升榜主板票**（兜底）池未就绪/预热失败时退回原口径，块头标出来源域。
-    为什么换：飙升榜要「排名跃升」才上榜，而判据①要的是「洗盘后、**未拉升**」⇒ 榜源
-    结构性滞后（详见 `scanner/mbl_universe.py` docstring）。
+      ① **洗盘池**（首选，2026-12-15）本地 `daily_kline` 筛 T-2/T-1 洗盘企稳票 ——
+         判据①命中日当日涨幅中位 -1%、0% 涨停，票在拉升前从未涨停、进不了涨停池；
+      ② **涨停池**（兜底）近 `MBL_UNIVERSE_DAYS` 日首板票，洗盘池未就绪时用；
+      ③ **飙升榜主板票**（末兜底）前两者都不可用时退回原口径。
+    三档来源都在块头标出，避免「没取到」被读成「没有启动点」。
 
     形态标签对**所有**检查过的票都算（纯展示不过滤）；只有启动判据命中的才进 rows。
     命中行**全量入状态**（`MBL_TOP_N` 只在渲染时截断）——否则命中 6 只时块头会写
@@ -650,21 +679,26 @@ def observe(conn: Any, adapter: Any, board_items: list[dict] | None = None) -> N
         )
         _kline_cache.clear()
 
-    mbl_universe.request_warmup()
-    pool = mbl_universe.universe()
-
-    board_candidates = [
-        b for b in (board_items or []) if _is_mainboard(str(b.get("symbol") or ""), str(b.get("name") or ""))
-    ]
     quotes = get_market_extra_snapshot(conn, "fund_flow", today)
-    if pool:
-        candidates = _pool_candidates(pool, quotes, today)
-        source = f"涨停池·近{MBL_UNIVERSE_DAYS}日首板"
-        pool_total = len(pool)
+    wash = mbl_wash_pool.wash_pool(conn) if MBL_WASH_POOL else None
+    if wash is not None:
+        candidates = _wash_candidates(wash, quotes)
+        source = "洗盘池·T-2洗盘企稳"
+        pool_total = len(wash)
     else:
-        candidates = board_candidates
-        source = "飙升榜（池未就绪·兜底）"
-        pool_total = len(board_candidates)
+        mbl_universe.request_warmup()
+        pool = mbl_universe.universe()
+        board_candidates = [
+            b for b in (board_items or []) if _is_mainboard(str(b.get("symbol") or ""), str(b.get("name") or ""))
+        ]
+        if pool:
+            candidates = _pool_candidates(pool, quotes, today)
+            source = f"涨停池·近{MBL_UNIVERSE_DAYS}日首板"
+            pool_total = len(pool)
+        else:
+            candidates = board_candidates
+            source = "飙升榜（池未就绪·兜底）"
+            pool_total = len(board_candidates)
 
     if not candidates:
         # 本轮没有可用样本：清空命中并归零计数（否则会沿用上一轮的 checked，

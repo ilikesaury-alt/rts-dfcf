@@ -53,6 +53,17 @@ MBL_UNIVERSE_DAYS = int(os.environ.get("RTS_MB_UNIVERSE_DAYS", "5"))
 MBL_UNIVERSE_MAX_LIANBAN = 1   # >1（连板）已启动，无「启动点」意义
 MBL_UNIVERSE_RETRY_SEC = 600   # 池取数失败后的重试间隔（别每轮重拉 5 次历史池）
 MBL_POOL_CHECK_MAX = 160       # 单轮最多核对的池内票数（按最近涨停日新→旧、封单额降序）
+
+# ── 候选源：洗盘池（2026-12-15，替代涨停池为首选）──
+# 为什么换：判据①（洗盘后企稳）的实证样本里，命中日（T-1 企稳日）当日涨幅中位 -1.06%、
+#   97% <5%、0% 涨停，涨停发生在**次日 T0** —— 它本就是「涨停前一日」的信号。
+#   而涨停池只收「已经涨停过」的票，判据①的目标票在涨停前从未涨停、进不了池 ⇒ 结构性排除，
+#   「待启动」档因此长期为 0。洗盘池直接从本地 `daily_kline` 筛 T-2/T-1 满足判据①的主板票，
+#   盘中只查这批票的实时快照（零新增网络请求）。
+# 数据源：本地库需先由 `scripts/mbl_backfill_pool.py --all` 盘后/启动补数（THS，全主板 ~3193 只）。
+MBL_WASH_POOL = os.environ.get("RTS_MB_WASH_POOL", "1") != "0"  # 洗盘池首选开关（0=退回涨停池）
+MBL_WASH_POOL_MAX = 160        # 洗盘池单轮最多核对的票数（与涨停池上限同量级）
+MBL_WASH_POOL_MAX_AGE = 1      # 只允许最近 N 个交易日内的洗盘信号（防陈旧信号）
 MBL_LOCAL_KLINE_FIRST = 1      # 本地 `daily_kline` 优先（离线补过就零网络）
 MBL_NET_KLINE_MAX = 20         # 本地缺 K 线时单轮允许联网补的只数（防 160 票打爆雪球）
 MBL_FORM_HIGH_DIST = -12.0  # 距 10 日收盘高点 ≤ 此值 ⇒ 「深度调整后启动」
@@ -107,6 +118,9 @@ __all__ = [
     "MBL_UNIVERSE_MAX_LIANBAN",
     "MBL_UNIVERSE_RETRY_SEC",
     "MBL_POOL_CHECK_MAX",
+    "MBL_WASH_POOL",
+    "MBL_WASH_POOL_MAX",
+    "MBL_WASH_POOL_MAX_AGE",
     "MBL_LOCAL_KLINE_FIRST",
     "MBL_NET_KLINE_MAX",
     "MBL_FORM_HIGH_DIST",
