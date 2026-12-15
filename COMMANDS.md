@@ -285,10 +285,10 @@ python scripts/loop_ai_digest.py --max-rounds 5 -- --source cs-pick
 
 | 命令 | 说明 |
 |---|---|
-| `python backfill_kline.py` | 收盘后回填推荐历史票的缺失 K 线，重算 `next_day_pct`（**每日收盘后必跑**：主循环只定稿今日 bar，不补历史缺口；漏跑会让掉榜票次日 K 线永久缺失、标签空洞） |
+| `python backfill_kline.py` | 收盘后回填推荐历史票的缺失 K 线，重算 `next_day_pct`（主循环盘后已自动跑 `--days 400`，见 `scanner/after_hours.py`；本命令用于手动补跑/修数。主循环只定稿今日 bar、不补历史缺口，漏跑会让掉榜票次日 K 线永久缺失、标签空洞） |
 | `python backfill_kline.py --dry-run --days 120` | 只统计缺失，不调 API 不写库 |
 | `python backfill_kline.py --days 400` | 修数/迁移用：回溯 400 天补老票缺口（2026-12-08 一次补 4482 根 K 线） |
-| `python scripts/mbl_backfill_pool.py` | 主板涨停池候选票（近 5 日首板 ~200 只）日线回填（THS），盘中「主板连扳启动点」读本地库零网络；建议每日收盘后或盘前跑 |
+| `python scripts/mbl_backfill_pool.py` | 主板涨停池候选票（近 5 日首板 ~200 只）日线回填（THS），盘中「主板连扳启动点」读本地库零网络；主循环盘后已自动跑 `--all`（全主板洗盘池所需），本命令用于手动补跑 |
 | `python backfill_market_index.py` | 回填 `market_index_log` 历史（默认 200 天） |
 | `python backfill_market_index.py --dry-run --overwrite-live` | 预演 / 覆盖被冻结的基准值 |
 | `python repair_kline.py --since 2026-10-01` | 修 `daily_kline` 里的非法 bar（默认 dry-run） |

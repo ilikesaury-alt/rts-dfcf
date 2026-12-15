@@ -31,7 +31,7 @@ if _ENV_FILE:
 else:
     load_dotenv()  # 从 .env 加载环境变量（飞书 webhook 等）
 
-from scanner import crosssection, mainboard_launch_watch
+from scanner import after_hours, crosssection, mainboard_launch_watch
 from scanner.announcement_prefetch import request_prefetch
 from scanner.backtest import backfill_outcomes
 from scanner.config import (
@@ -565,6 +565,9 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                     # 复权漂移指纹校验（M1.2，每交易日一次，fail-open）：qfq 除权重算
                     # 会静默改写历史价格，指纹漂移即告警（详见 kline_drift.py）。
                     _check_kline_fingerprint_once(conn)
+                    # 盘后例行维护（每交易日一次，后台线程 fail-open）：补 K 线缺口
+                    # 与主板日线（backfill_kline / mbl_backfill_pool），漏跑会静默损坏数据。
+                    after_hours.run_after_hours()
                     wait = seconds_until_next_session(now)
                     label = next_session_label(now)
                     print(f"\r  🌙 非交易时段 | {label} ({wait // 60}分后)  ", end="", flush=True)

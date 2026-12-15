@@ -105,7 +105,7 @@ python -m scanner.hot_watch --offline-demo   # 12 条内置样本逐条核对，
 
 ## 硬规则 / 易踩坑
 
-- **每日收盘后必跑 `python backfill_kline.py --days 400`**：主循环只定稿今日 bar、不补历史缺口；掉榜票次日 K 线永久缺失 → 标签空洞（2026-12-08 累积 564 行，根因是脚本从未自动跑 + 默认 45 天窗口 bug，已修为全量重算）。`diag_health.py` 看空洞率、`scripts/verify_label_integrity.py` 查前视。
+- **K 线缺口补数已自动化**：主循环盘后自动跑 `backfill_kline.py --days 400` 与 `mbl_backfill_pool.py --all`（`scanner/after_hours.py`，每交易日一次·fail-open·脚本幂等）；主循环只定稿今日 bar、不补历史缺口，漏跑会让掉榜票次日 K 线永久缺失 → 标签空洞（2026-12-08 累积 564 行）。`diag_health.py` 看空洞率、`scripts/verify_label_integrity.py` 查前视。
 - **公告缓存读侧必须 `notice_date <= signal_date`**（`scanner/announcement_cache.py`，m025）：缓存天然含未来公告，不过滤即前视；水位失败不推进、缺水位/过期须告警，别把「没取到」读成「没有公告」。
 - **WAL 库备份不能 `cp`**：必须 `sqlite3` Online Backup API（`src.backup(dst)`）或先
   `PRAGMA wal_checkpoint(TRUNCATE)`；**备份后必须校验行数**。
@@ -242,7 +242,7 @@ python -m scanner.hot_watch --offline-demo   # 12 条内置样本逐条核对，
 ## Architecture
 
 ```
-unified_scanner.py          # CLI entry point, main loop, DB init
+unified_scanner.py          # CLI entry point, main loop, DB init（盘后钩子见 scanner/after_hours.py）
 scanner/
   orchestrator.py           # scan_with_raw(): candidate pool → classify → score → ScanResult
   data_source.py            # adapter pattern: XueqiuAdapter / ThsAdapter / FallbackAdapter
