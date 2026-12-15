@@ -5,6 +5,7 @@ from scanner.holidays import _HOLIDAYS_FALLBACK, HOLIDAYS, HOLIDAYS_FILE, _load_
 from scanner.trading_session import (
     is_trading_day,
     is_trading_time,
+    latest_closed_trading_day,
     nth_trading_day_after,
     trading_minutes_elapsed,
 )
@@ -274,3 +275,29 @@ class TestNthTradingDayAfter:
         import scanner.backtest as backtest
 
         assert backtest.nth_trading_day_after is nth_trading_day_after
+
+
+class TestLatestClosedTradingDay:
+    def test_after_close_returns_today(self):
+        from scanner.config import BEIJING_TZ
+
+        now = datetime(2026, 12, 15, 15, 0, tzinfo=BEIJING_TZ)
+        assert latest_closed_trading_day(now) == date(2026, 12, 15)
+
+    def test_intraday_returns_previous_trading_day(self):
+        from scanner.config import BEIJING_TZ
+
+        now = datetime(2026, 12, 15, 10, 0, tzinfo=BEIJING_TZ)
+        assert latest_closed_trading_day(now) == date(2026, 12, 14)
+
+    def test_pre_open_monday_returns_friday(self):
+        from scanner.config import BEIJING_TZ
+
+        now = datetime(2026, 12, 14, 8, 0, tzinfo=BEIJING_TZ)
+        assert latest_closed_trading_day(now) == date(2026, 12, 11)
+
+    def test_weekend_returns_friday(self):
+        from scanner.config import BEIJING_TZ
+
+        now = datetime(2026, 12, 13, 16, 0, tzinfo=BEIJING_TZ)  # Sunday
+        assert latest_closed_trading_day(now) == date(2026, 12, 11)

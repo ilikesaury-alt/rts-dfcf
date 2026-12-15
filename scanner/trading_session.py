@@ -36,6 +36,23 @@ def is_trading_time(now: datetime | None = None) -> bool:
     return (MORNING_START <= t <= MORNING_END) or (AFTERNOON_START <= t <= AFTERNOON_END)
 
 
+def latest_closed_trading_day(now: datetime | None = None) -> date:
+    """最近一个**已收盘**交易日（补数截止日 / 观察层数据水位的单源）。
+
+    交易日且 now ≥ AFTERNOON_END ⇒ 当日；其余（盘前/盘中/周末/节假日）⇒ 向前找最近交易日。
+    """
+    now = now or now_beijing()
+    d = now.date()
+    if is_trading_day(d) and now.time() >= AFTERNOON_END:
+        return d
+    d -= timedelta(days=1)
+    guard = 0
+    while not is_trading_day(d) and guard < 365:
+        d -= timedelta(days=1)
+        guard += 1
+    return d
+
+
 def trading_minutes_elapsed(now: datetime | None = None) -> int:
     """当日已开盘交易分钟数（收盘后=240，开盘前/非交易日=0）。
 

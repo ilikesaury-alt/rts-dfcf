@@ -1,6 +1,7 @@
 """盘后例行维护调度（`scanner/after_hours.py`）。
 
-纪律：每交易日一次、fail-open、后台线程不阻塞主循环、触发窗口=交易日收盘后。
+纪律：收盘后 post 补当日 / 开盘前 pre 重试，两窗口按 `date:phase` 各一次；
+fail-open、后台线程不阻塞主循环。
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ def test_no_trigger_before_close(monkeypatch):
     monkeypatch.setattr(ah, "is_trading_time", lambda now=None: False)
     monkeypatch.setattr(ah, "_run_jobs", lambda today: None)
     ah.run_after_hours()
-    assert ah._state["date"] == ""
+    assert ah._state["key"] == ""
 
 
 def test_no_trigger_non_trading_day(monkeypatch):
@@ -43,7 +44,7 @@ def test_no_trigger_non_trading_day(monkeypatch):
     monkeypatch.setattr(ah, "is_trading_time", lambda now=None: False)
     monkeypatch.setattr(ah, "_run_jobs", lambda today: None)
     ah.run_after_hours()
-    assert ah._state["date"] == ""
+    assert ah._state["key"] == ""
 
 
 def test_trigger_after_close(monkeypatch):
@@ -53,7 +54,22 @@ def test_trigger_after_close(monkeypatch):
     started: list[str] = []
     monkeypatch.setattr(ah, "_run_jobs", lambda today: started.append(today))
     ah.run_after_hours()
-    assert ah._state["date"] == "2026-12-14"
+    assert ah._state["key"] == "2026-12-14:post"
+    for _ in range(100):
+        if started:
+            break
+        time.sleep(0.01)
+    assert started == ["2026-12-14"]
+
+
+def test_trigger_before_open_retries_previous_day(monkeypatch):
+    """开盘前窗口也触发一次（post 之外的第二窗口，用于重试昨日补数失败）。"""
+    monkeypatch.setattr(ah, "now_beijing", lambda: _now(hour=8))
+    monkeypatch.setattr(ah, "is_trading_time", lambda now=None: False)
+    started: list[str] = []
+    monkeypatch.setattr(ah, "_run_jobs", lambda today: started.append(today))
+    ah.run_after_hours()
+    assert ah._state["key"] == "2026-12-14:pre"
     for _ in range(100):
         if started:
             break

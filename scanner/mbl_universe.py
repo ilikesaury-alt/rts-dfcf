@@ -80,9 +80,9 @@ def _default_mainboard_filter() -> Callable[..., bool]:
 
     惰性导入：`mainboard_launch_watch` 顶层 import 本模块，反向 import 会成环。
     """
-    from scanner.mainboard_launch_watch import _is_mainboard
+    from scanner.mbl_rules import is_mainboard
 
-    return _is_mainboard
+    return is_mainboard
 
 
 def build_universe(

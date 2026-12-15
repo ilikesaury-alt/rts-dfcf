@@ -6,6 +6,7 @@
 ⚠ 口径说明：这是**收盘后**回看（快照 14:59，K 线含到 12/02），等价于
 「12/03 收盘时该买什么」的复盘，不是盘中实时口径。
 """
+
 from __future__ import annotations
 
 import sqlite3
@@ -23,10 +24,10 @@ from scanner.config import (  # noqa: E402
     now_beijing,
 )
 from scanner.db.queries import get_market_extra_snapshot  # noqa: E402
-from scanner.mainboard_launch_watch import (  # noqa: E402
+from scanner.mbl_rules import (  # noqa: E402
     MBL_FORM_LABELS,
     classify_form,
-    detect_start,
+    setup_evidence,
 )
 
 MAIN_PREFIXES = ("000", "001", "002", "003", "600", "601", "603", "605")
@@ -53,11 +54,17 @@ def main() -> None:
             print(f"  {sym} K线失败 {type(e).__name__}")
             continue
         bars = [
-            {"date": str(x.get("date") or ""), "open": x.get("open"),
-             "high": x.get("high"), "low": x.get("low"),
-             "close": x.get("close"), "percent": x.get("percent"),
-             "volume": x.get("volume")}
-            for x in raw if str(x.get("date") or "") < today
+            {
+                "date": str(x.get("date") or ""),
+                "open": x.get("open"),
+                "high": x.get("high"),
+                "low": x.get("low"),
+                "close": x.get("close"),
+                "percent": x.get("percent"),
+                "volume": x.get("volume"),
+            }
+            for x in raw
+            if str(x.get("date") or "") < today
         ]
         bars.sort(key=lambda x: x["date"])
         if len(bars) < 20:
@@ -67,17 +74,21 @@ def main() -> None:
         form, form_note = classify_form(bars)
         form_label = MBL_FORM_LABELS.get(form, form)
         forms_hist[form_label] += 1
-        ev = detect_start(bars, q, form)
+        ev = setup_evidence(bars)
         if ev:
             pct = q.get("percent")
-            rows.append({
-                "symbol": sym, "name": q.get("name") or sym, "percent": pct,
-                "form": form_label, "kind": ev.get("kind"),
-                "stage": "已启动" if (pct is not None and pct >= MBL_STARTED_MIN_PCT)
-                         else "待启动",
-                "main_net": q.get("main_net"),
-                "ev": ev,
-            })
+            rows.append(
+                {
+                    "symbol": sym,
+                    "name": q.get("name") or sym,
+                    "percent": pct,
+                    "form": form_label,
+                    "kind": ev.get("kind"),
+                    "stage": "已启动" if (pct is not None and pct >= MBL_STARTED_MIN_PCT) else "待启动",
+                    "main_net": q.get("main_net"),
+                    "ev": ev,
+                }
+            )
 
     print(f"K 线够长的 {n_ok} 只，命中 {len(rows)} 只\n")
 
@@ -93,15 +104,10 @@ def main() -> None:
         print(f"-- 待启动（结构成立·今日未拉升）{len(pending)} 只 --")
         for i, r in enumerate(pending, 1):
             ev = r["ev"]
-            if ev.get("kind") == "wash":
-                d = (f"洗盘 {ev['wash_date']} {ev['wash_pct']:+.2f}% → "
-                     f"{ev['settle_date']} {ev['settle_pct']:+.2f}%")
-            else:
-                d = f"反包 强日{ev['strong_date']}"
+            d = f"洗盘 {ev['wash_date']} {ev['wash_pct']:+.2f}% → {ev['settle_date']} {ev['settle_pct']:+.2f}%"
             mn = r["main_net"]
-            mns = f"{mn/1e8:+.2f}亿" if isinstance(mn, (int, float)) else "—"
-            print(f"  {i}. {r['symbol']} {r['name']} {r['percent']:+.2f}% | "
-                  f"[{r['form']}] {d} 主力{mns}")
+            mns = f"{mn / 1e8:+.2f}亿" if isinstance(mn, (int, float)) else "—"
+            print(f"  {i}. {r['symbol']} {r['name']} {r['percent']:+.2f}% | [{r['form']}] {d} 主力{mns}")
         print(f"-- 已启动（今日已拉升·确认）{len(started)} 只 --")
         for i, r in enumerate(started, 1):
             print(f"  {i}. {r['symbol']} {r['name']} {r['percent']:+.2f}% | [{r['form']}]")

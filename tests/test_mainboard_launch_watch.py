@@ -1,8 +1,9 @@
-"""主板连扳启动点观察区：只展示、不写库、不读次日标签。
+"""主板连扳启动点观察区（单一候选源 = 洗盘池）行为与展示/存档契约。
 
-口径依据 docs/research/mbl-launch-startup-2026-12.md（全市场 2920 样本实证）：
-  · 形态标签 7 类互斥，**纯展示不过滤**；
-  · 启动判据两条：①洗盘后企稳（T-2≤-7% 且 T-1>-8%）②常山北明式反包。
+口径依据 docs/research/mbl-launch-startup-2026-12.md 与 2026-12-15 三源对比：
+  · 候选 = 洗盘池 B/C（判据① T-2≤-7% 且 -8%<T-1≤+5%）；
+  · 阶段：当日涨幅 ≥5% ⇒ 已启动；否则待启动；
+  · 数据缺失（洗盘池 None）输出 stale 告警，不改用其他候选口径。
 """
 
 from __future__ import annotations
@@ -27,65 +28,33 @@ def db():
     conn.execute("CREATE TABLE appearances (symbol TEXT, name TEXT, date TEXT)")
     conn.execute("CREATE TABLE market_extra_cache (symbol TEXT, data_type TEXT, date TEXT, payload_json TEXT)")
     conn.execute("CREATE TABLE recommendations (symbol TEXT, date TEXT)")
-    conn.execute("CREATE TABLE daily_kline (symbol TEXT, date TEXT, close REAL)")
+    conn.execute(
+        "CREATE TABLE daily_kline (symbol TEXT, timestamp INTEGER, date TEXT, open REAL, close REAL, "
+        "high REAL, low REAL, volume REAL, percent REAL, finalized INTEGER, PRIMARY KEY(symbol, date))"
+    )
     run_migrations(conn, verbose=False)
     conn.commit()
     yield conn
     conn.close()
 
 
-class _Adapter:
-    def __init__(self, bars):
-        self.bars = bars
-
-    def fetch_kline(self, symbol, days=15):
-        return self.bars
-
-
-@pytest.fixture(autouse=True)
-def _reset(monkeypatch):
-    mb._state.clear()
-    mb._state.update(copy.deepcopy(_INITIAL))
-    mb._kline_cache.clear()
-    monkeypatch.setattr(mb, "is_trading_time", lambda now=None: True)
-    # 候选源换代（2026-12-14）：默认让池「未就绪」⇒ 走飙升榜兜底路径（原有用例口径不变），
-    # 并挡住后台预热线程（否则单测会真发 THS 请求）。池路径由专门用例显式指定。
-    monkeypatch.setattr(mb.mbl_universe, "request_warmup", lambda: None)
-    monkeypatch.setattr(mb.mbl_universe, "universe", lambda: None)
-    monkeypatch.setattr(
-        mb,
-        "now_beijing",
-        lambda: datetime(2026, 11, 26, 10, 0, 0, tzinfo=BEIJING_TZ),
-    )
-    yield
-    mb._kline_cache.clear()
+def _pool(**extra):
+    base = {
+        "SZ002187": {
+            "wash_date": "2026-11-24",
+            "wash_pct": -8.5,
+            "settle_date": "2026-11-25",
+            "settle_pct": -1.2,
+            "form": "C",
+            "form_note": "距10日高-15%",
+        }
+    }
+    base.update(extra)
+    return base
 
 
-def _bars():
-    # 强启动 11/18 12.43 → 11/25 假破位 12.62 守住 → 11/26 当日反包 13.88
-    return [
-        {"date": "2026-11-18", "open": 11.31, "high": 12.43, "low": 11.13, "close": 12.43, "percent": 10.0, "volume": 7.6e7},
-        {"date": "2026-11-19", "open": 12.98, "high": 13.5, "low": 12.59, "close": 13.03, "percent": 4.83, "volume": 1.7e8},
-        {"date": "2026-11-24", "open": 13.35, "high": 14.41, "low": 13.16, "close": 13.86, "percent": 3.82, "volume": 2.0e8},
-        {"date": "2026-11-25", "open": 13.38, "high": 13.38, "low": 12.57, "close": 12.62, "percent": -8.95, "volume": 1.36e8},
-    ]
-
-
-def _wash_bars():
-    """洗盘后企稳样本：T-2（11/24）跌 -8.5%，T-1（11/25）跌 -1.2%（未连续杀跌）。
-
-    注意 bar 的位置：today=11/26，故最后一根 bar 是 T-1，倒数第二根是 T-2。
-    """
-    return [
-        {"date": "2026-11-20", "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "percent": 0.5, "volume": 1e7},
-        {"date": "2026-11-21", "open": 10.0, "high": 10.3, "low": 9.5, "close": 9.55, "percent": -4.5, "volume": 2e7},
-        {"date": "2026-11-24", "open": 9.6, "high": 9.7, "low": 8.8, "close": 8.73, "percent": -8.5, "volume": 5e7},
-        {"date": "2026-11-25", "open": 8.8, "high": 9.3, "low": 8.7, "close": 8.63, "percent": -1.2, "volume": 3e7},
-    ]
-
-
-def _insert_flow(db, symbol="SZ000158", date="2026-11-26", **kw):
-    payload = {"price": 13.88, "percent": 9.98, "main_net": 537140580.0, "name": "常山北明"}
+def _insert_flow(db, symbol="SZ002187", date="2026-11-26", **kw):
+    payload = {"price": 9.30, "percent": 4.0, "main_net": 1.2e8, "name": "广博股份"}
     payload.update(kw)
     db.execute(
         "INSERT INTO market_extra_cache(symbol,data_type,date,payload_json) VALUES(?,?,?,?)",
@@ -94,365 +63,293 @@ def _insert_flow(db, symbol="SZ000158", date="2026-11-26", **kw):
     db.commit()
 
 
-def test_observe_emits_start_point_from_board_mainboard(db):
+@pytest.fixture(autouse=True)
+def _reset(monkeypatch):
+    mb._state.clear()
+    mb._state.update(copy.deepcopy(_INITIAL))
+    monkeypatch.setattr(mb, "is_trading_time", lambda now=None: True)
+    monkeypatch.setattr(
+        mb,
+        "now_beijing",
+        lambda: datetime(2026, 11, 26, 10, 0, 0, tzinfo=BEIJING_TZ),
+    )
+    monkeypatch.setattr(mb.mbl_wash_pool, "wash_pool", lambda conn: _pool())
+    monkeypatch.setattr(mb, "register_fund_flow_codes", lambda codes: None)
+    yield
+
+
+# ── 观察与展示 ───────────────────────────────────────────────────────────────
+
+
+def test_observe_renders_pending_with_wash_profile(db):
     _insert_flow(db)
-    adapter = _Adapter(_bars())
-    board = [{"symbol": "SZ000158", "name": "常山北明", "percent": 9.98, "current": 13.88, "rank_change": 35728}]
+    mb.observe(db, object(), None)
 
-    mb.observe(db, adapter, board)
-
-    assert mb._state["checked"] == 1
+    assert mb._state["source"] == "洗盘池"
+    assert mb._state["candidates"] == 1
     assert len(mb._state["rows"]) == 1
     row = mb._state["rows"][0]
-    assert row["symbol"] == "SZ000158"
-    assert "反包启动" in row["profile"]
-    assert "主力+5.37亿" in row["profile"]
+    assert row["symbol"] == "SZ002187"
+    assert row["stage"] == "待启动"
+    assert row["form"] == "C 深度调整"
+    assert "洗盘后企稳" in row["profile"]
+    assert "-8.50%" in row["profile"]
+    assert "主力+1.20亿" in row["profile"]
 
     block = mb.format_terminal_block()
-    assert "◆ 主板连扳启动点" in block
-    # 当日 +9.98% ⇒ 属「已启动」（今日已拉升·确认）
-    assert "— 已启动（今日已拉升·确认）" in block
-    assert "— 待启动" not in block
-    assert "SZ000158" in block
+    assert block.startswith("◆ 主板连扳启动点")
+    assert "样本 洗盘池" in block
+    assert "检查 1 只 | 命中 1 只" in block
+    assert "— 待启动（结构成立·今日未拉升）" in block
+    assert "— 已启动" not in block
+    assert "SZ002187" in block
 
     payload = mb.snapshot_payload()
     assert payload["enabled"] is True
-    assert payload["rows"][0]["symbol"] == "SZ000158"
-    assert payload["rows"][0]["stage"] == "已启动"
-    assert len(payload["started"]) == 1
-    assert payload["pending"] == []
-
-
-def test_wash_pattern_hits_when_t2_dropped_and_t1_not_collapsed(db):
-    """洗盘后企稳：T-2≤-7% 且 T-1>-8% ⇒ 命中，无需当日反包结构。"""
-    _insert_flow(db, symbol="SZ002187", price=9.30, percent=4.0, main_net=1.2e8)
-    board = [{"symbol": "SZ002187", "name": "广博股份", "percent": 4.0, "current": 9.30}]
-
-    mb.observe(db, _Adapter(_wash_bars()), board)
-
-    assert len(mb._state["rows"]) == 1
-    row = mb._state["rows"][0]
-    assert row["section"] == "洗盘后企稳"
-    assert "洗盘后企稳" in row["profile"]
-    assert "-8.50%" in row["profile"]
-    # 当日 +4.0% < 5% ⇒ 「待启动」（结构成立·今日未拉升）
-    assert row["stage"] == "待启动"
-    block = mb.format_terminal_block()
-    assert "— 待启动（结构成立·今日未拉升）" in block
-    assert "— 已启动" not in block
-
-
-def test_pending_row_is_shown_before_started(db):
-    """两阶段分列：当日涨幅 <5% ⇒ 待启动；≥5% ⇒ 已启动。"""
-    _insert_flow(db, symbol="SZ002187", price=9.30, percent=4.0, main_net=1.2e8)
-    board = [{"symbol": "SZ002187", "name": "广博股份", "percent": 4.0, "current": 9.30}]
-    mb.observe(db, _Adapter(_wash_bars()), board)
-
-    payload = mb.snapshot_payload()
+    assert payload["rows"][0]["symbol"] == "SZ002187"
+    assert payload["rows"][0]["stage"] == "待启动"
     assert len(payload["pending"]) == 1
-    assert payload["pending"][0]["symbol"] == "SZ002187"
     assert payload["started"] == []
 
 
-def test_wash_judgement_only_applies_to_configured_forms(db):
-    """判据①仅适用于 MBL_WASH_FORMS（B/C）—— 形态不对时不走洗盘分支。
+def test_started_stage_when_current_pct_reaches_threshold(db):
+    _insert_flow(db, percent=6.5, price=9.9)
+    mb.observe(db, object(), None)
 
-    实证依据：分形态命中晋级率 B 47.8% / C 41.5%，而 A 仅 30.2%、E 为 0%
-    （只留 B/C 后样本外 1.88x → 2.00x）。
-    """
-    from scanner.config import MBL_WASH_FORMS
-
-    assert "B" in MBL_WASH_FORMS and "C" in MBL_WASH_FORMS
-    assert "E" not in MBL_WASH_FORMS
-    # 洗盘结构本身成立
-    assert mb.detect_wash(_wash_bars()) is not None
-    # 但形态不在白名单 ⇒ 走不到 wash 分支
-    bars = _wash_bars()
-    assert mb.detect_start(bars, {"percent": 4.0, "price": 9.3, "main_net": 1e8}, "E") is None
-    # 白名单内 ⇒ 命中
-    assert mb.detect_start(bars, {"percent": 4.0, "price": 9.3, "main_net": 1e8}, "C") is not None
-
-
-def test_form_letter_and_label_are_consistent(db):
-    """classify_form 返回字母；展示用 form_label 拼完整标签。"""
-    letter, _note = mb.classify_form(_wash_bars())
-    assert letter == "C"
-    assert mb.form_label("C") == "C 深度调整"
-    assert mb.form_label("E") == "E 假破位反包"
-    # 未知字母回退原样（不抛）
-    assert mb.form_label("Z") == "Z"
-
-
-def test_consecutive_selloff_is_excluded(db):
-    """T-2 与 T-1 连续大跌 ⇒ 不算洗盘后企稳（大盘暴跌日普跌会误判）。
-
-    bar 位置：最后一根 = T-1，倒数第二根 = T-2。
-    """
-    bars = [
-        {"date": "2026-11-20", "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "percent": 0.5, "volume": 1e7},
-        {"date": "2026-11-21", "open": 10.0, "high": 10.3, "low": 9.1, "close": 9.15, "percent": -8.5, "volume": 5e7},
-        {"date": "2026-11-24", "open": 9.2, "high": 9.3, "low": 8.5, "close": 8.60, "percent": -6.0, "volume": 6e7},
-        {"date": "2026-11-25", "open": 8.6, "high": 8.8, "low": 8.4, "close": 8.70, "percent": 1.2, "volume": 3e7},
-    ]
-    _insert_flow(db, symbol="SZ002187", price=8.8, percent=4.0, main_net=1.2e8)
-    board = [{"symbol": "SZ002187", "name": "广博股份", "percent": 4.0, "current": 8.8}]
-
-    mb.observe(db, _Adapter(bars), board)
-
-    assert mb._state["rows"] == []
-
-
-def test_form_label_is_shown_even_without_hit(db):
-    """形态标签对所有检查过的票都算（纯展示），不命中也进 forms。"""
-    _insert_flow(db, symbol="SZ002187", price=9.30, percent=4.0, main_net=1.2e8)
-    board = [{"symbol": "SZ002187", "name": "广博股份", "percent": 4.0, "current": 9.30}]
-
-    # 平盘样本：低点 9.9 破前收 10.0 但收回 ⇒ 假破位反包（E 类），不命中判据
-    flat = [
-        {"date": f"2026-11-{d:02d}", "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.0,
-         "percent": 0.5, "volume": 1e6}
-        for d in (18, 19, 20, 21, 24, 25)
-    ]
-    mb.observe(db, _Adapter(flat), board)
-
-    assert mb._state["rows"] == []
-    assert len(mb._state["forms"]) == 1
-    assert mb._state["forms"][0]["form"].startswith("E")
+    row = mb._state["rows"][0]
+    assert row["stage"] == "已启动"
     block = mb.format_terminal_block()
-    assert "形态分布" in block
-
-def test_non_mainboard_and_st_are_excluded(db):
-    board = [
-        {"symbol": "SZ300001", "name": "创业板", "percent": 10.0},
-        {"symbol": "SZ000001", "name": "ST平安", "percent": 10.0},
-    ]
-    mb.observe(db, _Adapter(_bars()), board)
-    assert mb._state["rows"] == []
+    assert "— 已启动（今日已拉升·确认）" in block
+    assert "— 待启动" not in block
+    payload = mb.snapshot_payload()
+    assert len(payload["started"]) == 1 and payload["pending"] == []
 
 
-def test_zero_hit_still_leaves_a_trace(db):
-    """命中 0 时必须留一行痕迹：否则「没跑」与「跑了没命中」在终端无法区分。"""
-    flat = [
-        {"date": f"2026-11-{d:02d}", "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.0, "percent": 0.5, "volume": 1e6}
-        for d in (18, 19, 20, 21)
-    ]
-    board = [{"symbol": "SZ000158", "name": "常山北明", "percent": 1.0, "current": 10.1}]
-    mb.observe(db, _Adapter(flat), board)
+def test_block_is_parseable_by_ai_panel(db):
+    """终端块 → `ai_digest.panel.parse_mbl_text` 契约（标题/检查/命中/分段/口径行）。"""
+    from scanner.ai_digest.panel import parse_mbl_text
 
-    assert mb._state["checked"] == 1
-    assert mb._state["rows"] == []
+    _insert_flow(db)
+    mb.observe(db, object(), None)
+    block = mb.format_terminal_block()
+    text = f"## 快照 2026-11-26 10:00\n\n```text\n{block}\n```\n"
+    parsed = parse_mbl_text(text)
+    assert parsed is not None
+    assert parsed.date == "2026-11-26" and parsed.time == "10:00:00"
+    assert parsed.checked == 1 and parsed.hits == 1
+    assert parsed.rows[0]["symbol"] == "SZ002187"
+    assert parsed.rows[0]["阶段"] == "待启动"
+    assert parsed.note.startswith("待启动 = ")
+
+
+def test_empty_pool_prints_zero_trace(db):
+    """池合法为空 ⇒ 也要留痕（区分「跑了没符合票」与「这层没跑」）。"""
+    mb.mbl_wash_pool.wash_pool = lambda conn: {}
+    mb.observe(db, object(), None)
+    assert mb._state["candidates"] == 0 and mb._state["rows"] == []
     block = mb.format_terminal_block()
     assert block.startswith("◆ 主板连扳启动点")
-    assert "检查 1 只 |" in block
-    assert "命中 0 只" in block
-    # 不得出现段标题（空段会污染 `—` 段解析，且段标题后必须有行）。
-    assert "— 启动点" not in block
+    assert "样本 洗盘池 0 只" in block
+    assert "无符合洗盘后企稳" in block
+    assert "— 待启动" not in block
 
 
-def test_no_mainboard_candidates_prints_nothing(db):
-    """飙升榜没有主板票 ⇒ 检查数归零、整块不打印（避免空噪音）。"""
-    board = [{"symbol": "SZ300001", "name": "创业板", "percent": 10.0}]
-    mb.observe(db, _Adapter(_bars()), board)
-    assert mb._state["checked"] == 0
+def test_stale_pool_prints_explicit_warning(db):
+    """数据未就绪（None）⇒ 显式 stale 告警，不产出信号、不换候选源。"""
+    mb.mbl_wash_pool.wash_pool = lambda conn: None
+    mb.observe(db, object(), None)
+    assert mb._state["stale"] is True
+    assert mb._state["rows"] == []
+    block = mb.format_terminal_block()
+    assert "⚠ 洗盘池数据未就绪" in block
+    assert mb.snapshot_payload()["stale"] is True
+
+
+def test_no_pool_observation_prints_nothing(db):
+    """observe 还没跑过（time 为空）⇒ 整块不打印。"""
     assert mb.format_terminal_block() == ""
 
 
-# ── 输入校验 / 统计口径 / 数据缺口 ─────────────────────────────────────────────
+def test_disabled_prints_nothing_and_skips_observe(db, monkeypatch):
+    monkeypatch.setattr(mb, "MBL_ENABLED", False)
+    mb.observe(db, object(), None)
+    assert mb._state["rows"] == []
+    assert mb.format_terminal_block() == ""
+    assert mb.snapshot_payload() == {"enabled": False}
 
 
-class _SleepyAdapter:
-    """每只票睡 `delay` 秒的适配器（量并发，不量实现）。"""
-
-    def __init__(self, delay, bars):
-        self.delay = delay
-        self.bars = bars
-        self.calls = []
-
-    def fetch_kline(self, symbol, days=15):
-        import time
-
-        self.calls.append(symbol)
-        time.sleep(self.delay)
-        return self.bars
+def test_registers_pool_codes_for_fund_flow(db, monkeypatch):
+    """洗盘票多不在涨停/创业板全集内 ⇒ 必须注册进资金流取数域，否则无实时价。"""
+    registered: list[str] = []
+    monkeypatch.setattr(mb, "register_fund_flow_codes", lambda codes: registered.extend(codes))
+    mb.observe(db, object(), None)
+    assert registered == ["SZ002187"]
 
 
-class _BoomAdapter:
-    """只对指定票抛错的适配器（其余照常）。"""
+def test_pool_is_truncated_by_depth_with_explicit_count(db, monkeypatch):
+    """池超上限：按洗盘深度升序截断，块头报未核对数。"""
 
-    def __init__(self, boom, bars):
-        self.boom = set(boom)
-        self.bars = bars
-
-    def fetch_kline(self, symbol, days=15):
-        if symbol in self.boom:
-            raise OSError("kline down")
-        return self.bars
-
-
-def test_hk_five_digit_code_is_not_mainboard(db):
-    """榜单里混有港股（5 位码 `00100`）—— 不许被当成「001 深主板」。
-
-    实测 2026-12-11 飙升榜 32 条里有 `00100`/`03993`/`06651` 与 7 只 ETF；旧实现
-    取后 6 位做前缀判定，`00100` 命中「001」⇒ 白取一次 K 线，还计入 checked 与形态分布。
-    """
-    assert mb._is_mainboard("00100") is False
-    assert mb._is_mainboard("SZ000158") is True
-    assert mb._is_mainboard("SZ159509") is False  # ETF
-    assert mb._is_mainboard("SH513100") is False  # ETF
-
-    board = [
-        {"symbol": "00100", "name": "某港股", "percent": 9.9},
-        {"symbol": "SZ000158", "name": "常山北明", "percent": 1.0, "current": 10.0},
-    ]
-    mb.observe(db, _Adapter(_bars()), board)
-    assert mb._state["candidates"] == 1, "港股不得进候选"
+    monkeypatch.setattr(mb, "MBL_WASH_POOL_MAX", 2)
+    pool = {}
+    for i in range(4):
+        pool[f"SZ00000{i}"] = {
+            "wash_date": "2026-11-24",
+            "wash_pct": -7.0 - i,
+            "settle_date": "2026-11-25",
+            "settle_pct": -1.0,
+            "form": "B",
+            "form_note": "涨停后整理",
+        }
+        _insert_flow(db, symbol=f"SZ00000{i}")
+    mb.mbl_wash_pool.wash_pool = lambda conn: pool
+    mb.observe(db, object(), None)
+    assert mb._state["candidates"] == 2
+    assert mb._state["truncated"] == 2
+    assert sorted(r["symbol"] for r in mb._state["rows"]) == ["SZ000002", "SZ000003"]
+    block = mb.format_terminal_block()
+    assert "另有 2 只未核对" in block
 
 
-def test_delisting_name_is_excluded(db):
-    """退市整理期的票不该出现在「启动点」里。"""
-    assert mb._is_mainboard("SH600001", "退市海润") is False
-    assert mb._is_mainboard("SH600001", "*ST海润") is False
-    assert mb._is_mainboard("SH600001", "海润光伏") is True
+def test_main_net_gate_excludes_missing_and_below_threshold(db):
+    """主力净额 ≥ 3000 万才推出；缺快照（判不了）与不足门槛都不推出，但计数要留痕。"""
+    from scanner.config import MBL_MAIN_NET_MIN
+
+    pool = {}
+    for sym in ("SZ000001", "SZ000002", "SZ000003"):
+        pool[sym] = {
+            "wash_date": "2026-11-24",
+            "wash_pct": -8.0,
+            "settle_date": "2026-11-25",
+            "settle_pct": -1.0,
+            "form": "B",
+            "form_note": "涨停后整理",
+        }
+    _insert_flow(db, symbol="SZ000001", main_net=MBL_MAIN_NET_MIN)          # 刚好达标
+    _insert_flow(db, symbol="SZ000002", main_net=MBL_MAIN_NET_MIN - 1.0)    # 差一块钱
+    mb.mbl_wash_pool.wash_pool = lambda conn: pool
+    mb.observe(db, object(), None)
+
+    assert [r["symbol"] for r in mb._state["rows"]] == ["SZ000001"]
+    assert mb._state["flow_below"] == 1
+    assert mb._state["flow_missing"] == 1
+    assert _hits(db) and _hits(db)[0][0] == "SZ000001"
+
+    block = mb.format_terminal_block()
+    assert "命中 1 只" in block
+    assert "主力未达 3000 万 1 只" in block
+    assert "快照缺 1 只" in block
+    assert "SZ000002" not in block and "SZ000003" not in block
 
 
-def test_hit_count_is_not_capped_by_display_limit(db):
-    """命中数 > MBL_TOP_N 时，块头/形态分布必须是**真实**命中数。
+def test_nothing_passes_gate_still_prints_a_trace(db):
+    mb.observe(db, object(), None)  # 无任何快照 ⇒ 全部判不了
+    assert mb._state["rows"] == [] and mb._state["flow_missing"] == 1
+    block = mb.format_terminal_block()
+    assert "命中 0 只" in block
+    assert "无通过主力资金门槛的启动点" in block
+    assert "快照缺 1 只" in block
 
-    以前 `observe` 直接存 `rows[:MBL_TOP_N]`，块头再打 `len(rows)`
-    ⇒ 命中 6 只显示「命中 5 只」，形态分布也少算一只（统计口径被展示上限污染）。
-    """
+
+def test_hit_count_and_histogram_not_capped_by_display_limit(db):
     from scanner.config import MBL_TOP_N
 
-    syms = [f"SZ00000{i}" for i in range(1, MBL_TOP_N + 2)]  # TOP_N+1 只
-    board = []
-    for s in syms:
-        _insert_flow(db, symbol=s, price=9.3, percent=4.0, main_net=1.2e8)
-        board.append({"symbol": s, "name": f"票{s[-1]}", "percent": 4.0, "current": 9.3})
-    mb.observe(db, _Adapter(_wash_bars()), board)
+    pool = {}
+    for i in range(MBL_TOP_N + 1):
+        sym = f"SZ00001{i}"
+        _insert_flow(db, symbol=sym, percent=4.0)
+        pool[sym] = {
+            "wash_date": "2026-11-24",
+            "wash_pct": -8.0,
+            "settle_date": "2026-11-25",
+            "settle_pct": -1.0,
+            "form": "C",
+            "form_note": "距10日高-15%",
+        }
+    mb.mbl_wash_pool.wash_pool = lambda conn: pool
+    mb.observe(db, object(), None)
 
-    assert len(mb._state["rows"]) == MBL_TOP_N + 1, "状态必须存全量命中"
+    assert len(mb._state["rows"]) == MBL_TOP_N + 1, "状态存全量"
     block = mb.format_terminal_block()
     assert f"命中 {MBL_TOP_N + 1} 只" in block
     assert f"（展示前 {MBL_TOP_N}）" in block
-    assert block.count("SZ00000") == MBL_TOP_N, "终端只展示前 N 只"
-    assert f"C 深度调整×{MBL_TOP_N + 1}" in block, "形态分布要按全量算"
+    assert block.count("SZ00001") == MBL_TOP_N
+    assert f"C 深度调整×{MBL_TOP_N + 1}" in block
 
     payload = mb.snapshot_payload()
     assert payload["hits"] == MBL_TOP_N + 1
     assert len(payload["rows"]) == MBL_TOP_N
 
 
-def test_kline_fetch_failure_is_counted_not_called_checked(db):
-    """K 线取不到的票既不算「检查过」，也不能静默吞（否则「取不到」读成「没命中」）。"""
-    _insert_flow(db, symbol="SZ000158", price=9.9, percent=1.0, main_net=1e8)
-    board = [
-        {"symbol": "SZ000158", "name": "能取到", "percent": 1.0, "current": 10.0},
-        {"symbol": "SZ000002", "name": "取不到", "percent": 1.0, "current": 10.0},
-    ]
-    mb.observe(db, _BoomAdapter({"SZ000002"}, _wash_bars()), board)
-
-    assert mb._state["checked"] == 1
-    assert mb._state["missing"] == 1
-    block = mb.format_terminal_block()
-    assert "检查 1 只 |" in block
-    assert "K线缺 1 只" in block
-
-
-def test_all_kline_failures_still_print_a_warning(db):
-    """所有 K 线都取不到 ⇒ 必须留痕（否则与「本轮没跑」无法区分）。"""
-    board = [
-        {"symbol": "SZ000158", "name": "甲", "percent": 1.0, "current": 10.0},
-        {"symbol": "SZ000002", "name": "乙", "percent": 1.0, "current": 10.0},
-    ]
-    mb.observe(db, _BoomAdapter({"SZ000158", "SZ000002"}, _wash_bars()), board)
-
-    assert mb._state["checked"] == 0
-    block = mb.format_terminal_block()
-    assert "K线全部取不到" in block
-    assert "飙升榜（池未就绪·兜底） 2 只" in block
-
-
-def test_missing_fund_flow_is_reported_and_wash_still_works(db):
-    """无当日资金流 ⇒ 判据②不可能命中，必须写进块头；判据①（洗盘）不受影响。"""
-    board = [
-        {"symbol": "SZ000158", "name": "甲", "percent": 1.0, "current": 10.0},
-        {"symbol": "SZ000002", "name": "乙", "percent": 1.0, "current": 10.0},
-    ]
-    mb.observe(db, _Adapter(_wash_bars()), board)  # 没有任何 fund_flow 行
-
-    assert mb._state["flow_missing"] == 2
-    block = mb.format_terminal_block()
-    assert "资金流缺 2 只" in block
-    assert "判据②对它们未生效" in block
-    # 判据①不依赖资金流 ⇒ 两只都还能命中（但主力显示「—」）
-    assert len(mb._state["rows"]) == 2
-    assert "资金—" in block
-
-
-def test_kline_fetch_is_parallel(db):
-    """首轮多票 K 线必须并发：串行等于把网络往返相加（实测 16 只 × 0.15s 卡主循环）。"""
-    import time
-
-    board = [
-        {"symbol": f"SZ00000{i}", "name": f"票{i}", "percent": 1.0, "current": 10.0}
-        for i in (1, 2, 3, 4)
-    ]
-    adapter = _SleepyAdapter(0.2, _bars())
-    t0 = time.time()
-    mb.observe(db, adapter, board)
-    dt = time.time() - t0
-
-    assert len(adapter.calls) == 4
-    assert dt < 0.6, f"4 只 × 0.2s 串行要 0.8s，实测 {dt:.2f}s"
-
-
-def test_kline_is_cached_per_symbol_within_day(db):
-    """同一只票当日内只取一次（第二轮的并发/请求量都必须归零）。"""
-    board = [{"symbol": "SZ000158", "name": "甲", "percent": 1.0, "current": 10.0}]
-    adapter = _SleepyAdapter(0.0, _bars())
-    mb.observe(db, adapter, board)
-    mb.observe(db, adapter, board)
-    assert adapter.calls == ["SZ000158"]
+# ── 规则单源与说明 ────────────────────────────────────────────────────────────
 
 
 def test_note_is_derived_from_config():
-    """说明文字必须由 config 派生 —— 手抄阈值会在改配置后继续念旧口径。"""
     from scanner.config import (
-        MBL_CURRENT_MIN_PCT,
-        MBL_STRONG_MIN_PCT,
+        MBL_STARTED_MIN_PCT,
         MBL_TOP_N,
+        MBL_WASH_FORMS,
+        MBL_WASH_T1_MAX_PCT,
         MBL_WASH_T1_MIN_PCT,
         MBL_WASH_T2_MAX_PCT,
     )
 
     text = mb.note()
-    for v in (MBL_WASH_T2_MAX_PCT, MBL_WASH_T1_MIN_PCT, MBL_STRONG_MIN_PCT, MBL_CURRENT_MIN_PCT):
+    for v in (MBL_WASH_T2_MAX_PCT, MBL_WASH_T1_MIN_PCT, MBL_WASH_T1_MAX_PCT, MBL_STARTED_MIN_PCT):
         assert f"{v:g}" in text, f"阈值 {v} 未出现在说明里"
+    for form in MBL_WASH_FORMS:
+        assert form in text
+    assert "3000万" in text
     assert f"展示前 {MBL_TOP_N} 只" in text
+    assert text.startswith("待启动 = ")
+
+
+def test_single_source_rules_reexported():
+    """规则单源在 `mbl_rules`；观察区只 re-export，不存在第二份实现。"""
+    from scanner import mbl_rules as mr
+
+    assert mb._is_mainboard is mr.is_mainboard
+    assert mb.classify_form is mr.classify_form
+    assert mb.form_label is mr.form_label
+    assert mb.detect_wash is mr.wash_signal
+    assert mb.MBL_FORM_LABELS is mr.MBL_FORM_LABELS
 
 
 def test_zt_threshold_is_single_sourced(monkeypatch):
-    """「涨停」判定阈值只认 config.MBL_FORM_ZT_PCT（原先硬编码 9.8）。"""
+    from scanner import mbl_rules as mr
     from scanner.config import MBL_FORM_ZT_PCT
 
     hist = [
-        {"date": "2026-11-1", "open": 10, "high": 10.97, "low": 9.9, "close": 10.97, "percent": 9.9, "volume": 1e7},
-        {"date": "2026-11-2", "open": 10, "high": 11, "low": 10, "close": 10.5, "percent": -1.0, "volume": 1e7},
-        {"date": "2026-11-3", "open": 10, "high": 10.6, "low": 10, "close": 10.2, "percent": 9.7, "volume": 1e7},
+        {"date": "2026-11-01", "open": 10, "high": 10.97, "low": 9.9, "close": 10.97, "percent": 9.9, "volume": 1e7},
+        {"date": "2026-11-02", "open": 10, "high": 11, "low": 10, "close": 10.5, "percent": -1.0, "volume": 1e7},
+        {"date": "2026-11-03", "open": 10, "high": 10.6, "low": 10, "close": 10.2, "percent": 9.7, "volume": 1e7},
     ]
-    # 9.9 / 9.7 都不达 → 不是 A 类
-    assert mb.classify_form(hist)[0] != "A"
-    monkeypatch.setattr(mb, "MBL_FORM_ZT_PCT", 9.5)
-    assert mb.classify_form(hist)[0] == "A", "阈值调到 9.5 后两根都算涨停"
-    assert MBL_FORM_ZT_PCT == 9.8, "生产值仍是 9.8（实证报告 §八.1）"
+    assert mr.classify_form(hist)[0] != "A"
+    monkeypatch.setattr(mr, "MBL_FORM_ZT_PCT", 9.5)
+    assert mr.classify_form(hist)[0] == "A"
+    assert MBL_FORM_ZT_PCT == 9.8
 
 
-# ── 观察存档（m033：今日累计）──────────────────────────────────────────────
+def test_mainboard_filter_domain():
+    assert mb._is_mainboard("SZ000158") is True
+    assert mb._is_mainboard("SH600001", "海润光伏") is True
+    assert mb._is_mainboard("00100", "某港股") is False  # 港股 5 位码
+    assert mb._is_mainboard("SZ159509", "ETF") is False
+    assert mb._is_mainboard("SH513100", "ETF") is False
+    assert mb._is_mainboard("SH600001", "*ST海润") is False
+    assert mb._is_mainboard("SH600001", "退市海润") is False
+
+
+def test_form_label_unknown_falls_back():
+    assert mb.form_label("C") == "C 深度调整"
+    assert mb.form_label("Z") == "Z"
+
+
+# ── 观察存档（m033：今日累计）────────────────────────────────────────────────
 
 
 def _hits(db, date="2026-11-26"):
     return db.execute(
-        "SELECT symbol, round_time, first_stage, first_percent, form, profile, main_net,"
+        "SELECT symbol, name, round_time, first_stage, first_percent, form, profile, main_net,"
         " last_stage, last_percent, last_seen FROM mainboard_launch_hit"
         " WHERE date=? ORDER BY symbol",
         (date,),
@@ -460,56 +357,71 @@ def _hits(db, date="2026-11-26"):
 
 
 def test_hit_is_persisted_with_frozen_first_columns(db):
-    """首写冻结 + `last_*` 覆盖：AI 要能看出「进场时待启动 → 后来已启动」。
-
-    ⚠ 冻结列记录「当初以什么身份被推出」，拿它当实时价会得出过期判断。
-    """
-    _insert_flow(db, symbol="SZ002187", price=9.30, percent=4.0, main_net=1.2e8)
-    board = [{"symbol": "SZ002187", "name": "广博股份", "percent": 4.0, "current": 9.30}]
-    mb.observe(db, _Adapter(_wash_bars()), board)  # 10:00，+4% ⇒ 待启动
+    _insert_flow(db, percent=4.0)
+    mb.observe(db, object(), None)  # 10:00，+4% ⇒ 待启动
 
     rows = _hits(db)
     assert len(rows) == 1
-    sym, t0, stage0, pct0, form, profile, net0, last_stage, last_pct, _seen = rows[0]
-    assert sym == "SZ002187" and t0 == "10:00:00"
+    sym, name, t0, stage0, pct0, form, profile, net0, last_stage, last_pct, _seen = rows[0]
+    assert sym == "SZ002187" and name == "广博股份" and t0 == "10:00:00"
     assert stage0 == "待启动" and pct0 == 4.0
     assert form == "C" and "洗盘后企稳" in profile and net0 == 1.2e8
-    assert (last_stage, last_pct) == ("待启动", 4.0)
 
-    # 同一只票下一轮涨到 6.5% ⇒ 已启动；冻结列不得被改写
-    db.execute("UPDATE market_extra_cache SET payload_json=?",
-               (json.dumps({"price": 9.9, "percent": 6.5, "main_net": 1.5e8, "name": "广博股份"},
-                           ensure_ascii=False),))
+    # 下一轮涨到 6.5% ⇒ 已启动；首写冻结列不得改写
+    db.execute(
+        "UPDATE market_extra_cache SET payload_json=?",
+        (json.dumps({"price": 9.9, "percent": 6.5, "main_net": 1.5e8, "name": "广博股份"}, ensure_ascii=False),),
+    )
     db.commit()
-    mb.observe(db, _Adapter(_wash_bars()),
-               [{"symbol": "SZ002187", "name": "广博股份", "percent": 6.5, "current": 9.9}])
+    mb.observe(db, object(), None)
 
     rows = _hits(db)
-    assert len(rows) == 1, "一票一天一行（主键 date,symbol）"
-    sym, t0, stage0, pct0, _form, _profile, net0, last_stage, last_pct, seen = rows[0]
-    assert (stage0, pct0) == ("待启动", 4.0), "首写冻结：进场那一刻的事实不许被覆盖"
+    assert len(rows) == 1, "一票一天一行"
+    sym, name, t0, stage0, pct0, _form, _profile, net0, last_stage, last_pct, seen = rows[0]
+    assert (stage0, pct0) == ("待启动", 4.0)
     assert net0 == 1.2e8
-    assert (last_stage, last_pct) == ("已启动", 6.5), "last_* 覆盖：现状要能看出来"
+    assert (last_stage, last_pct) == ("已启动", 6.5)
     assert seen.startswith("2026-11-26 10:00:00")
 
 
-def test_persist_can_be_disabled(db):
-    _insert_flow(db, symbol="SZ002187", price=9.30, percent=4.0, main_net=1.2e8)
-    board = [{"symbol": "SZ002187", "name": "广博股份", "percent": 4.0, "current": 9.30}]
-    try:
-        mb.MBL_PERSIST = False
-        mb.observe(db, _Adapter(_wash_bars()), board)
-    finally:
-        mb.MBL_PERSIST = True
+def test_missing_first_round_fields_are_backfilled_once(db):
+    """首轮快照只有主力净额（过门槛）而缺名称/涨幅/价格 ⇒ 冻结列落 NULL；
+    下一轮到位补全一次（COALESCE），之后不再改写。"""
+    _insert_flow(db, name=None, price=None, percent=None, main_net=3.5e7)
+    mb.observe(db, object(), None)
+    _sym, name, _t0, _stage0, pct0, _form, _profile, net0, _ls, _lp, _seen = _hits(db)[0]
+    assert name is None and pct0 is None and net0 == 3.5e7
+
+    db.execute(
+        "UPDATE market_extra_cache SET payload_json=?",
+        (json.dumps({"price": 9.3, "percent": 4.0, "main_net": 3.5e7, "name": "广博股份"}, ensure_ascii=False),),
+    )
+    db.commit()
+    mb.observe(db, object(), None)
+    _sym, name, _t0, _stage0, pct0, _form, _profile, net0, _ls, _lp, _seen = _hits(db)[0]
+    assert name == "广博股份" and pct0 == 4.0 and net0 == 3.5e7
+
+    # 第三轮变化不得改写已补齐的冻结列
+    db.execute(
+        "UPDATE market_extra_cache SET payload_json=?",
+        (json.dumps({"price": 9.9, "percent": 6.5, "main_net": 4.0e7, "name": "广博股份"}, ensure_ascii=False),),
+    )
+    db.commit()
+    mb.observe(db, object(), None)
+    _s, _n, _t, _st, pct0, _f, _p, net0, last_stage, last_pct, _s2 = _hits(db)[0]
+    assert pct0 == 4.0 and net0 == 3.5e7
+    assert (last_stage, last_pct) == ("已启动", 6.5)
+
+
+def test_persist_can_be_disabled(db, monkeypatch):
+    _insert_flow(db)
+    monkeypatch.setattr(mb, "MBL_PERSIST", False)
+    mb.observe(db, object(), None)
     assert _hits(db) == []
-    # 展示不受影响（开关只管存档）
     assert len(mb._state["rows"]) == 1
 
 
 def test_persist_failure_does_not_break_display(db):
-    """写库失败只告警：观察层绝不影响主循环（本轮照常出结果）。"""
-    import sqlite3 as _sqlite3
-
     class _BadWrite:
         def __init__(self, real):
             self._real = real
@@ -518,41 +430,36 @@ def test_persist_failure_does_not_break_display(db):
             return self._real.execute(*a, **k)
 
         def executemany(self, *a, **k):
-            raise _sqlite3.OperationalError("disk I/O error")
+            raise sqlite3.OperationalError("disk I/O error")
 
         def commit(self):
             return self._real.commit()
 
-    _insert_flow(db, symbol="SZ002187", price=9.30, percent=4.0, main_net=1.2e8)
-    board = [{"symbol": "SZ002187", "name": "广博股份", "percent": 4.0, "current": 9.30}]
-    mb.observe(_BadWrite(db), _Adapter(_wash_bars()), board)
+    _insert_flow(db)
+    mb.observe(_BadWrite(db), object(), None)
     assert len(mb._state["rows"]) == 1
     assert "主板连扳启动点" in mb.format_terminal_block()
 
 
 def test_load_hits_returns_labels_and_old_days_are_pruned(db):
-    """读侧把形态字母还原成标签（单源），并演示按天淘汰。"""
-    _insert_flow(db, symbol="SZ002187", price=9.30, percent=4.0, main_net=1.2e8)
-    board = [{"symbol": "SZ002187", "name": "广博股份", "percent": 4.0, "current": 9.30}]
-    mb.observe(db, _Adapter(_wash_bars()), board)
+    _insert_flow(db)
+    mb.observe(db, object(), None)
 
     hits = mb.load_hits(db, "2026-11-26")
     assert len(hits) == 1
     assert hits[0]["form"] == "C 深度调整", "DB 存字母，读侧用 MBL_FORM_LABELS 单源还原"
     assert hits[0]["last_stage"] == "待启动"
 
-    # 预置一条超保留期的老日期；下次落库应把超出 MBL_KEEP_DAYS 的天整日淘汰
     from scanner.config import MBL_KEEP_DAYS
 
     for i in range(MBL_KEEP_DAYS + 5):
         day = f"2025-{1 + i // 28:02d}-{1 + i % 28:02d}"
         db.execute(
-            "INSERT OR IGNORE INTO mainboard_launch_hit(date, symbol, round_time)"
-            " VALUES(?, '.', '09:30:00')",
+            "INSERT OR IGNORE INTO mainboard_launch_hit(date, symbol, round_time) VALUES(?, '.', '09:30:00')",
             (day,),
         )
     db.commit()
-    mb.observe(db, _Adapter(_wash_bars()), board)
+    mb.observe(db, object(), None)
     days = [r[0] for r in db.execute("SELECT DISTINCT date FROM mainboard_launch_hit").fetchall()]
     assert len(days) <= MBL_KEEP_DAYS
     assert "2025-01-01" not in days

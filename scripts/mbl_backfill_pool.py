@@ -1,17 +1,20 @@
-"""为主板候选票回填日线（THS 通道，离线旁路）。
+"""为主板票回填日线（THS 通道，离线旁路）。
 
-为什么要这个脚本：`mainboard_launch_watch` 的判据要 T-2/T-1 涨幅 + MA20/10 日高点，
-而本地 `daily_kline` 长期只覆盖推荐票（创业板为主，主板 ~265 只）。洗盘池要能
-在涨停前命中，需要全主板约 3193 只的日线 ⇒ **先离线把日线补进来**，盘中
-`mbl_wash_pool` / `_load_bars` 读本地库、零网络。
+为什么要这个脚本：洗盘池（唯一候选源）从本地 `daily_kline` 全主板筛 T-2/T-1
+洗盘企稳票，需要全主板约 3193 只的日线 ⇒ **先离线把日线补进来**，盘中零网络。
 
-用法（建议每日收盘后或盘前跑一次）：
-    python scripts/mbl_backfill_pool.py --all              # 全主板（洗盘池首选，并发 ~9 分钟）
-    python scripts/mbl_backfill_pool.py                    # 近 5 日首板池 + 兜底（老口径）
+截止日与幂等（2026-12-15 修）：写入/去重一律以「已收盘最新交易日」
+`latest_closed_trading_day()` 为准 —— 收盘后运行直接写入当日 bar（次日盘前
+洗盘池即拿到 T-1），盘前/盘中运行截止到上一交易日；`latest >= cutoff` 的票
+跳过，不再每天全量重拉 3193 只。
+
+用法：
+    python scripts/mbl_backfill_pool.py --all              # 全主板（洗盘池需要；主循环盘后自动跑）
+    python scripts/mbl_backfill_pool.py                    # 近 5 日首板池（研究/兜底用，非生产候选）
     python scripts/mbl_backfill_pool.py --all --workers 12 # 调并发
     python scripts/mbl_backfill_pool.py --all --dry-run    # 只统计，不调 API 不写库
 
-只补 `MBL_KLINE_DAYS + 10` 根（约 40 个交易日），够判据用；不清洗/不重算 outcomes
+只补 `MBL_KLINE_DAYS + 10` 根（约 40 个交易日）；不清洗/不重算 outcomes
 （本层是观察层，不产生标签）。
 """
 
@@ -26,10 +29,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
 
-from scanner.config import DB_PATH, MBL_KLINE_DAYS, now_beijing  # noqa: E402
+from scanner.config import DB_PATH, MBL_KLINE_DAYS  # noqa: E402
 from scanner.mbl_universe import build_universe  # noqa: E402
 from scanner.ths_api import _call, fetch_kline_bars  # noqa: E402
+from scanner.trading_session import latest_closed_trading_day  # noqa: E402
 
 _MAIN_PREFIXES = ("600", "601", "603", "605", "000", "001", "002", "003")
 
@@ -77,7 +84,7 @@ def main() -> int:
             return 1
         syms = sorted(pool)
 
-    today = now_beijing().date().isoformat()
+    cutoff = latest_closed_trading_day().isoformat()
     lookback = MBL_KLINE_DAYS + 10
     conn = sqlite3.connect(DB_PATH)
     written = fetched = failures = 0
@@ -85,10 +92,10 @@ def main() -> int:
         todo = []
         for sym in syms:
             latest = _existing_latest(conn, sym)
-            if latest and latest >= today:
-                continue  # 今日已是最新
+            if latest and latest >= cutoff:
+                continue  # 已到已收盘最新交易日
             todo.append(sym)
-        print(f"[mbl-backfill] 待回填 {len(todo)} 只（每只 {lookback} 根，今天 {today}）")
+        print(f"[mbl-backfill] 待回填 {len(todo)} 只（每只 {lookback} 根，截止 {cutoff}）")
         if args.dry_run or not todo:
             print("[mbl-backfill] dry-run 或无缺口，退出")
             return 0
@@ -115,7 +122,7 @@ def main() -> int:
                         print(f"  [{done}/{len(todo)}] {sym}: {err or 'THS 返回空'}")
                     continue
                 fetched += 1
-                rows = [b for b in bars if str(b.get("date") or "") < today]
+                rows = [b for b in bars if str(b.get("date") or "") and str(b.get("date") or "") <= cutoff]
                 if rows:
                     save_kline_to_db(conn, sym, rows)  # type: ignore[arg-type]
                     written += len(rows)
@@ -123,7 +130,13 @@ def main() -> int:
                     conn.commit()
                     print(f"  [{done}/{len(todo)}] 已写入 {written} 根")
         conn.commit()
-        print(f"[mbl-backfill] 请求 {fetched} 只 / 写入 {written} 根 / 失败 {failures} 只")
+        latest_after = conn.execute(
+            "SELECT MAX(date) FROM daily_kline WHERE substr(symbol,3,3) IN ('000','001','002','003','600','601','603','605')"
+        ).fetchone()[0]
+        print(
+            f"[mbl-backfill] 请求 {fetched} 只 / 写入 {written} 根 / 失败 {failures} 只"
+            f" / 截止 {cutoff} / 库内主板最新 {latest_after or '—'}"
+        )
     finally:
         conn.close()
     return 0

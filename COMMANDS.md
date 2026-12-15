@@ -288,7 +288,7 @@ python scripts/loop_ai_digest.py --max-rounds 5 -- --source cs-pick
 | `python backfill_kline.py` | 收盘后回填推荐历史票的缺失 K 线，重算 `next_day_pct`（主循环盘后已自动跑 `--days 400`，见 `scanner/after_hours.py`；本命令用于手动补跑/修数。主循环只定稿今日 bar、不补历史缺口，漏跑会让掉榜票次日 K 线永久缺失、标签空洞） |
 | `python backfill_kline.py --dry-run --days 120` | 只统计缺失，不调 API 不写库 |
 | `python backfill_kline.py --days 400` | 修数/迁移用：回溯 400 天补老票缺口（2026-12-08 一次补 4482 根 K 线） |
-| `python scripts/mbl_backfill_pool.py` | 主板涨停池候选票（近 5 日首板 ~200 只）日线回填（THS），盘中「主板连扳启动点」读本地库零网络；主循环盘后已自动跑 `--all`（全主板洗盘池所需），本命令用于手动补跑 |
+| `python scripts/mbl_backfill_pool.py` | 主板日线回填（THS）：`--all` 全主板（洗盘池唯一候选源所需），截止日=`latest_closed_trading_day()`（盘后含当日、盘前/盘中截止上一交易日），`latest>=cutoff` 跳过；默认仅近 5 日首板池（研究用）。主循环盘后已自动跑 `--all` |
 | `python backfill_market_index.py` | 回填 `market_index_log` 历史（默认 200 天） |
 | `python backfill_market_index.py --dry-run --overwrite-live` | 预演 / 覆盖被冻结的基准值 |
 | `python repair_kline.py --since 2026-10-01` | 修 `daily_kline` 里的非法 bar（默认 dry-run） |
@@ -413,7 +413,7 @@ n=30 起才标 drift；本脚本只提供复核证据，改先验仍需按 AGENT
 | `RTS_HOT_WATCH=0` | 整体关掉沪深飙升独立区 |
 | `RTS_CROSSSECTION=0` | 关掉创业板全集横截面观察层（`≡` 段 + `crosssection_signal` 写库）；`RTS_CROSSSECTION_TTL_SEC` 调快照节流（默认 55s，东财 IP 限频时调大） |
 | `RTS_CS_PICK=0` | 关掉「今日优选」池（`≡` 段的 `· 今日优选` 段；只影响展示，不影响其它组与落库） |
-| `RTS_MB_LAUNCH=0` | 关掉「主板连扳启动点」观察区（`◆ 主板连扳启动点`：仅飙升榜主板票；分**两阶段**——**待启动**（洗盘后企稳 T-2≤-7% 且 T-1>-8%，不看当日涨幅，拉升前就能命中；**仅适用于 B/C 形态**）与**已启动**（反包启动，当日已拉升·仅确认）；**形态标签 A~G 共 7 类**；不进飞书、**只写自己的 hit 存档**（m033，AI 用）；**命中 0 也会打一行「检查 N 只 / 命中 0 只」**，`检查 0 只` 时不打印）。⚠ 判据只在「洗盘后反包」生态下有效，衡量的是**晋级概率**（命中样本约 61% 次日不晋级）；**盘中口径未验证** |
+| `RTS_MB_LAUNCH=0` | 关掉「主板连扳启动点」观察区（`◆ 主板连扳启动点`：唯一候选源=**洗盘池**，本地主板日线筛 T-2≤-7% ∧ -8%<T-1≤+5% ∧ 形态 B/C，盘前可得、盘中零网络；分**两阶段**——**待启动**（不看当日涨幅）与**已启动**（当日涨幅≥5%）；**只推出主力净额≥3000 万**（f62，缺快照不推出）；数据未到 T-1 输出 stale 告警，不换候选源；**形态标签 A~G 共 7 类**；不进飞书、**只写自己的 hit 存档**（m033，AI 用）；池合法为空也打一行「样本 洗盘池 0 只」）。⚠ 判据只在「洗盘后反包」生态下有效，衡量的是**晋级概率**（约 61% 次日不晋级）；盘中口径未验证 |
 
 | `RTS_MB_PERSIST=0` | 关掉主板块的**观察存档**（`mainboard_launch_hit`，m033）。关掉后 `ai_digest --source mbl` 会报「存档不可读/今日累计为空」（该命令的**唯一**数据源），终端 `◆` 块不受影响 || `RTS_LOCAL_PANEL` / `RTS_LOCAL_PANEL_PORT` | 本地 Web 面板开关 / 端口（缺省 8899） |
 | `RTS_WEB_CONSOLE_PORT` | 网页版启动台端口（缺省 8901；脏值回退） |
