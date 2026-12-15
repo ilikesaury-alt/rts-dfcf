@@ -170,6 +170,12 @@ ls -lt logs/ai_digest/ | head
 ls logs/ai_digest/2026-11-17/                                      # 按发起日分目录
 python scripts/ai_decision_ledger.py                              # AI 三组逐日对账（只统计·不给结论）
 python scripts/ai_decision_ledger.py --days 30 --csv               # 近 30 天 + 逐票 CSV
+
+# ⑦ 循环执行（旁路脚本，不挂扫描主循环）
+python scripts/loop_ai_digest.py                       # 每 300s 一轮，默认 --source cs-terminal，无限轮
+python scripts/loop_ai_digest.py -- --source mbl --brief
+python scripts/loop_ai_digest.py --interval 600 -- --mode analyze --source print
+python scripts/loop_ai_digest.py --max-rounds 5 -- --source cs-pick
 ```
 
 **三条先记住**：
@@ -181,6 +187,13 @@ python scripts/ai_decision_ledger.py --days 30 --csv               # 近 30 天 
    `v1 池选 + 沪深飙升三段`（不含 `≡` 区）。上限 50 只，票多用 `--limit N`。
 3. 每次成功都自动归档到 `logs/ai_digest/YYYY-MM-DD/`；`--demo` / `--materials` /
    无凭据 / 上游失败不归档。
+
+**循环执行**（`scripts/loop_ai_digest.py`）：旁路循环，不挂扫描主循环。`--` 之后的参数原样转发给
+`ai_digest`；未写 `--` 分隔符时脚本才补 `--source cs-terminal`，写了 `--` 则只执行其后列出的参数。
+`--interval` 设两轮间隔秒数（默认 300），`--max-rounds` 设轮数上限（默认 0，无限）。
+每轮非 0 退出只记日志、不中断；退出码沿用 `ai_digest`（1 未配置凭据 / 2 上游失败 /
+3 触红线 / 4 读库失败 / 5 幻觉巡检发现编造数字）。每轮 exit 码与耗时写入
+`logs/loop_ai_digest.log`，`Ctrl+C` 优雅退出。
 
 默认 research 会让模型**自己查真实数据**：K线 / 实时报价 / 资金流 / 分时 / 多日资金流趋势 /
 概念板块 / 板块热力图 / 市场概览 / 飙升榜 / 公告 / 龙虎榜 / 系统出现史，最后给
