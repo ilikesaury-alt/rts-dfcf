@@ -179,21 +179,18 @@ def _resolve_offboard(args: argparse.Namespace, conn: Any) -> dict[str, Any]:
     }
 
 
-#: 主板块送进提示词的列（与 `_prepare_research_inputs` 的行字段逐项同序）。
-#: 「首进」与「最新」分两列：本层口径是**今日累计**，单看任一列都会读错
-#: （首进涨幅低但已拉到 9% ≠ 现在才 +1%）。
-_MBL_COLS: tuple[str, ...] = ("来源", "进入", "形态", "阶段", "首进涨幅", "最新涨幅", "主力净额", "画像")
+#: 主板块送进提示词的列（与终端行逐项同序：代码 名称 价格 涨幅 | [形态] 画像 · 来源）。
+_MBL_COLS: tuple[str, ...] = ("价格", "涨幅", "阶段", "形态", "画像", "来源")
 
 
 def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
-    """`--source mbl`：主板连扳启动点**今日累计**（读 `mainboard_launch_hit`，m033）。
+    """`--source mbl`：主板连扳启动点**最近一轮**（读 `mainboard_launch_hit`，m033）。
 
-    ⚠ 为什么不是面板：`save_panel_round()` 每轮**整份覆盖**，面板只有最近一轮 ——
-    「今日进入过」的票收盘后不可得。故本源读存档表（`observe()` 每轮落库）。
-    ⚠ 冻结语义：`画像`/`主力`/`首进涨幅` 是**进入那一刻**的事实（首写冻结），
-    `最新涨幅`/`阶段` 是最近一轮 —— 提示词里必须写明，否则模型会把冻结值当现价。
+    与终端同一批票、同一组字段：`observe()` 每轮把展示行写入存档并刷新 `last_seen`，
+    按最大 `last_seen` 过滤即重建终端最近一轮；字段取价格/涨幅/阶段/形态/画像/来源。
+    ⚠ 不取「今日累计」：`first_*` 冻结列是进入那一刻的值，与终端当前展示不同。
     """
-    from scanner.mainboard_launch_watch import _fmt_money_bare, load_hits
+    from scanner.mainboard_launch_watch import load_hits
     from scanner.mainboard_launch_watch import note as mbl_note
 
     day = args.date or now_beijing().date().isoformat()
@@ -204,8 +201,11 @@ def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
             "主板启动点存档不可读（mainboard_launch_hit）—— 先跑一轮扫描器应用 m033，"
             "或检查库是否被锁；想看终端最近一轮可加 `--source panel`。"
         )
+    # `last_seen` 每轮覆盖为当轮时刻；掉出展示的票停留在上一轮 ⇒ 过滤即终端最近一轮。
+    last_seen = max((str(h.get("last_seen") or "") for h in hits), default="")
+    hits = [h for h in hits if str(h.get("last_seen") or "") == last_seen]
     if not hits:
-        # 当天确实没有进入过启动点的票：**不是错误**（main 侧 exit 0 + 说明）。
+        # 存档有历史行但今日无最近一轮：**不是错误**（main 侧 exit 0 + 说明）。
         from scanner.ai_digest.panel import PanelSnapshot
 
         return {
@@ -218,39 +218,37 @@ def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
         }
     rows: list[dict[str, Any]] = []
     for h in hits:
-        first_pct = h.get("first_percent")
-        last_pct = h.get("last_percent")
-        upgraded = str(h.get("last_stage") or "") and h.get("last_stage") != h.get("first_stage")
         rows.append(
             {
                 "symbol": h["symbol"],
                 "name": h["name"],
-                "来源": h.get("source") or "洗盘池",
-                "进入": h.get("round_time") or "—",
+                "价格": _fmt_price(h.get("last_price")),
+                "涨幅": _fmt_pct(h.get("last_percent")),
+                "阶段": str(h.get("last_stage") or "—"),
                 "形态": f"[{h.get('form') or '?'}]",
-                "阶段": (
-                    f"{h.get('first_stage')}→{h.get('last_stage')}" if upgraded else str(h.get("first_stage") or "—")
-                ),
-                "首进涨幅": _fmt_pct(first_pct),
-                "最新涨幅": _fmt_pct(last_pct),
-                "主力净额": _fmt_money_bare(h.get("main_net")),
-                "画像": h.get("profile") or "",
+                "画像": _terminal_profile(h),
+                "来源": str(h.get("source") or "洗盘池"),
             }
         )
-    rows.sort(key=lambda r: (str(r["进入"]), str(r["symbol"])))
+    stage_order = {"待启动": 0, "已启动": 1}
+    rows.sort(
+        key=lambda r: (
+            stage_order.get(str(r["阶段"]), 2),
+            str(r["symbol"]),
+        )
+    )
     limit = getattr(args, "limit", None)
     if limit and limit > 0:
         rows = rows[:limit]
 
     from scanner.ai_digest.panel import PanelRegion, PanelSnapshot
 
-    last_seen = max((str(h.get("last_seen") or "") for h in hits), default="")
     snap = PanelSnapshot(
         date=day,
         time=last_seen.split(" ")[-1] if last_seen else "",
         regions=(
             PanelRegion(
-                title=f"主板连扳启动点 · 今日累计（{len(hits)} 只）",
+                title=f"主板连扳启动点 · 最近一轮（{len(hits)} 只）",
                 columns=_MBL_COLS,
                 rows=tuple(rows),
                 note=mbl_note(),
@@ -270,6 +268,26 @@ def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
 def _fmt_pct(v: Any) -> str:
     """涨幅 → `+4.98%` / `—`（缺值不写 0.00%，避免把「没记到」读成「平盘」）。"""
     return f"{float(v):+.2f}%" if isinstance(v, (int, float)) else "—"
+
+
+def _fmt_price(v: Any) -> str:
+    """价格 → `9.30` / `—`（与终端行同格式）。"""
+    return f"{float(v):.2f}" if isinstance(v, (int, float)) else "—"
+
+
+def _terminal_profile(h: Any) -> str:
+    """画像 = 存档里的洗盘证据 + 最近一轮主力净额。
+
+    `profile` 列首写冻结，`last_main_net` 每轮覆盖；终端 `_row_from` 用后者重算，
+    素材直接读前者会与屏幕上的主力金额不一致。
+    """
+    from scanner.mainboard_launch_watch import _fmt_money
+
+    profile = str(h.get("profile") or "")
+    head, sep, _tail = profile.rpartition("企稳·")
+    if not sep:
+        return profile
+    return f"{head}{sep}{_fmt_money(h.get('last_main_net'))}"
 
 
 def _resolve_rows(args: argparse.Namespace) -> dict[str, Any]:
@@ -333,7 +351,7 @@ def _resolve_rows(args: argparse.Namespace) -> dict[str, Any]:
 #: 必须与 `agent.build_research_prompt` 的 `_cs_origins` 白名单逐字一致，否则会被
 #: 静默改写成「终端面板最近一次打印的原文」—— cs-terminal 曾踩过（2026-12-08）。
 _RESEARCH_ORIGIN = {
-    "mbl": "主板连扳启动点 · 今日累计（存档）",
+    "mbl": "主板连扳启动点 · 最近一轮（存档）",
     "cs-terminal": "横截面终端持续组投影",
     "cs-pick": "横截面今日优选回放",
     "panel": "终端面板原文",
@@ -354,10 +372,10 @@ def _research_origin(source: str) -> str:
 #: 非默认池子的口径追加句（只有 `build_research_prompt` 一处拼装 ⇒ 巡检基准同源）。
 _EXTRA_HEAD: dict[str, tuple[str, ...]] = {
     "mbl": (
-        "本批候选是**主板连扳启动点**（000/001/002/003/600/601/603/605）的**今日累计**："
-        "凡是盘中进入过启动结构的票都在列，不是最近一轮、也不是涨幅榜。",
-        "「进入」= 首次命中的时刻；「阶段」可能写 `待启动→已启动`（进场后走到了拉升）。",
-        "「画像」「主力净额」「首进涨幅」是**进入那一刻的冻结值**，要看当下请自己调工具查实时。",
+        "本批候选是**主板连扳启动点**（000/001/002/003/600/601/603/605）的**最近一轮**："
+        "与终端屏幕同一轮、同一批票、同一组字段（价格/涨幅/阶段/形态/画像/来源）。",
+        "「阶段」取最近一轮；终端按「待启动/已启动」分组展示，这里按同一顺序排列。",
+        "价格与涨幅是最近一轮的盘中快照；画像含洗盘证据与主力净额。",
         "工具里的「市场概览」指数是创业板指 —— 本批候选是主板，只能当参考环境。",
     ),
 }

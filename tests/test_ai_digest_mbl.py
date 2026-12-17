@@ -1,8 +1,8 @@
-"""`--source mbl`：主板连扳启动点**今日累计** → AI 调研输入（2026-12-12）。
+"""`--source mbl`：主板连扳启动点**最近一轮** → AI 调研输入（2026-12-17 口径变更）。
 
 三件事：
-① 数据源是**存档表**（m033），不是面板 —— 面板每轮整份覆盖，只有最近一轮；
-② 冻结语义要传达到模型（`画像`/`主力`/`首进涨幅` = 进入那一刻的事实）；
+① 数据源是**存档表**（m033），按 `last_seen` 取最后一轮，字段与终端相同；
+② 提示词如实写明「最近一轮 · 读存档」，不把历史冻结值当当下展示；
 ③ 空候选**不调模型**（没有输入就没有分析），且如实说明可能原因。
 """
 
@@ -108,7 +108,7 @@ class TestResolve:
         finally:
             conn.close()
 
-    def test_rows_carry_frozen_and_latest_values(self) -> None:
+    def test_rows_match_terminal_columns(self) -> None:
         conn = _db()
         _insert(conn)
         try:
@@ -117,17 +117,38 @@ class TestResolve:
             conn.close()
         row = info["rows"][0]
         assert info["source"] == "mbl"
-        # 首进与最新分开两列：本层是今日累计，单看任一列都会读错
-        assert row["首进涨幅"] == "+4.98%"
-        assert row["最新涨幅"] == "+9.98%"
-        assert row["阶段"] == "待启动→已启动", "升级轨迹要能看出来"
+        # 与终端行同字段：价格 / 涨幅 / 阶段 / 形态 / 画像 / 来源
+        assert row["价格"] == "14.90"
+        assert row["涨幅"] == "+9.98%"
+        assert row["阶段"] == "已启动"
         assert row["形态"] == "[C 深度调整]"
-        assert row["主力净额"] == "+5.37亿", "列名已说「主力净额」，值不带前缀"
-        assert row["进入"] == "10:00:00"
+        assert row["来源"] == "洗盘池"
         assert "洗盘后企稳" in row["画像"]
+        assert row["画像"].endswith("主力+6.10亿"), "主力金额取最近一轮，不用首写冻结值"
         reg = info["panel"].regions[0]
-        assert "今日累计" in reg.title
+        assert "最近一轮" in reg.title
         assert "洗盘后企稳" in reg.note, "区内口径原文要随行（不是重写的摘要）"
+
+    def test_only_latest_round_is_returned(self) -> None:
+        """存档整日累加；按 `last_seen` 取最后一轮，掉出展示的票不进素材。"""
+        conn = _db()
+        _insert(conn, symbol="SH600410")
+        conn.execute(
+            "UPDATE mainboard_launch_hit SET last_seen='2026-12-11 13:49:33' WHERE symbol='SH600410'"
+        )
+        conn.execute(
+            "INSERT INTO mainboard_launch_hit(date,symbol,name,round_time,first_stage,first_percent,"
+            "last_stage,last_percent,last_seen)"
+            " VALUES('2026-12-11','SZ000158','常山北明','10:00:00','待启动',4.98,"
+            "'待启动',0.5,'2026-12-11 13:48:33')"
+        )
+        conn.commit()
+        try:
+            info = sources._resolve_mbl(conn, _args())
+        finally:
+            conn.close()
+        assert [r["symbol"] for r in info["rows"]] == ["SH600410"]
+        assert info["time"] == "13:49:33"
 
     def test_limit_truncates(self) -> None:
         conn = _db()
@@ -148,23 +169,23 @@ class TestPrompt:
         _panel, _rows, _feats, prompt = sources._prepare_research_inputs(conn, info, _args(**kw))
         return prompt
 
-    def test_prompt_states_universe_and_frozen_semantics(self, monkeypatch) -> None:
+    def test_prompt_states_universe_and_terminal_scope(self, monkeypatch) -> None:
         conn = _db()
         _insert(conn)
         try:
             prompt = self._prompt(monkeypatch, conn)
         finally:
             conn.close()
-        # 主板池子 + 今日累计 + 冻结值三条都必须在**模型实际收到的提示词**里
-        for token in ("主板连扳启动点", "今日累计", "冻结值", "创业板指", "待启动→已启动"):
+        # 主板池子 + 最近一轮 + 与终端同字段，三条都必须在**模型实际收到的提示词**里
+        for token in ("主板连扳启动点", "最近一轮", "创业板指", "已启动"):
             assert token in prompt, token
-        # 存档 ≠ 面板原文：措辞必须如实（否则模型按「实时面板」理解冻结值）
-        for token in ("存档", "不是面板最近一轮", "本区口径（存档"):
+        # 存档 ≠ 面板原文：措辞必须如实
+        for token in ("存档", "本区口径（存档"):
             assert token in prompt, token
         assert "终端面板最近一次打印的原文" not in prompt
         assert "主力主力" not in prompt, "列名与值的前缀不得重复"
-        # 行内容按列渲染（进入/形态/阶段/首进涨幅/最新涨幅/主力/画像）
-        for token in ("SH600410", "华胜天成", "[C 深度调整]", "+4.98%", "+9.98%", "洗盘后企稳"):
+        # 行内容按终端列渲染（价格/涨幅/阶段/形态/画像/来源）
+        for token in ("SH600410", "华胜天成", "[C 深度调整]", "14.90", "+9.98%", "洗盘后企稳"):
             assert token in prompt, token
 
     def test_default_sources_do_not_get_mbl_head(self) -> None:
