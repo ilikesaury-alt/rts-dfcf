@@ -1,9 +1,10 @@
 # scanner/config_mainboard_launch.py — 主板连扳「启动点」观察区配置
 #
-# 唯一候选源（2026-12-15 定稿）：**洗盘池**（`scanner/mbl_wash_pool.py`）。
-# 由本地 `daily_kline` 全主板筛「T-2 大跌洗盘 + T-1 企稳未拉升 + 形态 B/C」的票，
-# 盘前可得、盘中零网络、与判据①同一口径。飙升榜（结构滞后）与涨停池（晋级无边缘、
-# 通过判据后样本 ~7 只/天）已退出生产候选路径，见 docs/research/mbl-launch-startup-2026-12.md。
+# 候选：四源并列（2026-12-16 用户决策）—— 洗盘池 / 飙升榜 / 涨停池 / 横截面，
+# 各过同一套判据（mbl_rules.setup_evidence）后合并去重、互不排名、行尾标来源。
+# 洗盘池（`mbl_wash_pool`）：本地 `daily_kline` 全主板筛「T-2 大跌 + T-1 企稳未拉升
+# + 形态 B/C」，盘前可得、盘中零网络；其余三源（飙升榜当轮传入 / THS 首板池预热 /
+# 本地 `crosssection_signal`）未就绪各自 stale 留痕，不换口径。见 docs/research/mbl-launch-startup-2026-12.md。
 # 纯展示观察层：不进信号/推荐/飞书，不读 next_day_pct。
 #
 # ── 口径演进（2026-12，实证依据 docs/research/mbl-launch-startup-2026-12.md）──
@@ -14,6 +15,8 @@
 # 全样本提升 1.89x，B/C 收窄后 2.10x、样本外 2.00x，bootstrap CI [1.65, 2.37]。
 # 2026-12-15 本地 40 样本日复核：洗盘池 B/C 44 只/天，当日涨停率 8.42%（全主板基准 2.08%），
 # 涨停后次日晋级率 40.94%（基准 24.42%）。
+# 2026-12-15 曾收敛为洗盘池单源（飙升榜结构滞后、涨停池晋级≈基准）；2026-12-16
+# 用户决策恢复四源并列（扩大召回，互不排名），洗盘池仍为唯一本地零网络源。
 #
 # ⚠ 已知限制：判据依赖「洗盘后反包」市场生态（剔除 11 月后提升度 0.87x）；
 #   衡量的是晋级概率（命中样本约 61% 次日不晋级）；盘中执行口径未验证。
@@ -75,8 +78,7 @@ MBL_STARTED_MIN_PCT = 5.0
 MBL_STAGE_PENDING = "待启动"
 MBL_STAGE_STARTED = "已启动"
 
-# ── 涨停池候选源（`mbl_universe.py`，已退出生产观察区，仅供 `mbl_backfill_pool.py`
-#    非 `--all` 模式与离线研究使用）──
+# ── 涨停池候选源（`mbl_universe.py`，四源之一；后台预热 THS 近 N 日首板池）──
 MBL_UNIVERSE_DAYS = int(os.environ.get("RTS_MB_UNIVERSE_DAYS", "5"))
 MBL_UNIVERSE_MAX_LIANBAN = 1  # >1（连板）已启动，无「启动点」意义
 MBL_UNIVERSE_RETRY_SEC = 600  # 池取数失败后的重试间隔

@@ -26,7 +26,8 @@ from scanner.config import (
     MBL_WASH_T2_MAX_PCT,
 )
 
-_MAINBOARD_PREFIXES = ("000", "001", "002", "003", "600", "601", "603", "605")
+#: 主板代码前缀（`mbl_wash_pool` 的 SQL 预筛、回填脚本共用，勿另抄一份）。
+MAINBOARD_PREFIXES: tuple[str, ...] = ("000", "001", "002", "003", "600", "601", "603", "605")
 
 #: 形态字母 → 展示标签（单源；字母与实证报告 §三 一致）。
 MBL_FORM_LABELS: dict[str, str] = {
@@ -52,7 +53,7 @@ def is_mainboard(symbol: str, name: str = "") -> bool:
     code = str(symbol or "")[-6:]
     if len(code) != 6 or not code.isdigit():
         return False
-    if not code.startswith(_MAINBOARD_PREFIXES):
+    if not code.startswith(MAINBOARD_PREFIXES):
         return False
     up = str(name or "").upper()
     return "ST" not in up and "退" not in str(name or "")
@@ -158,6 +159,7 @@ def stage_of(percent: float | None) -> str:
 
 
 __all__ = [
+    "MAINBOARD_PREFIXES",
     "MBL_FORM_LABELS",
     "bar_pct",
     "classify_form",

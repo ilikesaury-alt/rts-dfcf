@@ -228,20 +228,13 @@ function RegionList({ snapshot, activeKey, collapsed, onToggle }: RegionListProp
         <RegionCard
           anchorId={NAV_ITEMS[4].key}
           title={TITLES.mb.full}
-          // 与终端块同口径：`checked` 不含 K 线取不到的票；命中总数看 `hits`（展示集是前 N 只）。
-          sub={
-            `检查 ${mainboard_launch.checked ?? 0} 只主板榜票` +
-            ((mainboard_launch.missing ?? 0) > 0 ? `（K线缺 ${mainboard_launch.missing} 只）` : "") +
-            ((mainboard_launch.flow_missing ?? 0) > 0
-              ? `（资金流缺 ${mainboard_launch.flow_missing} 只）`
-              : "") +
-            ` · ${mainboard_launch.time ?? ""}`
-          }
-          mouth={mainboard_launch.note ?? ""}
+          // 副标题/口径/形态分布均由 Python 单源拼好（终端首行同源），前端不重拼。
+          sub={mainboard_launch.summary ?? ""}
+          mouth={[mainboard_launch.note, mainboard_launch.form_histogram].filter(Boolean).join(" · ")}
           tag="观察段"
-          specs={colsOf(snapshot, "crosssection")}
+          specs={colsOf(snapshot, "mbl")}
           rows={[]}
-          profile="crosssection"
+          profile="mbl"
           marks={marks}
           count={mainboard_launch.hits ?? mainboard_launch.rows?.length ?? 0}
           foldWhenEmpty
@@ -249,12 +242,17 @@ function RegionList({ snapshot, activeKey, collapsed, onToggle }: RegionListProp
             {
               title: "— 待启动（结构成立·今日未拉升）",
               rows: mainboard_launch.pending ?? [],
-              profile: "crosssection",
+              profile: "mbl",
             },
             {
               title: "— 已启动（今日已拉升·确认）",
               rows: mainboard_launch.started ?? [],
-              profile: "crosssection",
+              profile: "mbl",
+            },
+            {
+              title: "— 行情未就绪（批量报价未覆盖，不判阶段）",
+              rows: mainboard_launch.unready ?? [],
+              profile: "mbl",
             },
           ]}
           active={activeKey === NAV_ITEMS[4].key}

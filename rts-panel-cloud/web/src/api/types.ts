@@ -92,23 +92,35 @@ export type CrossSection = {
 export type MainboardLaunch = {
   enabled: boolean;
   time?: string;
+  /** 洗盘池样本总数（未截断；`checked` 是本轮核对只数）。 */
+  pool_total?: number;
+  /** 本轮核对只数（洗盘池候选，截断后）。 */
   checked?: number;
+  /** 去重后命中总数（展示集 `rows` 是前 `MBL_TOP_N` 只）。 */
+  hits?: number;
+  /** 各源命中之和（含跨源重复）。 */
+  source_hits?: number;
+  stale?: boolean;
+  /** 块头摘要（与终端首行同源；前端原样渲染，不重拼）。 */
+  summary?: string;
   note?: string;
   /** 形态分布（A~G 共 7 类，纯展示不过滤）。 */
   form_histogram?: string;
-  /** 本轮主板榜票数（`checked + missing`）。 */
-  candidates?: number;
-  /** 截断前的命中总数 —— `rows`/`pending`/`started` 是**展示集**（前 `MBL_TOP_N` 只）。 */
-  hits?: number;
-  /** K 线取不到/不足的只数（既不算 checked，也不等于「没命中」）。 */
-  missing?: number;
-  /** 无当日资金流的只数（判据②对它们未生效）。 */
-  flow_missing?: number;
-  /** 待启动：结构成立·今日未拉升（洗盘后企稳，不看当日涨幅）。 */
+  /** 待启动：结构成立·今日未拉升。 */
   pending?: Row[];
-  /** 已启动：今日已拉升·确认（反包启动）。 */
+  /** 已启动：今日已拉升·确认。 */
   started?: Row[];
+  /** 行情未就绪（批量报价未覆盖，不判阶段）。 */
+  unready?: Row[];
+  /** 展示集（去重排序后前 N 只，与终端同顺序）。 */
   rows?: Row[];
+  /** 分源统计与展示集归属（`rows` 只含该源贡献的展示行）。 */
+  sources?: Record<
+    string,
+    { candidates: number; hits: number; shown: number; stale: boolean; note?: string; rows: Row[] }
+  >;
+  /** 相邻 f62 快照增量为资金异动告警的记录（只展示，不剔除候选）。 */
+  flow_surge?: Record<string, unknown>[];
 };
 
 export type Regions = {

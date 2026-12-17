@@ -188,8 +188,9 @@ _MBL_FLOW_COLS: tuple[str, ...] = ("增量", "时间", "累计")
 def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
     """`--source mbl`：主板连扳启动点**最近一轮**（读 `mainboard_launch_hit`，m033）。
 
-    与终端同一批票、同一组字段：`observe()` 每轮把展示行写入存档并刷新 `last_seen`，
-    按最大 `last_seen` 过滤即重建终端最近一轮；字段取价格/涨幅/阶段/形态/画像/来源。
+    与终端同一批票、同一顺序：`observe()` 每轮把**展示集**（终端屏幕上那几只）
+    写入存档并刷新 `last_seen`，按最大 `last_seen` 过滤即重建终端最近一轮；
+    排序键与终端展示键一致：阶段 → 异动增量↓ → 主力净额↓ → 代码↑。
     ⚠ 不取「今日累计」：`first_*` 冻结列是进入那一刻的值，与终端当前展示不同。
     """
     from scanner.mainboard_launch_watch import _fmt_heat, _fmt_money_bare, heat_profile, load_hits
@@ -232,15 +233,22 @@ def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
                 "画像": _terminal_profile(h),
                 "来源": str(h.get("source") or "洗盘池"),
                 "人气": _fmt_heat(heat.get(str(h.get("symbol") or ""), {})),
+                "_flow_surge": h.get("flow_surge"),
+                "_main_net": h.get("last_main_net"),
             }
         )
     stage_order = {"待启动": 0, "已启动": 1}
     rows.sort(
         key=lambda r: (
             stage_order.get(str(r["阶段"]), 2),
+            -float(r.get("_flow_surge") or 0.0),
+            -float(r.get("_main_net") or 0.0),
             str(r["symbol"]),
         )
     )
+    for r in rows:
+        r.pop("_flow_surge", None)
+        r.pop("_main_net", None)
     limit = getattr(args, "limit", None)
     if limit and limit > 0:
         rows = rows[:limit]

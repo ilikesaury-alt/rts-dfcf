@@ -1,9 +1,11 @@
-"""主板连扳启动点观察区（单一候选源 = 洗盘池）行为与展示/存档契约。
+"""主板连扳启动点观察区（四源并列：洗盘池/飙升榜/涨停池/横截面）行为与展示/存档契约。
 
-口径依据 docs/research/mbl-launch-startup-2026-12.md 与 2026-12-15 三源对比：
-  · 候选 = 洗盘池 B/C（判据① T-2≤-7% 且 -8%<T-1≤+5%）；
-  · 阶段：当日涨幅 ≥5% ⇒ 已启动；否则待启动；
-  · 数据缺失（洗盘池 None）输出 stale 告警，不改用其他候选口径。
+口径依据 docs/research/mbl-launch-startup-2026-12.md 与 2026-12-16 四源决策：
+  · 四源各过同一套判据（T-2≤-7% 且 -8%<T-1≤+5% 且 形态 B/C 且 主板非 ST）；
+  · 跨源去重保留 `SOURCE_ORDER` 首源；展示排序：异动增量 → 主力净额 → 代码；
+  · 阶段：当日涨幅 ≥5% ⇒ 已启动；否则待启动；行情缺失 ⇒ 单列「行情未就绪」；
+  · 数据缺失（来源 None/表不可读）该源 stale 留痕，不改用其他候选口径；
+  · 存档只写展示集（终端屏幕上那几只）⇒ AI 读 `last_seen` 最大一批即终端最近一轮。
 """
 
 from __future__ import annotations
@@ -103,7 +105,7 @@ def test_observe_renders_pending_with_wash_profile(db):
     block = mb.format_terminal_block()
     assert block.startswith("◆ 主板连扳启动点")
     assert "样本 洗盘池" in block
-    assert "检查 1 只 | 命中 1 只" in block
+    assert "核对 1 只 · 命中 1 只" in block
     assert "— 待启动（结构成立·今日未拉升）" in block
     assert "— 已启动" not in block
     assert "SZ002187" in block
@@ -676,3 +678,106 @@ def test_flow_surge_detected_on_adjacent_snapshot(db):
         "SELECT flow_surge, flow_surge_at FROM mainboard_launch_hit WHERE symbol='SZ002187'"
     ).fetchone()
     assert (surge, at) == (4.0e7, "10:00:00")
+
+
+# ── 跨出口一致性（终端 / 面板 / 存档·AI）────────────────────────────────────
+
+
+def _pool_rows(symbols: list[str]) -> dict[str, dict]:
+    return {
+        sym: {
+            "wash_date": "2026-11-24",
+            "wash_pct": -8.0,
+            "settle_date": "2026-11-25",
+            "settle_pct": -1.0,
+            "form": "B",
+            "form_note": "涨停后整理",
+        }
+        for sym in symbols
+    }
+
+
+def test_money_formatter_zero_has_no_minus_sign():
+    assert mb._fmt_money_bare(0.0) == "+0万"
+    assert mb._fmt_money_bare(1.5e8) == "+1.50亿"
+    assert mb._fmt_money_bare(-5.0e7) == "-5000万"
+    assert mb._fmt_money_bare(None) == "—"
+
+
+def test_dedupe_prefers_source_order_regardless_of_input_order():
+    """同一 symbol 撞源时保留 `SOURCE_ORDER` 里最靠前源，与源/排序键无关。"""
+    wash = {"symbol": "SZ000001", "source": "洗盘池", "main_net": 1.0, "profile": "洗"}
+    board = {"symbol": "SZ000001", "source": "飙升榜", "main_net": 1.0, "profile": "榜"}
+    assert [r["source"] for r in mb._dedupe_rows([board, wash])] == ["洗盘池"]
+    assert [r["source"] for r in mb._dedupe_rows([wash, board])] == ["洗盘池"]
+
+
+def test_payload_sources_partition_the_display_set(db):
+    from scanner.config import MBL_TOP_N
+
+    syms = [f"SZ00001{i}" for i in range(MBL_TOP_N + 2)]
+    mb.mbl_wash_pool.wash_pool = lambda conn: _pool_rows(syms)
+    for i, sym in enumerate(syms):
+        _insert_flow(db, symbol=sym, main_net=(len(syms) - i) * 1.0e7)
+    mb.observe(db, object(), None)
+
+    payload = mb.snapshot_payload()
+    shown_total = sum(s["shown"] for s in payload["sources"].values())
+    assert shown_total == len(payload["rows"]) == MBL_TOP_N
+    for name, s in payload["sources"].items():
+        assert len(s["rows"]) == s["shown"]
+        assert all(r["source"] == name for r in s["rows"])
+    assert payload["summary"] == mb._summary_text()
+    assert mb.format_terminal_block().splitlines()[0].endswith(payload["summary"])
+    assert "missing" not in payload and "flow_missing" not in payload
+
+
+def test_signal_row_exposes_panel_column_keys(db):
+    """面板行键与 `COLS_MBL` / 前端 `MBL_CELLS` 一一对应（少一个就静默空白格）。"""
+    _insert_flow(db)
+    mb.observe(db, object(), None)
+    row = mb.snapshot_payload()["rows"][0]
+    for key in ("symbol", "name", "price", "percent", "stage", "form", "profile", "source", "heat"):
+        assert key in row, key
+    assert len(mb.COLS_MBL) == 10
+
+
+def test_archive_stores_display_set_only_and_dropped_rows_freeze(db, monkeypatch):
+    """存档每轮只写展示集：掉出前 N 的票保留行但 `last_seen` 不再前移 ⇒
+    `last_seen` 最大一批即终端最近一轮（AI 读侧契约）。"""
+    from types import SimpleNamespace
+
+    from scanner.ai_digest import sources
+    from scanner.config import MBL_TOP_N
+
+    clock = [datetime(2026, 11, 26, 10, 0, 0, tzinfo=BEIJING_TZ)]
+    monkeypatch.setattr(mb, "now_beijing", lambda: clock[0])
+
+    syms = [f"SZ00001{i}" for i in range(MBL_TOP_N + 2)]
+    mb.mbl_wash_pool.wash_pool = lambda conn: _pool_rows(syms)
+    for i, sym in enumerate(syms):
+        _insert_flow(db, symbol=sym, main_net=1.0e8 + (len(syms) - i) * 1.0e6)
+    mb.observe(db, object(), None)
+
+    stored = db.execute("SELECT COUNT(*) FROM mainboard_launch_hit WHERE date='2026-11-26'").fetchone()[0]
+    assert stored == MBL_TOP_N
+    first_shown = [r["symbol"] for r in mb._display_rows()]
+
+    # 第二轮：末尾两只净额微升进入前 N（增量 < 3000万，不触发异动告警）
+    clock[0] = datetime(2026, 11, 26, 10, 1, 0, tzinfo=BEIJING_TZ)
+    _insert_flow(db, symbol=syms[-1], main_net=1.09e8)
+    _insert_flow(db, symbol=syms[-2], main_net=1.085e8)
+    mb.observe(db, object(), None)
+    second_shown = [r["symbol"] for r in mb._display_rows()]
+    assert second_shown != first_shown
+    dropped = [s for s in first_shown if s not in second_shown]
+    assert dropped
+
+    all_rows = db.execute("SELECT symbol, last_seen FROM mainboard_launch_hit WHERE date='2026-11-26'").fetchall()
+    assert len(all_rows) == MBL_TOP_N + 2, "累计行保留"
+    seen = dict(all_rows)
+    assert all(seen[s] == "2026-11-26 10:00:00" for s in dropped), "掉出展示的票 last_seen 不前移"
+
+    info = sources._resolve_mbl(db, SimpleNamespace(date="2026-11-26", limit=None))
+    assert [r["symbol"] for r in info["rows"]] == second_shown, "AI 素材 = 终端展示集且同顺序"
+    assert info["time"] == "10:01:00"

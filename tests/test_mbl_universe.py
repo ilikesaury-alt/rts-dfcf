@@ -1,7 +1,7 @@
-"""涨停池候选源（`scanner/mbl_universe.py`）—— 已退出生产观察区，仅研究/补数辅助。
+"""涨停池候选源（`scanner/mbl_universe.py`）—— 观察区四源之一（另三源：洗盘池/飙升榜/横截面）。
 
-生产候选口径 2026-12-15 定稿为洗盘池（`mbl_wash_pool`）；涨停池保留供
-`scripts/mbl_backfill_pool.py` 非 `--all` 模式与离线研究使用。
+口径：近 N 交易日主板首板（`lianban <= MBL_UNIVERSE_MAX_LIANBAN`）；预热未就绪
+返回 None（观察层该源 stale 留痕，不换口径），空池（非交易日）返回 {}。
 """
 
 from __future__ import annotations

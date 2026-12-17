@@ -86,20 +86,31 @@ export type CrossSection = {
 export type MainboardLaunch = {
   enabled: boolean;
   time?: string;
+  /** 洗盘池样本总数（未截断）。 */
+  pool_total?: number;
+  /** 本轮核对只数（洗盘池候选，截断后）。 */
   checked?: number;
-  /** 本轮主板榜票数（checked + missing）。 */
-  candidates?: number;
-  /** 截断前命中总数（rows/pending/started 是展示集）。 */
+  /** 去重后命中总数（展示集 `rows` 是前 `MBL_TOP_N` 只）。 */
   hits?: number;
-  /** K 线取不到/不足的只数。 */
-  missing?: number;
-  /** 无当日资金流的只数（判据②对它们未生效）。 */
-  flow_missing?: number;
+  /** 各源命中之和（含跨源重复）。 */
+  source_hits?: number;
+  stale?: boolean;
+  /** 块头摘要（与终端首行同源）。 */
+  summary?: string;
   note?: string;
   form_histogram?: string;
-  rows?: Row[];
+  /** 待启动 / 已启动 / 行情未就绪（与终端分段同源；展示集前 N 只）。 */
   pending?: Row[];
   started?: Row[];
+  unready?: Row[];
+  rows?: Row[];
+  /** 分源统计与展示集归属。 */
+  sources?: Record<
+    string,
+    { candidates: number; hits: number; shown: number; stale: boolean; note?: string; rows: Row[] }
+  >;
+  /** 相邻 f62 快照增量告警记录（只展示，不剔除候选）。 */
+  flow_surge?: Record<string, unknown>[];
 };
 
 export type Ctx = {

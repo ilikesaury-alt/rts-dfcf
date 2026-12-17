@@ -208,19 +208,20 @@ def test_col_spec_keys_match_model_cols(cols):
     assert [c["width"] for c in spec] == [c[1] for c in cols]
 
 
-def test_regions_cols_payload_covers_all_five_tables():
+def test_regions_cols_payload_covers_all_tables():
     """列定义投影必须覆盖终端每一个表（多一块区就多一份投影，少一份就静默空白格）。"""
-    from scanner import crosssection
+    from scanner import crosssection, mainboard_launch_watch
 
     payload = serialize_view(_view(), extra=_EXTRA)
     cols = payload["regions"]["cols"]
-    assert set(cols) == {"pool", "hot", "hist", "onboard", "crosssection"}
+    assert set(cols) == {"pool", "hot", "hist", "onboard", "crosssection", "mbl"}
     assert cols["pool"] == col_spec(COLS_POOL)
     assert cols["hot"] == col_spec(COLS_HOT)
     assert cols["hist"] == col_spec(COLS_HIST)
     # 榜内异动段与榜内飙升段同表头（终端 `_render_hot_watch_region` 同款）。
     assert cols["onboard"] == col_spec(COLS_HOT)
     assert cols["crosssection"] == col_spec(crosssection.COLS_CS)
+    assert cols["mbl"] == col_spec(mainboard_launch_watch.COLS_MBL)
 
 
 def test_col_spec_is_json_safe():

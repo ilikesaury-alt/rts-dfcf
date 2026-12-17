@@ -1,29 +1,34 @@
-"""主板连扳「启动点」观察区（2026-12-04 首版；2026-12-15 定稿：洗盘池单一候选源）。
+"""主板连扳「启动点」观察区（四源并列观察层；不进推荐 / 飞书 / 排序）。
 
-口径（唯一，实证依据 docs/research/mbl-launch-startup-2026-12.md）：
-  · 候选 = 洗盘池（`mbl_wash_pool`）：本地 `daily_kline` 全主板筛
-    「T-2 ≤ -7% 且 -8% < T-1 ≤ +5% 且 形态 B/C」的票（判据① + 形态准入同源实现，
-    见 `mbl_rules.setup_evidence`）；
-  · 阶段：当日涨幅 ≥ 5% ⇒ 已启动（确认）；否则 ⇒ 待启动（结构成立·今日未拉升）；
-  · 形态标签 A~G 仅展示（形态已参与准入：仅 B/C 入池）。
+口径（实证依据 docs/research/mbl-launch-startup-2026-12.md）：
+  · 四个候选源 —— 洗盘池 / 飙升榜 / 涨停池 / 横截面 —— 各过同一套判据
+    （`mbl_rules.setup_evidence`：T-2 ≤ -7% ∧ -8% < T-1 ≤ +5% ∧ 形态 B/C ∧ 主板非 ST）；
+  · 跨源去重：同一 symbol 取 `SOURCE_ORDER` 里最靠前的源（`洗盘池` 优先）；
+  · 排序：资金异动增量（相邻 f62 快照增量 ≥ `MBL_FLOW_SURGE_MIN`）↓ → 主力净额 ↓ → 代码 ↑；
+  · 阶段：当日涨幅 ≥ `MBL_STARTED_MIN_PCT` ⇒ 已启动，否则待启动；
+    行情缺失（快照未覆盖且批量报价也未补齐）⇒ `unready`，不判阶段、单列；
+  · 展示前 `MBL_TOP_N` 只；状态存全量命中，截断只在出口做。
 
-为什么只有洗盘池（2026-12-15，本地 40 样本日同口径复核）：
-  · 洗盘池 B/C 44 只/天，当日涨停率 8.42%（全主板基准 2.08%），涨停后次日晋级率
-    40.94%（基准 24.42%）；
-  · 飙升榜主板票当日全部轮次并集 133.8 只/天，晋级率 26.59% ≈ 基准，且洗盘池候选
-    仅 7% 当日出现在飙升榜 ⇒ 结构性滞后；
-  · 涨停池近 5 日首板 183.8 只/天，晋级率 25.32% ≈ 基准，与判据①交集仅 ~7 只/天。
-  ⇒ 后两者退出生产候选路径，数据缺失时输出 stale 告警，不改用其他样本口径。
+为什么四源并列（2026-12-16 用户决策）：四个候选域各过同一套判据后合并，扩大召回；
+互不排名、行尾标来源。洗盘池（`mbl_wash_pool`）是唯一「本地可得、盘中零网络」的源，
+其余三源未就绪时它仍照常产出，未就绪的源在块头留痕、不换口径。
 
-数据：候选来自本地日线（盘后 `scripts/mbl_backfill_pool.py --all` 补齐，主循环盘后
-自动跑）；盘中只读既有资金流快照刷新展示价/阶段（零新增请求，注册候选码以补齐快照）。
+数据与失败纪律：
+  · 洗盘池：本地 `daily_kline` 全主板筛选（盘后 `scripts/mbl_backfill_pool.py --all`
+    自动补齐）；数据未到 T-1 ⇒ stale 告警；
+  · 飙升榜：当轮榜单（`board_items`）；
+  · 涨停池：`mbl_universe` 后台预热（THS 近 `MBL_UNIVERSE_DAYS` 日首板池）；
+  · 横截面：本地 `crosssection_signal` 当日信号（按 persist 降序截断）；
+  · 展示价/涨幅/主力净额取 `market_extra_cache` 当日 f62 快照，缺字段时用一次雪球
+    批量报价补齐。主力净额只作画像，不设准入闸。
 
-本模块只维护进程内状态：`observe()` 写入，`format_terminal_block()` / `snapshot_payload()`
-读取。状态存全量命中，`MBL_TOP_N` 只在出口截断。
+三出口同源：`format_terminal_block()`（终端）、`snapshot_payload()`（面板）与
+`mainboard_launch_hit` 存档（AI / 离线）都投影自同一个 `_state`；面板列真源 `COLS_MBL`。
 
-存档（m033）：`observe()` 把当轮命中写进 `mainboard_launch_hit`（首写冻结 + `last_*` 覆盖；
-首写时缺失的 name/percent/price/main_net 后续轮次回填一次），供 `ai_digest --source mbl`
-今日累计与离线回看。只服务观察，不写 recommendations / 不进飞书 / 不参与排序过门。
+存档（m033，`MBL_PERSIST`）：每轮把**展示集**（`_display_rows()`，即终端屏幕上那几只）
+写进 `mainboard_launch_hit`（首写冻结 + `last_*` 覆盖）。掉出展示的票行保留、`last_seen`
+停在最后展示轮 ⇒ `last_seen` 最大的一批正是终端最近一轮，`ai_digest --source mbl`
+按展示键复现终端顺序（`sources._resolve_mbl`）。
 """
 
 from __future__ import annotations
@@ -77,25 +82,42 @@ SOURCE_BIAOSHENG = "飙升榜"
 SOURCE_LIMITUP = "涨停池"
 SOURCE_CROSS = "横截面"
 SOURCE_ORDER = (SOURCE_WASH, SOURCE_BIAOSHENG, SOURCE_LIMITUP, SOURCE_CROSS)
-SOURCE_STALE = "洗盘池（数据未就绪）"
+_SOURCE_RANK = {name: i for i, name in enumerate(SOURCE_ORDER)}
 
-_STATE_KEYS: dict[str, Any] = {
-    "date": "",
-    "time": "",
-    "rows": [],
-    "sources": {},
-    "forms": [],
-    "candidates": 0,
-    "checked": 0,
-    "missing": 0,
-    "source": "",
-    "pool_total": 0,
-    "truncated": 0,
-    "stale": False,
-    "flow_prev": {},
-    "flow_alerts": {},
-}
-_state: dict[str, Any] = dict(_STATE_KEYS)
+#: 面板列投影（`panel_serialize.cols_payload()` 下发 `cols.mbl`；前端 `cols.ts` 逐项同序）。
+COLS_MBL: tuple[tuple[str, int, str], ...] = (
+    ("#", 3, "r"),
+    ("代码", 12, "l"),
+    ("名称", 10, "l"),
+    ("现价", 8, "r"),
+    ("涨幅", 8, "r"),
+    ("阶段", 8, "l"),
+    ("形态", 12, "l"),
+    ("画像", 52, "l"),
+    ("来源", 8, "l"),
+    ("人气", 30, "l"),
+)
+
+
+def _empty_state() -> dict[str, Any]:
+    """每次重置都新建容器（共享 `_STATE_KEYS` 的引用型容器曾让资金异动基准跨日残留）。"""
+    return {
+        "date": "",
+        "time": "",
+        "rows": [],
+        "sources": {},
+        "source_hits": 0,
+        "candidates": 0,
+        "pool_total": 0,
+        "truncated": 0,
+        "stale": False,
+        "source": "",
+        "flow_prev": {},
+        "flow_alerts": {},
+    }
+
+
+_state: dict[str, Any] = _empty_state()
 
 
 def _num(v: Any) -> float | None:
@@ -109,7 +131,7 @@ def _fmt_money_bare(v: float | None) -> str:
     """金额（元）→ `+1.02亿` / `-753万` / `—`（不带前缀，终端与 AI 素材共用）。"""
     if v is None:
         return "—"
-    sign = "+" if v > 0 else "-"
+    sign = "+" if v >= 0 else "-"
     mag = abs(v)
     return f"{sign}{mag / 1e8:.2f}亿" if mag >= 1e8 else f"{sign}{mag / 1e4:.0f}万"
 
@@ -129,8 +151,7 @@ def heat_profile(conn: Any, date: str, symbols: list[str]) -> dict[str, dict[str
     """
     syms = list(dict.fromkeys(str(s or "") for s in symbols if str(s or "")))
     out: dict[str, dict[str, Any]] = {
-        s: {"board_days": set(), "limit_days": set(), "vol_ratio": None, "turnover": None}
-        for s in syms
+        s: {"board_days": set(), "limit_days": set(), "vol_ratio": None, "turnover": None} for s in syms
     }
     if not syms:
         return out
@@ -194,10 +215,7 @@ def _fmt_heat(stat: Mapping[str, Any]) -> str:
     turnover = stat.get("turnover")
     vr = f"{vol_ratio:.2f}" if isinstance(vol_ratio, (int, float)) else "—"
     to = f"{turnover:.2f}%" if isinstance(turnover, (int, float)) else "—"
-    return (
-        f"榜{len(stat.get('board_days') or ())} "
-        f"涨停{len(stat.get('limit_days') or ())} 量比{vr} 换手{to}"
-    )
+    return f"榜{len(stat.get('board_days') or ())} 涨停{len(stat.get('limit_days') or ())} 量比{vr} 换手{to}"
 
 
 def _update_flow_surges(rows: list[dict[str, Any]], stamp: str) -> None:
@@ -238,32 +256,48 @@ def _fmt_flow_alert(a: Mapping[str, Any]) -> str:
     )
 
 
+def _display_sort_key(r: Mapping[str, Any]) -> tuple[float, float, str]:
+    """展示排序键：资金异动增量 ↓ → 主力净额 ↓ → 代码 ↑（改键须同步终端/面板/存档读侧）。"""
+    return (
+        -(_num(r.get("flow_surge")) or 0.0),
+        -(_num(r.get("main_net")) or 0.0),
+        str(r.get("symbol") or ""),
+    )
+
+
+def _dedupe_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """跨源去重：同一 symbol 取 `SOURCE_ORDER` 最靠前源的那行，再按展示键排序。"""
+    chosen: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        sym = str(r.get("symbol") or "")
+        if not sym:
+            continue
+        cur = chosen.get(sym)
+        if cur is None or _SOURCE_RANK.get(str(r.get("source") or ""), len(SOURCE_ORDER)) < _SOURCE_RANK.get(
+            str(cur.get("source") or ""), len(SOURCE_ORDER)
+        ):
+            chosen[sym] = r
+    return sorted(chosen.values(), key=_display_sort_key)
+
+
+def _unique_rows() -> list[dict[str, Any]]:
+    """去重后命中全量（已按展示键排序；`_state["rows"]` 本身即该集合）。"""
+    return _dedupe_rows(list(_state["rows"]))
+
+
+def _display_rows() -> list[dict[str, Any]]:
+    """终端/面板/存档展示集：去重后前 `MBL_TOP_N` 只（截断只在出口做）。"""
+    return _unique_rows()[:MBL_TOP_N]
+
+
 def _form_histogram() -> str:
-    rows = _unique_rows()
     counts: dict[str, int] = {}
-    for f in list(_state.get("forms") or []) + [{"form": r.get("form")} for r in rows]:
-        key = str(f.get("form") or "?")
+    for r in _state["rows"]:
+        key = str(r.get("form") or "?")
         counts[key] = counts.get(key, 0) + 1
     if not counts:
         return ""
     return "形态分布 " + " ".join(f"{k}×{counts[k]}" for k in sorted(counts))
-
-
-def _unique_rows() -> list[dict[str, Any]]:
-    """同一票被多个源命中时只留首源（源顺序 = SOURCE_ORDER）。"""
-    seen: set[str] = set()
-    out: list[dict[str, Any]] = []
-    for r in _state["rows"]:
-        sym = str(r.get("symbol") or "")
-        if sym and sym not in seen:
-            seen.add(sym)
-            out.append(r)
-    return out
-
-
-def _display_rows() -> list[dict[str, Any]]:
-    """终端/面板展示用：去重后按资金流排序的前 `MBL_TOP_N` 只（截断只在出口做）。"""
-    return _unique_rows()[:MBL_TOP_N]
 
 
 def _wash_candidates(pool: Mapping[str, Mapping[str, Any]]) -> tuple[list[dict[str, Any]], int]:
@@ -294,15 +328,14 @@ def _row_from(candidate: Mapping[str, Any], quote: Mapping[str, Any], source: st
         "source": source,
         "price": price,
         "percent": pct,
-        "persist": 0,
         "profile": profile,
-        "section": "洗盘后企稳",
         "stage": stage_of(pct),
         "form": form_label(form),
         "form_letter": form,
         "form_note": str(candidate.get("form_note") or ""),
         "main_net": main_net,
         "unready": False,
+        "heat": "",
     }
 
 
@@ -319,10 +352,7 @@ def _fill_live_quotes(rows: list[dict[str, Any]], adapter: Any) -> None:
     targets = {
         str(r.get("symbol") or "")
         for r in rows
-        if r.get("price") is None
-        or r.get("percent") is None
-        or not r.get("name")
-        or r.get("name") == r.get("symbol")
+        if r.get("price") is None or r.get("percent") is None or not r.get("name") or r.get("name") == r.get("symbol")
     }
     targets.discard("")
     if not targets:
@@ -350,10 +380,10 @@ def _fill_live_quotes(rows: list[dict[str, Any]], adapter: Any) -> None:
 
 
 def _persist_hits(conn: Any, date: str, rows: list[dict[str, Any]], stamp: str) -> None:
-    """当轮命中行 → `mainboard_launch_hit`（观察存档，m033）。失败由调用方 fail-open。
+    """当轮展示集 → `mainboard_launch_hit`（观察存档，m033）。失败由调用方 fail-open。
 
     首写冻结 + `last_*` 覆盖；首写时缺失的名称/涨幅/价格/主力净额允许后续轮次补全一次
-    （COALESCE，已有值不再改写），避免盘中首轮快照未覆盖洗盘票时冻结列永久为空。
+    （COALESCE，已有值不再改写）。只写展示集 ⇒ `last_seen` 最大的一批即终端最近一轮。
     """
     stamp_full = f"{date} {stamp}"
     conn.executemany(
@@ -412,7 +442,7 @@ def _persist_hits(conn: Any, date: str, rows: list[dict[str, Any]], stamp: str) 
 
 
 def load_hits(conn: Any, date: str) -> list[dict[str, Any]] | None:
-    """当日**累计**进入过启动点的票（AI / 离线读侧，只读）。
+    """当日**累计**进入过展示集的票（AI / 离线读侧，只读）。
 
     返回 `None` = 读不了（表未建/库异常），`[]` = 读了、当天无记录。
     行内形态字母已用 `MBL_FORM_LABELS` 单源还原。
@@ -518,66 +548,85 @@ def _cross_candidates(conn: Any, today: str) -> dict[str, str] | None:
     return {str(r[0]): str(r[1] or "") for r in rows}
 
 
-def observe(conn: Any, adapter: Any = None, board_items: list[dict] | None = None) -> None:
-    """四源候选各过同一套判据，按源分节展示；盘中只刷新展示价/阶段。"""
-    if not MBL_ENABLED or not is_trading_time():
-        return
-    now = now_beijing()
-    today = now.date().isoformat()
-    if _state["date"] != today:
-        _state.update(_STATE_KEYS)
-        # `_STATE_KEYS` 里的容器是模块级共享对象：按引用更新会让资金异动基准跨日残留。
-        _state["flow_prev"] = {}
-        _state["flow_alerts"] = {}
-        _state["date"] = today
-    stamp = now.strftime("%H:%M:%S")
-    quotes = get_market_extra_snapshot(conn, "fund_flow", today)
-    sources: dict[str, dict[str, Any]] = {}
-
+def _wash_source(conn: Any, quotes: Mapping[str, Mapping[str, Any]]) -> tuple[dict[str, Any], int]:
+    """洗盘池源：`(当轮快照, 池总数)`。"""
     pool = mbl_wash_pool.wash_pool(conn)
     if pool is None:
-        sources[SOURCE_WASH] = _source_snapshot(
-            conn, SOURCE_WASH, {}, quotes, stale=True, note="洗盘池数据未就绪（主板日线未到 T-1）"
+        return (
+            _source_snapshot(conn, SOURCE_WASH, {}, quotes, stale=True, note="洗盘池数据未就绪（主板日线未到 T-1）"),
+            0,
         )
-    else:
-        candidates, truncated = _wash_candidates(pool)
-        evidence = {c["symbol"]: {k: v for k, v in c.items() if k != "symbol"} for c in candidates}
-        sources[SOURCE_WASH] = _source_snapshot(
+    candidates, truncated = _wash_candidates(pool)
+    evidence = {c["symbol"]: {k: v for k, v in c.items() if k != "symbol"} for c in candidates}
+    return (
+        _source_snapshot(
             conn,
             SOURCE_WASH,
             {c["symbol"]: "" for c in candidates},
             quotes,
             evidence=evidence,
             truncated=truncated,
-        )
+        ),
+        len(pool),
+    )
 
-    sources[SOURCE_BIAOSHENG] = _source_snapshot(conn, SOURCE_BIAOSHENG, _board_candidates(board_items), quotes)
 
+def _limitup_source(conn: Any, quotes: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """涨停池源：后台预热未就绪返回 stale 快照（留痕，不换口径）。"""
     try:
         mbl_universe.request_warmup()
         upool = mbl_universe.universe()
     except EXTERNAL_FAILURES as e:
         logger.warning("涨停池候选源读取失败: %s: %s", type(e).__name__, e)
         upool = None
-    sources[SOURCE_LIMITUP] = (
-        _source_snapshot(
-            conn,
-            SOURCE_LIMITUP,
-            {sym: str(info.get("name") or "") for sym, info in upool.items()},
-            quotes,
+    if upool is None:
+        return _source_snapshot(
+            conn, SOURCE_LIMITUP, {}, quotes, stale=True, note="涨停池未就绪（后台预热中/取数失败）"
         )
-        if upool is not None
-        else _source_snapshot(conn, SOURCE_LIMITUP, {}, quotes, stale=True, note="涨停池未就绪（后台预热中/取数失败）")
+    return _source_snapshot(
+        conn,
+        SOURCE_LIMITUP,
+        {sym: str(info.get("name") or "") for sym, info in upool.items()},
+        quotes,
     )
 
+
+def _cross_source(conn: Any, today: str, quotes: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """横截面源：信号表不可读返回 stale 快照（留痕，不换口径）。"""
     cross = _cross_candidates(conn, today)
-    sources[SOURCE_CROSS] = (
-        _source_snapshot(conn, SOURCE_CROSS, cross, quotes)
-        if cross is not None
-        else _source_snapshot(conn, SOURCE_CROSS, {}, quotes, stale=True, note="横截面信号表不可读（本轮未核对）")
-    )
+    if cross is None:
+        return _source_snapshot(conn, SOURCE_CROSS, {}, quotes, stale=True, note="横截面信号表不可读（本轮未核对）")
+    return _source_snapshot(conn, SOURCE_CROSS, cross, quotes)
 
-    rows = [r for name in SOURCE_ORDER for r in sources.get(name, {}).get("rows", [])]
+
+def _roll_state(today: str) -> None:
+    """跨日清空进程内状态（新容器，不残留昨日资金异动基准）。"""
+    if _state["date"] == today:
+        return
+    _state.clear()
+    _state.update(_empty_state())
+    _state["date"] = today
+
+
+def observe(conn: Any, adapter: Any = None, board_items: list[dict] | None = None) -> None:
+    """四源并列观察一轮：各源各过同一套判据 → 并集去重排序 → 展示态 + 存档。"""
+    if not MBL_ENABLED or not is_trading_time():
+        return
+    now = now_beijing()
+    today = now.date().isoformat()
+    _roll_state(today)
+    stamp = now.strftime("%H:%M:%S")
+    quotes = get_market_extra_snapshot(conn, "fund_flow", today)
+
+    wash_src, pool_total = _wash_source(conn, quotes)
+    sources: dict[str, dict[str, Any]] = {
+        SOURCE_WASH: wash_src,
+        SOURCE_BIAOSHENG: _source_snapshot(conn, SOURCE_BIAOSHENG, _board_candidates(board_items), quotes),
+        SOURCE_LIMITUP: _limitup_source(conn, quotes),
+        SOURCE_CROSS: _cross_source(conn, today, quotes),
+    }
+
+    rows = [r for name in SOURCE_ORDER for r in sources[name]["rows"]]
     _fill_live_quotes(rows, adapter)
     heat = heat_profile(conn, today, [str(r.get("symbol") or "") for r in rows])
     for r in rows:
@@ -589,39 +638,23 @@ def observe(conn: Any, adapter: Any = None, board_items: list[dict] | None = Non
         if alert:
             r["flow_surge"] = alert["delta"]
             r["flow_surge_at"] = alert["at"]
-    rows.sort(
-        key=lambda r: (
-            -(_num(r.get("flow_surge")) or 0),
-            -(_num(r.get("main_net")) or 0),
-            str(r.get("symbol") or ""),
-        )
-    )
-    wash = sources[SOURCE_WASH]
+
     _state.update(
         {
             "time": stamp,
-            "rows": rows,
+            "rows": _dedupe_rows(rows),
             "sources": sources,
-            "forms": [],
-            "checked": int(wash["candidates"]),
-            "candidates": int(wash["candidates"]),
-            "missing": 0,
-            "source": wash["note"] or SOURCE_WASH,
-            "pool_total": len(pool) if pool is not None else 0,
-            "truncated": int(wash["truncated"]),
-            "stale": bool(wash["stale"]),
+            "source_hits": len(rows),
+            "candidates": int(wash_src["candidates"]),
+            "pool_total": int(pool_total),
+            "truncated": int(wash_src["truncated"]),
+            "stale": bool(wash_src["stale"]),
+            "source": wash_src["note"] or SOURCE_WASH,
         }
     )
-    if MBL_PERSIST and rows:
+    if MBL_PERSIST and _state["rows"]:
         try:
-            kept: set[str] = set()
-            unique: list[dict[str, Any]] = []
-            for r in rows:
-                sym = str(r.get("symbol") or "")
-                if sym and sym not in kept:
-                    kept.add(sym)
-                    unique.append(r)
-            _persist_hits(conn, today, unique, stamp)
+            _persist_hits(conn, today, _display_rows(), stamp)
         except EXTERNAL_FAILURES as e:
             logger.warning("主板启动点存档写入失败（不影响展示）: %s: %s", type(e).__name__, e)
 
@@ -636,31 +669,37 @@ def note() -> str:
     )
 
 
+def _summary_text() -> str:
+    """块头摘要（终端首行与面板 `summary` 同源，前端不重拼）。"""
+    if not _state.get("time"):
+        return ""
+    sources = _state.get("sources") or {}
+    unique = len(_unique_rows())
+    parts = [
+        f"样本 洗盘池 {_state['pool_total']} 只",
+        f"核对 {_state['candidates']} 只",
+        f"命中 {unique} 只",
+    ]
+    if int(_state["source_hits"]) > unique:
+        parts.append(f"跨源重复 {int(_state['source_hits']) - unique} 次")
+    if _state.get("truncated"):
+        parts.append(f"池超上限，另有 {_state['truncated']} 只未核对")
+    for name in SOURCE_ORDER[1:]:
+        s = sources.get(name) or {}
+        if s.get("stale"):
+            parts.append(f"{name} 未就绪")
+        else:
+            parts.append(f"{name} 候选 {int(s.get('candidates') or 0)}/命中 {int(s.get('hits') or 0)}")
+    if (sources.get(SOURCE_WASH) or {}).get("stale"):
+        parts.append("⚠ 洗盘池数据未就绪（主板日线未到 T-1）")
+    return " · ".join(parts)
+
+
 def format_terminal_block() -> str:
     if not MBL_ENABLED or not _state.get("time"):
         return ""
     sources: dict[str, dict[str, Any]] = _state.get("sources") or {}
-    wash = sources.get(SOURCE_WASH) or {}
-    hits = len(_state["rows"])
-    unique = len(_unique_rows())
-    head = (
-        f"◆ 主板连扳启动点 · {_state['time']} | 样本 洗盘池 "
-        f"{_state.get('pool_total') or _state['candidates']} 只"
-        f" · 核对 {_state['candidates']} 只 | 检查 {_state['checked']} 只 | 命中 {unique} 只"
-    )
-    if hits > unique:
-        head += f"（跨源重复 {hits - unique} 次）"
-    if _state.get("truncated"):
-        head += f"（池超上限，另有 {_state['truncated']} 只未核对）"
-    for name in SOURCE_ORDER:
-        s = sources.get(name) or {}
-        if name == SOURCE_WASH:
-            continue
-        head += f" · {name} 候选 {int(s.get('candidates') or 0)}/命中 {int(s.get('hits') or 0)}"
-    if wash.get("stale"):
-        head += " · ⚠ 洗盘池数据未就绪（主板日线未到 T-1）"
-
-    lines = [head]
+    lines = [f"◆ 主板连扳启动点 · {_state['time']} | {_summary_text()}"]
     unready_sources = [name for name in SOURCE_ORDER if (sources.get(name) or {}).get("stale")]
     if unready_sources:
         lines.append(f"  数据源未就绪：{'/'.join(unready_sources)}（本轮不产出，不换口径）")
@@ -712,68 +751,65 @@ def _row_line(r: Mapping[str, Any]) -> str:
 def snapshot_payload() -> dict[str, Any]:
     if not MBL_ENABLED:
         return {"enabled": False}
-    rows = _display_rows()
+    display = _display_rows()
+    by_source: dict[str, list[dict[str, Any]]] = {name: [] for name in SOURCE_ORDER}
+    for r in display:
+        by_source.setdefault(str(r.get("source") or SOURCE_WASH), []).append(r)
+    sources: dict[str, dict[str, Any]] = _state.get("sources") or {}
     source_payload: dict[str, dict[str, Any]] = {}
-    seen: set[str] = set()
     for name in SOURCE_ORDER:
-        s = (_state.get("sources") or {}).get(name, {})
-        shown: list[dict[str, Any]] = []
-        for r in s.get("rows", []):
-            sym = str(r.get("symbol") or "")
-            if sym and sym in seen:
-                continue
-            if sym:
-                seen.add(sym)
-            shown.append(_signal_row(r))
+        s = sources.get(name) or {}
+        shown = by_source.get(name, [])
         source_payload[name] = {
             "candidates": int(s.get("candidates") or 0),
             "hits": int(s.get("hits") or 0),
             "shown": len(shown),
-            "rows": shown[:MBL_TOP_N],
+            "rows": [_signal_row(r) for r in shown],
             "stale": bool(s.get("stale")),
+            "note": str(s.get("note") or ""),
         }
     return {
         "enabled": True,
         "time": _state["time"],
-        "checked": int(_state["checked"]),
-        "candidates": int(_state["candidates"]),
+        "pool_total": int(_state["pool_total"]),
+        "checked": int(_state["candidates"]),
         "hits": len(_unique_rows()),
-        "source_hits": len(_state["rows"]),
-        "missing": int(_state["missing"]),
+        "source_hits": int(_state["source_hits"]),
         "stale": bool(_state.get("stale")),
-        "sources": source_payload,
-        "flow_surge": [dict(a) for a in _state["flow_alerts"].values()],
+        "summary": _summary_text(),
         "note": note(),
         "form_histogram": _form_histogram(),
-        "pending": [r for r in rows if not r.get("unready") and r.get("stage") == MBL_STAGE_PENDING],
-        "started": [r for r in rows if not r.get("unready") and r.get("stage") == MBL_STAGE_STARTED],
-        "unready": [_signal_row(r) for r in rows if r.get("unready")],
-        "rows": [_signal_row(r) for r in rows],
+        "sources": source_payload,
+        "flow_surge": [dict(a) for a in _state["flow_alerts"].values()],
+        "pending": [_signal_row(r) for r in display if not r.get("unready") and r.get("stage") == MBL_STAGE_PENDING],
+        "started": [_signal_row(r) for r in display if not r.get("unready") and r.get("stage") == MBL_STAGE_STARTED],
+        "unready": [_signal_row(r) for r in display if r.get("unready")],
+        "rows": [_signal_row(r) for r in display],
     }
 
 
 def _signal_row(r: Mapping[str, Any]) -> dict[str, Any]:
-    """面板复用横截面列（不新增前端 cell 定义），画像/分节由本模块单源给。"""
+    """面板行投影（键与 `COLS_MBL` / 前端 `MBL_CELLS` 对应；画像/形态文案由本模块单源给）。"""
     return {
         "symbol": r.get("symbol"),
         "name": r.get("name"),
         "source": r.get("source"),
         "price": r.get("price"),
         "percent": r.get("percent"),
-        "persist": r.get("persist") or 0,
         "unready": bool(r.get("unready")),
         "heat": r.get("heat") or "",
         "flow_surge": r.get("flow_surge"),
         "flow_surge_at": r.get("flow_surge_at") or "",
         "profile": r.get("profile"),
-        "section": r.get("section"),
         "stage": r.get("stage"),
         "form": r.get("form"),
     }
 
 
 __all__ = [
+    "COLS_MBL",
     "MBL_FORM_LABELS",
+    "SOURCE_ORDER",
     "_is_mainboard",
     "classify_form",
     "detect_wash",

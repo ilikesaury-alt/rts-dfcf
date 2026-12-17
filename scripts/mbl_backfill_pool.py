@@ -34,11 +34,10 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
 from scanner.config import DB_PATH, MBL_KLINE_DAYS  # noqa: E402
+from scanner.mbl_rules import MAINBOARD_PREFIXES  # noqa: E402
 from scanner.mbl_universe import build_universe  # noqa: E402
 from scanner.ths_api import _call, fetch_kline_bars  # noqa: E402
 from scanner.trading_session import latest_closed_trading_day  # noqa: E402
-
-_MAIN_PREFIXES = ("600", "601", "603", "605", "000", "001", "002", "003")
 
 
 def _all_mainboard_symbols() -> list[str] | None:
@@ -50,7 +49,7 @@ def _all_mainboard_symbols() -> list[str] | None:
     out: list[str] = []
     for it in items:
         code = str(it.get("ticker") or "").strip()
-        if len(code) != 6 or not code.isdigit() or not code.startswith(_MAIN_PREFIXES):
+        if len(code) != 6 or not code.isdigit() or not code.startswith(MAINBOARD_PREFIXES):
             continue
         prefix = "SH" if code[0] == "6" else "SZ"
         out.append(prefix + code)

@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from scanner import crosssection
+from scanner import crosssection, mainboard_launch_watch
 from scanner.view.model import COLS_HIST, COLS_HOT, COLS_POOL, offboard_subtitle, onboard_subtitle
 from scanner.view.model import hot_subtitle as py_hot_subtitle
 
@@ -62,6 +62,7 @@ def _table_keys(ts: str, region: str) -> list[str]:
         ("hist", COLS_HIST),
         # v3 新增：横截面层单独一套列（终端 `≡` 块是自由文本，这张表只服务面板）。
         ("crosssection", crosssection.COLS_CS),
+        ("mbl", mainboard_launch_watch.COLS_MBL),
     ],
 )
 def test_col_projection_covers_every_terminal_column(region: str, cols: tuple) -> None:

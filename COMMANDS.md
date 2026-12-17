@@ -147,9 +147,9 @@ python -m scanner.ai_digest --source cs-terminal --materials      # 进过终端
 python -m scanner.ai_digest --source cs-terminal --rounds 5        # 只看最近 5 轮
 python -m scanner.ai_digest --source cs-pick --materials           # 终端今日优选回放（复用 select_pick 准入/排序/截断，默认 10 只）
 python -m scanner.ai_digest --source cs-pick --limit 3             # 今日优选：只喂前 3 只（默认 10，终端只展示 5）
-python -m scanner.ai_digest --source mbl                           # 主板连扳启动点**今日累计**（读 mainboard_launch_hit 存档，不是面板最近一轮）
-python -m scanner.ai_digest --source mbl --materials               # 核对：进入时刻/形态/阶段/首进↑·最新↑/主力/画像 逐行
-python -m scanner.ai_digest --source mbl --date 2026-12-11         # 回看某日累计（存档保留 MBL_KEEP_DAYS=60 天）
+python -m scanner.ai_digest --source mbl                           # 主板连扳启动点**最近一轮**（读 mainboard_launch_hit 存档，与终端最近一轮同批票同顺序）
+python -m scanner.ai_digest --source mbl --materials               # 核对：存档字段与终端列同源（价格/涨幅/阶段/形态/画像/来源/人气，最近一轮最新值）
+python -m scanner.ai_digest --source mbl --date 2026-12-11         # 回看某日存档（按 last_seen 取该日最近一轮；存档保留 MBL_KEEP_DAYS=60 天）
 
 # ④ 模式
 python -m scanner.ai_digest --mode analyze                         # B 段按历史分层命中率算账（不落库）
@@ -288,7 +288,7 @@ python scripts/loop_ai_digest.py --max-rounds 5 -- --source cs-pick
 | `python backfill_kline.py` | 收盘后回填推荐历史票的缺失 K 线，重算 `next_day_pct`（主循环盘后已自动跑 `--days 400`，见 `scanner/after_hours.py`；本命令用于手动补跑/修数。主循环只定稿今日 bar、不补历史缺口，漏跑会让掉榜票次日 K 线永久缺失、标签空洞） |
 | `python backfill_kline.py --dry-run --days 120` | 只统计缺失，不调 API 不写库 |
 | `python backfill_kline.py --days 400` | 修数/迁移用：回溯 400 天补老票缺口（2026-12-08 一次补 4482 根 K 线） |
-| `python scripts/mbl_backfill_pool.py` | 主板日线回填（THS）：`--all` 全主板（洗盘池唯一候选源所需），截止日=`latest_closed_trading_day()`（盘后含当日、盘前/盘中截止上一交易日），`latest>=cutoff` 跳过；默认仅近 5 日首板池（研究用）。主循环盘后已自动跑 `--all` |
+| `python scripts/mbl_backfill_pool.py` | 主板日线回填（THS）：`--all` 全主板（洗盘池源所需），截止日=`latest_closed_trading_day()`（盘后含当日、盘前/盘中截止上一交易日），`latest>=cutoff` 跳过；默认仅近 5 日首板池（研究用）。主循环盘后已自动跑 `--all` |
 | `python backfill_market_index.py` | 回填 `market_index_log` 历史（默认 200 天） |
 | `python backfill_market_index.py --dry-run --overwrite-live` | 预演 / 覆盖被冻结的基准值 |
 | `python repair_kline.py --since 2026-10-01` | 修 `daily_kline` 里的非法 bar（默认 dry-run） |
@@ -415,7 +415,7 @@ n=30 起才标 drift；本脚本只提供复核证据，改先验仍需按 AGENT
 | `RTS_CS_PICK=0` | 关掉「今日优选」池（`≡` 段的 `· 今日优选` 段；只影响展示，不影响其它组与落库） |
 | `RTS_MB_LAUNCH=0` | 关掉「主板连扳启动点」观察区（`◆ 主板连扳启动点`：四源并列（洗盘池/飙升榜/涨停池/横截面），各过同一套判据（T-2≤-7% ∧ -8%<T-1≤+5% ∧ 形态 B/C，剔除 ST/退市），合并展示·行尾标来源·互不排名，源未就绪留痕；分**两阶段**——**待启动**（不看当日涨幅）与**已启动**（当日涨幅≥5%）；主力净额（f62）仅作画像，不设准入闸；数据未到 T-1 输出 stale 告警，不换候选源；**形态标签 A~G 共 7 类**；不进飞书、**只写自己的 hit 存档**（m033，AI 用）；池合法为空也打一行「样本 洗盘池 0 只」）。⚠ 判据只在「洗盘后反包」生态下有效，衡量的是**晋级概率**（约 61% 次日不晋级）；盘中口径未验证 |
 
-| `RTS_MB_PERSIST=0` | 关掉主板块的**观察存档**（`mainboard_launch_hit`，m033）。关掉后 `ai_digest --source mbl` 会报「存档不可读/今日累计为空」（该命令的**唯一**数据源），终端 `◆` 块不受影响 || `RTS_LOCAL_PANEL` / `RTS_LOCAL_PANEL_PORT` | 本地 Web 面板开关 / 端口（缺省 8899） |
+| `RTS_MB_PERSIST=0` | 关掉主板块的**观察存档**（`mainboard_launch_hit`，m033）。存档每轮只写**展示集**（终端屏幕上那几只）；关掉后 `ai_digest --source mbl` 会报「存档不可读/今日累计为空」（该命令的**唯一**数据源），终端 `◆` 块不受影响 || `RTS_LOCAL_PANEL` / `RTS_LOCAL_PANEL_PORT` | 本地 Web 面板开关 / 端口（缺省 8899） |
 | `RTS_WEB_CONSOLE_PORT` | 网页版启动台端口（缺省 8901；脏值回退） |
 | `RTS_CONSOLE_SCANNER_ARGS` | 启动台拉起扫描器时的附加参数（空白分隔，联调常用 `--no-feishu`） |
 | `RTS_PANEL_URL` / `RTS_PANEL_SECRET` | 面板上报地址 / 密钥 |

@@ -445,7 +445,7 @@ def parse_panel_text(text: str) -> PanelSnapshot | None:
 # 为什么单独一套：这一区同样**不是** `view/render._table_row` 的表格，而是
 # `mainboard_launch_watch.format_terminal_block()` 手工拼的：
 #
-#     ◆ 主板连扳启动点 · 10:31:05 | 样本 洗盘池 6 只 · 核对 6 只 | 检查 6 只 | 命中 6 只
+#     ◆ 主板连扳启动点 · 10:31:05 | 样本 洗盘池 6 只 · 核对 6 只 · 命中 6 只 · 飙升榜 候选 20/命中 1 …
 #       — 待启动（结构成立·今日未拉升）
 #         1. SZ000158 常山北明 13.88 +4.98% | [B 涨停后回调] 洗盘后企稳·…企稳·主力+5.37亿
 #       — 已启动（今日已拉升·确认）
@@ -466,7 +466,7 @@ _MBL_ROW_RE = re.compile(
     r"\[(?P<form>[^\]]*)\]\s*(?P<profile>.*)$"
 )
 _MBL_HITS_RE = re.compile(r"命中\s*(\d+)\s*只")
-_MBL_CHECKED_RE = re.compile(r"检查\s*(\d+)\s*只")
+_MBL_CHECKED_RE = re.compile(r"(?:核对|检查)\s*(\d+)\s*只")
 
 #: 主板块的列（送进提示词的「本区列」，与 `_region_lines` 渲染逐项同序）。
 _MBL_COLS: tuple[str, ...] = ("价格", "涨幅", "阶段", "形态", "画像")
@@ -562,7 +562,7 @@ def parse_mbl_text(text: str) -> MblBlock | None:
         return MblBlock(
             date=date,
             time=time,
-            # `检查 N 只` 只在正常判定轮出现；`⚠ K线全部取不到` 时 checked 记 0
+            # `核对 N 只` = 本轮核对过的洗盘池候选数（旧版块头写「检查」）
             checked=int(checked_m.group(1)) if checked_m else 0,
             hits=int(hits_m.group(1)) if hits_m else 0,
             rows=tuple(rows),

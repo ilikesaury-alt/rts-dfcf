@@ -1,7 +1,8 @@
-"""洗盘池候选源（`scanner/mbl_wash_pool.py`）：唯一生产候选口径。
+"""洗盘池候选源（`scanner/mbl_wash_pool.py`）：观察区四源之一（兼本地零网络源）。
 
 口径：T-2 ≤ -7% 且 -8% < T-1 ≤ +5% 且形态 ∈ B/C；严格 T-1（上一交易日）、
 数据缺失返回 None、合法空池返回 {}；缓存键 =（日期, 库中主板最新 bar 日期）。
+构建路径：SQL 预筛（必要条件超集）→ `_screen` 复核（形态/ST/停牌/脏 bar）。
 """
 
 from __future__ import annotations
@@ -277,5 +278,93 @@ def test_wash_pool_none_is_not_cached(monkeypatch):
     try:
         assert mw.wash_pool(db) is None
         assert mw.wash_pool(db) is not None
+    finally:
+        db.close()
+
+
+def test_sql_prescreen_is_equivalent_to_full_screen(monkeypatch):
+    """SQL 预筛只缩候选：边界值/脏 bar/停牌/非 B-C 形态下与全量 `_screen` 逐票相等。"""
+    _patch_now(monkeypatch)
+    b_bars = _B_BARS
+    cases: dict[str, list[tuple[str, float, float]]] = {
+        "SH600001": b_bars,
+        "SH600002": _c_bars(),
+        # T-1 脏 bar（close=0 被 make_kline_bar 剔除）⇒ 排除
+        "SZ000011": [
+            ("2026-12-09", 10.0, 10.0),
+            ("2026-12-11", -8.5, 9.15),
+            ("2026-12-14", -1.0, 9.06),
+        ],
+        # T-2 有脏 bar（high=0）⇒ 最后一根变 12-10（+1%）⇒ 排除
+        "SZ000012": [
+            ("2026-12-10", 1.0, 10.0),
+            ("2026-12-11", -8.5, 9.15),
+            ("2026-12-14", -1.0, 9.06),
+        ],
+        # 边界：T-2 恰好 -7.0 / T-1 恰好 +5.0 ⇒ 通过
+        "SZ000014": [
+            ("2026-12-09", 10.0, 10.0),
+            ("2026-12-11", -7.0, 9.3),
+            ("2026-12-14", 5.0, 9.76),
+        ],
+        # 边界外：T-2 -6.999 / T-1 -8.0 / T-1 +5.01 ⇒ 排除
+        "SZ000015": [
+            ("2026-12-09", 10.0, 10.0),
+            ("2026-12-11", -6.999, 9.3),
+            ("2026-12-14", -1.0, 9.2),
+        ],
+        "SZ000016": [
+            ("2026-12-09", 10.0, 10.0),
+            ("2026-12-11", -8.5, 9.15),
+            ("2026-12-14", -8.0, 8.42),
+        ],
+        "SZ000017": [
+            ("2026-12-09", 10.0, 10.0),
+            ("2026-12-11", -8.5, 9.15),
+            ("2026-12-14", 5.01, 9.6),
+        ],
+        # T-1 停牌（缺 12-14）⇒ 排除
+        "SZ000018": [
+            ("2026-12-09", 10.0, 10.0),
+            ("2026-12-11", -8.5, 9.15),
+        ],
+        # bar 不足 2 根 ⇒ 排除
+        "SZ000019": [("2026-12-14", -1.0, 9.06)],
+        # 非主板 ⇒ 排除
+        "SZ300001": b_bars,
+    }
+    db = _db(cases)
+    try:
+        db.execute("UPDATE daily_kline SET close=0 WHERE symbol='SZ000011' AND date='2026-12-14'")
+        db.execute("UPDATE daily_kline SET high=0 WHERE symbol='SZ000012' AND date='2026-12-11'")
+        db.execute(
+            "INSERT INTO market_extra_cache VALUES(?,?,?,?)",
+            ("SH600003", "2026-12-14", "fund_flow", '{"name":"*ST候选"}'),
+        )
+        db.commit()
+        # 全量 `_screen` 对照（旧路径）；SH600003 额外加一只 ST 票（有日线但名称 ST）
+        db.execute(
+            "INSERT INTO daily_kline VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ("SH600003", None, "2026-12-09", 10.0, 10.0, 10.1, 9.9, 1e6, 10.0, 1),
+        )
+        db.execute(
+            "INSERT INTO daily_kline VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ("SH600003", None, "2026-12-11", 9.15, 9.15, 9.2, 9.1, 1e6, -8.5, 1),
+        )
+        db.execute(
+            "INSERT INTO daily_kline VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ("SH600003", None, "2026-12-14", 9.06, 9.06, 9.1, 9.0, 1e6, -1.0, 1),
+        )
+        db.commit()
+
+        import scanner.mbl_wash_pool as m
+
+        all_syms = [str(r[0]) for r in db.execute("SELECT DISTINCT symbol FROM daily_kline").fetchall()]
+        old, have = m._screen(db, dict.fromkeys(all_syms, ""), m._default_mainboard_filter(), end="2026-12-15")
+        assert have is True
+        new = mw.build_wash_pool(db, end="2026-12-15")
+        assert set(new or {}) == set(old or {}), set(new or {}) ^ set(old or {})
+        assert "SH600001" in (new or {}) and "SZ000014" in (new or {})
+        assert "SH600003" not in (new or {}), "ST 仍由 _screen 名称过滤排除"
     finally:
         db.close()

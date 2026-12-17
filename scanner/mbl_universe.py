@@ -1,28 +1,20 @@
-"""主板「涨停池」候选源（2026-12-14）—— 把主板连扳观察层的样本域从飙升榜换成涨停池。
+"""主板「涨停池」候选源（观察区四源之一：洗盘池 / 飙升榜 / 涨停池 / 横截面）。
 
-为什么换（用户的原始抱怨：「主板连扳启动靠飙升榜抓获太滞后」）：
-
-  · 飙升榜按**排名跃升**上榜；而判据①要的是「洗盘后企稳、今日**未拉升**」——
-    那种票排名还没动，**不可能**上榜。等它出现在飙升榜，通常已经拉升 1~2 天。
-    滞后不是调参能解决的，是样本域选错了。
-  · 本模块的实证样本本来就取「首板池」（见 `config_mainboard_launch` 的洗盘判据注释），
-    即口径一直是「涨停池」，只有生产样本走的是飙升榜 —— 长期错配。
-
-新口径：近 `MBL_UNIVERSE_DAYS` 个交易日的**主板首板**票（`lianban <= MBL_UNIVERSE_MAX_LIANBAN`）。
-语义 = 「近期有涨停基因、且尚未连板」，再叠判据①（这两天被洗 + 今日企稳）就是拉升前的
-启动点。连板票不进池：它们已经启动了，本层找的是启动**之前**。
+样本域：近 `MBL_UNIVERSE_DAYS` 个交易日的**主板首板**票（`lianban <= MBL_UNIVERSE_MAX_LIANBAN`）。
+语义 = 「近期有涨停基因、且尚未连板」；再叠判据①（洗盘后企稳 + 形态 B/C，
+`mbl_rules.setup_evidence`）就是拉升前的启动点。连板票不进池：它们已经启动了。
 
 取数：`ths_api.fetch_limit_up_pool(date_ms=...)`（同花顺官方，支持历史日期，1 次/日 ≈ 1.8s）。
 **后台预热**（daemon 线程 + 进程内缓存）而不是同步拉：
   · 盘中首轮白等 5×2s 与「延迟闸」相悖；60s 一轮的节拍也扛不住。
-  · 未就绪时 `universe()` 返回 None，观察层退回飙升榜来源并**在块头标出来源域**——
-    「池还没到」不能被读成「没有启动点」（与 K 线缺口同一条纪律）。
+  · 未就绪时 `universe()` 返回 None，观察层该源 stale 留痕（不产出、不换口径；
+    其余三源照常）。「池还没到」不能被读成「没有启动点」（与 K 线缺口同一条纪律）。
 
 失败纪律：取数失败返回 None（下次再试，退避 `MBL_UNIVERSE_RETRY_SEC`）；空池（非交易日）
 返回 `{}`（合法结果）—— 二者不可混同。
 
 依赖方向：本模块不 import `mainboard_launch_watch`（否则循环导入）。股票过滤默认
-惰性取 `_is_mainboard`（ST/退市/ETF/前缀都在那一处），调用方也可注入替身（测试用）。
+惰性取 `mbl_rules.is_mainboard`（ST/退市/ETF/前缀都在那一处），调用方也可注入替身（测试用）。
 """
 
 from __future__ import annotations
@@ -76,7 +68,7 @@ def recent_trade_days(days: int, end: date | None = None) -> list[str]:
 
 
 def _default_mainboard_filter() -> Callable[..., bool]:
-    """默认主板过滤（ST/退市/ETF/前缀都在 `_is_mainboard` 一处）。
+    """默认主板过滤（ST/退市/ETF/前缀都在 `mbl_rules.is_mainboard` 一处）。
 
     惰性导入：`mainboard_launch_watch` 顶层 import 本模块，反向 import 会成环。
     """

@@ -23,7 +23,7 @@
 import type { ColSpec, Row } from "../api/types";
 
 /** 区块口径。列集相同而语义不同处靠它区分（与终端 `_hot_row_cells` 的 `board_segment` 同源）。 */
-export type Profile = "pool" | "hot" | "onboard" | "offboard" | "hist" | "crosssection";
+export type Profile = "pool" | "hot" | "onboard" | "offboard" | "hist" | "crosssection" | "mbl";
 
 /** 涨跌色（红涨绿跌，A 股口径）。 */
 export type Tone = "up" | "down";
@@ -250,6 +250,22 @@ const CS_CELLS: Record<string, CellFn> = {
 };
 // #endregion
 
+// ── 主板连扳启动点（`mainboard_launch_watch.COLS_MBL`；列名与取值同源）──
+// #region COLS:mbl
+const MBL_CELLS: Record<string, CellFn> = {
+  "#": idxCell,
+  "代码": (row) => ({ text: text(row.symbol) }),
+  "名称": (row) => ({ text: text(row.name) }),
+  "现价": (row) => priceCell(num(row.price)),
+  "涨幅": (row) => pctCell(num(row.percent)),
+  "阶段": (row) => ({ text: text(row.stage) || DASH }),
+  "形态": (row) => ({ text: text(row.form) || DASH }),
+  "画像": (row) => ({ text: text(row.profile) || DASH }),
+  "来源": (row) => ({ text: text(row.source) || DASH }),
+  "人气": (row) => ({ text: text(row.heat) || DASH }),
+};
+// #endregion
+
 const TABLES: Record<Profile, Record<string, CellFn>> = {
   pool: POOL_CELLS,
   hot: HOT_CELLS,
@@ -257,6 +273,7 @@ const TABLES: Record<Profile, Record<string, CellFn>> = {
   offboard: OFFBOARD_CELLS,
   hist: HIST_CELLS,
   crosssection: CS_CELLS,
+  mbl: MBL_CELLS,
 };
 
 /**
@@ -278,6 +295,8 @@ export const SORTABLE: Record<Profile, string[]> = {
   // 横截面层不给临时排序：组内顺序是「分组 → 质量 → 轮次 → 分位 → 额涌 → 量比」
   // （`crosssection.signal_sort_key`），改排会把这个口径打散成另一套语义。
   crosssection: [],
+  // 主板启动点顺序 = 异动增量 → 净额 → 代码（服务端给），排序键不可在前端重算。
+  mbl: [],
 };
 
 /**
