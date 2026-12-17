@@ -67,6 +67,8 @@ def _insert_flow(db, symbol="SZ002187", date="2026-11-26", **kw):
 def _reset(monkeypatch):
     mb._state.clear()
     mb._state.update(copy.deepcopy(_INITIAL))
+    mb._state["flow_prev"] = {}
+    mb._state["flow_alerts"] = {}
     monkeypatch.setattr(mb, "is_trading_time", lambda now=None: True)
     monkeypatch.setattr(
         mb,
@@ -624,3 +626,28 @@ def test_heat_profile_fail_open_without_leaderboard_table(db):
     stat = mb.heat_profile(db, "2026-11-26", ["SZ002187"])["SZ002187"]
     assert stat["board_days"] == set()
     assert stat["vol_ratio"] == 2.0
+
+
+def test_flow_surge_detected_on_adjacent_snapshot(db):
+    """相邻 f62 快照增量达阈值即告警；首轮没有基准不报。"""
+    _insert_flow(db, main_net=1.0e7)
+    mb.observe(db, object(), None)
+    assert "资金异动" not in mb.format_terminal_block()
+
+    db.execute(
+        "UPDATE market_extra_cache SET payload_json=?",
+        (json.dumps({"price": 9.3, "percent": 4.0, "main_net": 5.0e7, "name": "广博股份"}),),
+    )
+    db.commit()
+    mb.observe(db, object(), None)
+
+    block = mb.format_terminal_block()
+    assert "— 资金异动（相邻快照增量 ≥ 3000万）" in block
+    assert "增量+4000万" in block and "累计+5000万" in block
+    assert mb._state["flow_alerts"]["SZ002187"]["delta"] == 4.0e7
+    assert len(mb.snapshot_payload()["flow_surge"]) == 1
+
+    surge, at = db.execute(
+        "SELECT flow_surge, flow_surge_at FROM mainboard_launch_hit WHERE symbol='SZ002187'"
+    ).fetchone()
+    assert (surge, at) == (4.0e7, "10:00:00")

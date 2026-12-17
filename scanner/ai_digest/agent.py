@@ -278,7 +278,8 @@ def _region_lines(region: PanelRegion, note_label: str = "本区口径（面板�
         f"【{region.title}】共 {len(region.rows)} 只；本区列：{' '.join(cols)}",
     ]
     if region.note:
-        lines.append(f"{note_label}：{region.note}")
+        # 同一面板可并列多个区（资金异动区自带口径标签）⇒ 自带标签时不再套外层标签。
+        lines.append(region.note if region.note.startswith("本区口径") else f"{note_label}：{region.note}")
     for i, row in enumerate(region.rows, 1):
         # ⚠ 区名键不统一：B 段区用英文 `name`，横截面区用中文 `名称`
         #   （panel.py 解析 ≡ 区时按终端块的中文列名建行）。

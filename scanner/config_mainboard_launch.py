@@ -59,6 +59,11 @@ MBL_CROSSSECTION_MAX = 160  # 横截面源单轮最多核对票数（按 persist
 MBL_HEAT_DAYS = 5  # 上榜/涨停回看交易日数
 MBL_HEAT_LIMIT_UP_PCT = 9.8  # 主板日线涨幅达到该值记为一次涨停（ST 已被判据剔除）
 
+# ── 资金异动（2026-12-17 用户决策：相邻 f62 快照增量）──
+# 当日累计净额按轮刷新（f62 TTL 约 300s）；本轮增量 ≥ 阈值即报异动。
+# 3000 万沿用此前资金门槛的量级，此处是**告警阈值**，不剔除候选。
+MBL_FLOW_SURGE_MIN = 30_000_000.0
+
 # ── 观察存档（m033）──
 # 面板每轮整份覆盖；AI（`--source mbl`）按 `last_seen` 取存档最近一轮，
 # 字段与终端相同。只服务观察（AI 读 + 离线回看），不进 recommendations / 飞书 / 排序。
@@ -96,6 +101,7 @@ __all__ = [
     "MBL_CROSSSECTION_MAX",
     "MBL_HEAT_DAYS",
     "MBL_HEAT_LIMIT_UP_PCT",
+    "MBL_FLOW_SURGE_MIN",
     "MBL_PERSIST",
     "MBL_KEEP_DAYS",
     "MBL_STARTED_MIN_PCT",

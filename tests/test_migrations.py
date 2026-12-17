@@ -204,6 +204,7 @@ class TestMigrationCatalog:
             "m032_crosssection_persist",
             "m033_mbl_launch_hit",
             "m034_mbl_hit_source",
+            "m035_mbl_hit_flow_surge",
         ]
 
     def test_every_migration_has_desc(self):

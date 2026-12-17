@@ -37,6 +37,7 @@ from scanner import mbl_universe, mbl_wash_pool
 from scanner.config import (
     MBL_CROSSSECTION_MAX,
     MBL_ENABLED,
+    MBL_FLOW_SURGE_MIN,
     MBL_HEAT_DAYS,
     MBL_HEAT_LIMIT_UP_PCT,
     MBL_KEEP_DAYS,
@@ -91,6 +92,8 @@ _STATE_KEYS: dict[str, Any] = {
     "pool_total": 0,
     "truncated": 0,
     "stale": False,
+    "flow_prev": {},
+    "flow_alerts": {},
 }
 _state: dict[str, Any] = dict(_STATE_KEYS)
 
@@ -194,6 +197,44 @@ def _fmt_heat(stat: Mapping[str, Any]) -> str:
     return (
         f"榜{len(stat.get('board_days') or ())} "
         f"涨停{len(stat.get('limit_days') or ())} 量比{vr} 换手{to}"
+    )
+
+
+def _update_flow_surges(rows: list[dict[str, Any]], stamp: str) -> None:
+    """相邻 f62 快照的净额增量 ≥ 阈值即记一次资金异动（告警，不剔除候选）。
+
+    `main_net` 是当日累计值，首轮没有上一轮基准 ⇒ 不报；同一票当日再达阈值
+    覆盖旧告警，保证展示的是最近一次「刚刚有大资金进来」。
+    """
+    prev: dict[str, float] = _state["flow_prev"]
+    alerts: dict[str, dict[str, Any]] = _state["flow_alerts"]
+    for r in rows:
+        symbol = str(r.get("symbol") or "")
+        net = _num(r.get("main_net"))
+        if not symbol or net is None:
+            continue
+        base = prev.get(symbol)
+        if base is not None and net - base >= MBL_FLOW_SURGE_MIN:
+            alert = {
+                "symbol": symbol,
+                "name": str(r.get("name") or symbol),
+                "delta": net - base,
+                "net": net,
+                "at": stamp,
+                "source": str(r.get("source") or SOURCE_WASH),
+            }
+            alerts[symbol] = alert
+            r["flow_surge"] = alert["delta"]
+            r["flow_surge_at"] = stamp
+        prev[symbol] = net
+
+
+def _fmt_flow_alert(a: Mapping[str, Any]) -> str:
+    delta = _fmt_money_bare(_num(a.get("delta")))
+    net = _fmt_money_bare(_num(a.get("net")))
+    return (
+        f"{a.get('symbol')} {a.get('name')} 增量{delta} "
+        f"({a.get('at') or '—'}，累计{net}) · {a.get('source') or SOURCE_WASH}"
     )
 
 
@@ -319,8 +360,9 @@ def _persist_hits(conn: Any, date: str, rows: list[dict[str, Any]], stamp: str) 
         "INSERT INTO mainboard_launch_hit("
         "date, symbol, name, round_time, first_stage, first_percent, price,"
         " form, form_note, profile, main_net,"
-        " last_stage, last_percent, last_price, last_main_net, last_seen, updated_at, source)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        " last_stage, last_percent, last_price, last_main_net, last_seen, updated_at, source,"
+        " flow_surge, flow_surge_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
         " ON CONFLICT(date, symbol) DO UPDATE SET"
         "  name=COALESCE(mainboard_launch_hit.name, excluded.name),"
         "  first_percent=COALESCE(mainboard_launch_hit.first_percent, excluded.first_percent),"
@@ -329,6 +371,8 @@ def _persist_hits(conn: Any, date: str, rows: list[dict[str, Any]], stamp: str) 
         "  profile=CASE WHEN mainboard_launch_hit.profile LIKE '%资金—%'"
         "   AND excluded.profile NOT LIKE '%资金—%' THEN excluded.profile"
         "   ELSE mainboard_launch_hit.profile END,"
+        "  flow_surge=COALESCE(excluded.flow_surge, mainboard_launch_hit.flow_surge),"
+        "  flow_surge_at=COALESCE(excluded.flow_surge_at, mainboard_launch_hit.flow_surge_at),"
         "  last_stage=excluded.last_stage, last_percent=excluded.last_percent,"
         "  last_price=excluded.last_price, last_main_net=excluded.last_main_net,"
         "  last_seen=excluded.last_seen, updated_at=excluded.updated_at",
@@ -352,6 +396,8 @@ def _persist_hits(conn: Any, date: str, rows: list[dict[str, Any]], stamp: str) 
                 stamp_full,
                 stamp_full,
                 str(r.get("source") or SOURCE_WASH),
+                _num(r.get("flow_surge")),
+                str(r.get("flow_surge_at") or "") or None,
             )
             for r in rows
             if r.get("symbol")
@@ -375,7 +421,7 @@ def load_hits(conn: Any, date: str) -> list[dict[str, Any]] | None:
         rows = conn.execute(
             "SELECT symbol, name, round_time, first_stage, first_percent, price, form,"
             " form_note, profile, main_net, last_stage, last_percent, last_price,"
-            " last_main_net, last_seen, source"
+            " last_main_net, last_seen, source, flow_surge, flow_surge_at"
             " FROM mainboard_launch_hit WHERE date=? ORDER BY round_time, symbol",
             (date,),
         ).fetchall()
@@ -402,6 +448,8 @@ def load_hits(conn: Any, date: str) -> list[dict[str, Any]] | None:
                 "last_main_net": r[13],
                 "last_seen": r[14] or "",
                 "source": r[15] or SOURCE_WASH,
+                "flow_surge": r[16],
+                "flow_surge_at": r[17] or "",
             }
         )
     return out
@@ -478,6 +526,9 @@ def observe(conn: Any, adapter: Any = None, board_items: list[dict] | None = Non
     today = now.date().isoformat()
     if _state["date"] != today:
         _state.update(_STATE_KEYS)
+        # `_STATE_KEYS` 里的容器是模块级共享对象：按引用更新会让资金异动基准跨日残留。
+        _state["flow_prev"] = {}
+        _state["flow_alerts"] = {}
         _state["date"] = today
     stamp = now.strftime("%H:%M:%S")
     quotes = get_market_extra_snapshot(conn, "fund_flow", today)
@@ -532,6 +583,7 @@ def observe(conn: Any, adapter: Any = None, board_items: list[dict] | None = Non
     for r in rows:
         r["unready"] = r.get("price") is None or r.get("percent") is None
         r["heat"] = _fmt_heat(heat.get(str(r.get("symbol") or ""), {}))
+    _update_flow_surges(rows, stamp)
     wash = sources[SOURCE_WASH]
     _state.update(
         {
@@ -550,6 +602,11 @@ def observe(conn: Any, adapter: Any = None, board_items: list[dict] | None = Non
     )
     if MBL_PERSIST and rows:
         try:
+            for r in rows:
+                alert = _state["flow_alerts"].get(str(r.get("symbol") or ""))
+                if alert:
+                    r["flow_surge"] = alert["delta"]
+                    r["flow_surge_at"] = alert["at"]
             kept: set[str] = set()
             unique: list[dict[str, Any]] = []
             for r in rows:
@@ -602,6 +659,11 @@ def format_terminal_block() -> str:
     unready_sources = [name for name in SOURCE_ORDER if (sources.get(name) or {}).get("stale")]
     if unready_sources:
         lines.append(f"  数据源未就绪：{'/'.join(unready_sources)}（本轮不产出，不换口径）")
+    alerts = sorted(_state["flow_alerts"].values(), key=lambda a: str(a.get("at") or ""), reverse=True)
+    if alerts:
+        lines.append(f"  — 资金异动（相邻快照增量 ≥ {MBL_FLOW_SURGE_MIN / 1e4:g}万）")
+        for i, a in enumerate(alerts, 1):
+            lines.append(f"    {i}. {_fmt_flow_alert(a)}")
     all_rows = _unique_rows()
     rows = all_rows[:MBL_TOP_N]
     if not rows:
@@ -675,6 +737,7 @@ def snapshot_payload() -> dict[str, Any]:
         "missing": int(_state["missing"]),
         "stale": bool(_state.get("stale")),
         "sources": source_payload,
+        "flow_surge": [dict(a) for a in _state["flow_alerts"].values()],
         "note": note(),
         "form_histogram": _form_histogram(),
         "pending": [r for r in rows if not r.get("unready") and r.get("stage") == MBL_STAGE_PENDING],
@@ -695,6 +758,8 @@ def _signal_row(r: Mapping[str, Any]) -> dict[str, Any]:
         "persist": r.get("persist") or 0,
         "unready": bool(r.get("unready")),
         "heat": r.get("heat") or "",
+        "flow_surge": r.get("flow_surge"),
+        "flow_surge_at": r.get("flow_surge_at") or "",
         "profile": r.get("profile"),
         "section": r.get("section"),
         "stage": r.get("stage"),

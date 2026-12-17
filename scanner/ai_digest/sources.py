@@ -181,6 +181,8 @@ def _resolve_offboard(args: argparse.Namespace, conn: Any) -> dict[str, Any]:
 
 #: 主板块送进提示词的列（与终端行逐项同序：代码 名称 价格 涨幅 | [形态] 画像 · 来源）。
 _MBL_COLS: tuple[str, ...] = ("价格", "涨幅", "阶段", "形态", "画像", "来源", "人气")
+#: 资金异动区的列（终端独立告警段的同一种事实）。
+_MBL_FLOW_COLS: tuple[str, ...] = ("增量", "时间", "累计")
 
 
 def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
@@ -190,7 +192,7 @@ def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
     按最大 `last_seen` 过滤即重建终端最近一轮；字段取价格/涨幅/阶段/形态/画像/来源。
     ⚠ 不取「今日累计」：`first_*` 冻结列是进入那一刻的值，与终端当前展示不同。
     """
-    from scanner.mainboard_launch_watch import _fmt_heat, heat_profile, load_hits
+    from scanner.mainboard_launch_watch import _fmt_heat, _fmt_money_bare, heat_profile, load_hits
     from scanner.mainboard_launch_watch import note as mbl_note
 
     day = args.date or now_beijing().date().isoformat()
@@ -245,17 +247,42 @@ def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
 
     from scanner.ai_digest.panel import PanelRegion, PanelSnapshot
 
+    regions: list[PanelRegion] = [
+        PanelRegion(
+            title=f"主板连扳启动点 · 最近一轮（{len(hits)} 只）",
+            columns=_MBL_COLS,
+            rows=tuple(rows),
+            note=mbl_note(),
+        ),
+    ]
+    flow_rows: list[dict[str, Any]] = []
+    for h in hits:
+        delta = h.get("flow_surge")
+        if not isinstance(delta, (int, float)):
+            continue
+        flow_rows.append(
+            {
+                "symbol": h["symbol"],
+                "name": h["name"],
+                "增量": _fmt_money_bare(float(delta)),
+                "时间": str(h.get("flow_surge_at") or "—"),
+                "累计": _fmt_money_bare(h.get("last_main_net")),
+            }
+        )
+    flow_rows.sort(key=lambda r: str(r["时间"]), reverse=True)
+    if flow_rows:
+        regions.append(
+            PanelRegion(
+                title="资金异动（相邻快照增量）",
+                columns=_MBL_FLOW_COLS,
+                rows=tuple(flow_rows),
+                note="本区口径（存档 · 相邻 f62 快照增量）：增量 ≥ 3000万即告警，不设准入闸",
+            )
+        )
     snap = PanelSnapshot(
         date=day,
         time=last_seen.split(" ")[-1] if last_seen else "",
-        regions=(
-            PanelRegion(
-                title=f"主板连扳启动点 · 最近一轮（{len(hits)} 只）",
-                columns=_MBL_COLS,
-                rows=tuple(rows),
-                note=mbl_note(),
-            ),
-        ),
+        regions=tuple(regions),
     )
     return {
         "date": day,

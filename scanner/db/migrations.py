@@ -932,6 +932,24 @@ def _up_mbl_hit_source(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE mainboard_launch_hit ADD COLUMN source TEXT NOT NULL DEFAULT '洗盘池'")
 
 
+def _check_mbl_hit_flow_surge(conn: sqlite3.Connection) -> bool:
+    return _has_column(conn, "mainboard_launch_hit", "flow_surge") and _has_column(
+        conn, "mainboard_launch_hit", "flow_surge_at"
+    )
+
+
+def _up_mbl_hit_flow_surge(conn: sqlite3.Connection) -> None:
+    """m035（2026-12-17）：存档补相邻快照资金增量与告警时刻。
+
+    资金异动是当轮相邻 f62 快照的差额，进程内状态收盘即失；写入存档供
+    `ai_digest --source mbl` 读出同一条告警，终端与素材口径一致。
+    """
+    if not _has_table(conn, "mainboard_launch_hit"):
+        return
+    conn.execute("ALTER TABLE mainboard_launch_hit ADD COLUMN flow_surge REAL")
+    conn.execute("ALTER TABLE mainboard_launch_hit ADD COLUMN flow_surge_at TEXT")
+
+
 def _check_market_extra_date_index(conn: sqlite3.Connection) -> bool:
     # 测试 mini schema 的 market_extra_cache 可能没有 updated 列 ⇒ 视为无需该索引。
     return _has_column(conn, "market_extra_cache", "updated") and _has_index(conn, "idx_mec_type_date_updated")
@@ -1169,6 +1187,12 @@ MIGRATIONS: list[Migration] = [
         desc="mainboard_launch_hit 补 source（候选来源域）：多源命中分源存档，存量行回填洗盘池",
         check=_check_mbl_hit_source,
         up=_up_mbl_hit_source,
+    ),
+    Migration(
+        id="m035_mbl_hit_flow_surge",
+        desc="mainboard_launch_hit 补 flow_surge/flow_surge_at：相邻快照资金增量与告警时刻",
+        check=_check_mbl_hit_flow_surge,
+        up=_up_mbl_hit_flow_surge,
     ),
 ]
 

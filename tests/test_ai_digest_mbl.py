@@ -151,6 +151,25 @@ class TestResolve:
         assert [r["symbol"] for r in info["rows"]] == ["SH600410"]
         assert info["time"] == "13:49:33"
 
+    def test_flow_surge_region_is_rendered(self, monkeypatch) -> None:
+        """资金异动单独成区，与终端告警段同源。"""
+        conn = _db()
+        _insert(conn)
+        conn.execute(
+            "UPDATE mainboard_launch_hit SET flow_surge=4e7, flow_surge_at='2026-12-11 13:50:00'"
+        )
+        conn.commit()
+        try:
+            info = sources._resolve_mbl(conn, _args())
+            monkeypatch.setattr(feats_mod, "build_features", lambda *a, **k: {})
+            _p, _r, _f, prompt = sources._prepare_research_inputs(conn, info, _args())
+        finally:
+            conn.close()
+        assert len(info["panel"].regions) == 2
+        assert info["panel"].regions[1].title == "资金异动（相邻快照增量）"
+        assert "资金异动（相邻快照增量）" in prompt
+        assert "增量+4000万" in prompt and "累计+6.10亿" in prompt
+
     def test_limit_truncates(self) -> None:
         conn = _db()
         _insert(conn, symbol="SH600410")
