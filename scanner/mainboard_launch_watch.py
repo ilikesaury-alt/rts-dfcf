@@ -178,7 +178,51 @@ def _row_from(candidate: Mapping[str, Any], quote: Mapping[str, Any], source: st
         "form_letter": form,
         "form_note": str(candidate.get("form_note") or ""),
         "main_net": main_net,
+        "unready": False,
     }
+
+
+def _fill_live_quotes(rows: list[dict[str, Any]], adapter: Any) -> None:
+    """f62 当日快照未落库时，用雪球批量报价补齐展示字段。
+
+    一次请求覆盖全部缺字段的命中票；整批失败保持原值，由 `unready` 标记交给展示层单列。
+    """
+    if not rows or adapter is None:
+        return
+    fetch = getattr(adapter, "fetch_hot_quotes_batch", None)
+    if fetch is None:
+        return
+    targets = {
+        str(r.get("symbol") or "")
+        for r in rows
+        if r.get("price") is None
+        or r.get("percent") is None
+        or not r.get("name")
+        or r.get("name") == r.get("symbol")
+    }
+    targets.discard("")
+    if not targets:
+        return
+    try:
+        quotes = fetch(sorted(targets))
+    except EXTERNAL_FAILURES as e:
+        logger.warning("主板启动点批量行情补齐失败: %s", e)
+        return
+    for r in rows:
+        q = quotes.get(str(r.get("symbol") or "")) or {}
+        if not isinstance(q, Mapping):
+            continue
+        if not r.get("name") or r.get("name") == r.get("symbol"):
+            name = str(q.get("name") or "").strip()
+            if name:
+                r["name"] = name
+        for src, dst in (("current", "price"), ("percent", "percent")):
+            if r.get(dst) is None:
+                value = _num(q.get(src))
+                if value is not None:
+                    r[dst] = value
+        if r.get("percent") is not None:
+            r["stage"] = stage_of(r["percent"])
 
 
 def _persist_hits(conn: Any, date: str, rows: list[dict[str, Any]], stamp: str) -> None:
@@ -400,6 +444,9 @@ def observe(conn: Any, adapter: Any = None, board_items: list[dict] | None = Non
     )
 
     rows = [r for name in SOURCE_ORDER for r in sources.get(name, {}).get("rows", [])]
+    _fill_live_quotes(rows, adapter)
+    for r in rows:
+        r["unready"] = r.get("price") is None or r.get("percent") is None
     wash = sources[SOURCE_WASH]
     _state.update(
         {
@@ -467,9 +514,9 @@ def format_terminal_block() -> str:
         head += " · ⚠ 洗盘池数据未就绪（主板日线未到 T-1）"
 
     lines = [head]
-    unready = [name for name in SOURCE_ORDER if (sources.get(name) or {}).get("stale")]
-    if unready:
-        lines.append(f"  数据源未就绪：{'/'.join(unready)}（本轮不产出，不换口径）")
+    unready_sources = [name for name in SOURCE_ORDER if (sources.get(name) or {}).get("stale")]
+    if unready_sources:
+        lines.append(f"  数据源未就绪：{'/'.join(unready_sources)}（本轮不产出，不换口径）")
     all_rows = _unique_rows()
     rows = all_rows[:MBL_TOP_N]
     if not rows:
@@ -477,15 +524,21 @@ def format_terminal_block() -> str:
     else:
         if len(all_rows) > MBL_TOP_N:
             lines.append(f"  （展示前 {MBL_TOP_N}，共 {len(all_rows)} 只）")
+        ready = [r for r in rows if not r.get("unready")]
         for stage, label in (
             (MBL_STAGE_PENDING, "待启动（结构成立·今日未拉升）"),
             (MBL_STAGE_STARTED, "已启动（今日已拉升·确认）"),
         ):
-            grouped = [r for r in rows if r.get("stage") == stage]
+            grouped = [r for r in ready if r.get("stage") == stage]
             if grouped:
                 lines.append(f"  — {label}")
                 for i, r in enumerate(grouped, 1):
                     lines.append(f"    {i}. {_row_line(r)}")
+        unready = [r for r in rows if r.get("unready")]
+        if unready:
+            lines.append("  — 行情未就绪（批量报价未覆盖，不判阶段）")
+            for i, r in enumerate(unready, 1):
+                lines.append(f"    {i}. {_row_line(r)}")
     lines.append(f"  {note()}")
     hist = _form_histogram()
     if hist:
@@ -497,7 +550,10 @@ def _row_line(r: Mapping[str, Any]) -> str:
     price = f"{r['price']:.2f}" if r.get("price") is not None else "—"
     pct = f"{r['percent']:+.2f}%" if r.get("percent") is not None else "—%"
     source = str(r.get("source") or SOURCE_WASH)
-    return f"{r['symbol']} {r['name']} {price} {pct} | [{r.get('form') or '?'}] {r['profile']} · {source}"
+    symbol = str(r.get("symbol") or "")
+    name = str(r.get("name") or "")
+    label = name if name and name != symbol else "—"
+    return f"{symbol} {label} {price} {pct} | [{r.get('form') or '?'}] {r['profile']} · {source}"
 
 
 def snapshot_payload() -> dict[str, Any]:
@@ -535,8 +591,9 @@ def snapshot_payload() -> dict[str, Any]:
         "sources": source_payload,
         "note": note(),
         "form_histogram": _form_histogram(),
-        "pending": [r for r in rows if r.get("stage") == MBL_STAGE_PENDING],
-        "started": [r for r in rows if r.get("stage") == MBL_STAGE_STARTED],
+        "pending": [r for r in rows if not r.get("unready") and r.get("stage") == MBL_STAGE_PENDING],
+        "started": [r for r in rows if not r.get("unready") and r.get("stage") == MBL_STAGE_STARTED],
+        "unready": [_signal_row(r) for r in rows if r.get("unready")],
         "rows": [_signal_row(r) for r in rows],
     }
 
@@ -550,6 +607,7 @@ def _signal_row(r: Mapping[str, Any]) -> dict[str, Any]:
         "price": r.get("price"),
         "percent": r.get("percent"),
         "persist": r.get("persist") or 0,
+        "unready": bool(r.get("unready")),
         "profile": r.get("profile"),
         "section": r.get("section"),
         "stage": r.get("stage"),

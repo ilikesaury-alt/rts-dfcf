@@ -527,3 +527,68 @@ def test_duplicate_across_sources_is_not_displayed_twice(db):
     assert payload["sources"]["飙升榜"]["hits"] == 1
     assert payload["sources"]["飙升榜"]["shown"] == 0
     assert payload["sources"]["飙升榜"]["rows"] == []
+
+
+# ── 早盘快照未落库时的批量报价补齐 ────────────────────────────────────────────
+
+
+class _LiveAdapter:
+    def __init__(self, quotes):
+        self.quotes = quotes
+        self.calls: list[list[str]] = []
+
+    def fetch_hot_quotes_batch(self, symbols):
+        self.calls.append(list(symbols))
+        return {s: self.quotes[s] for s in symbols if s in self.quotes}
+
+
+def test_live_batch_quotes_fill_missing_snapshot(db):
+    """f62 当日快照尚未落库时，一次批量报价补齐名称/价格/涨幅并重判阶段。"""
+    adapter = _LiveAdapter(
+        {"SZ002187": {"name": "广博股份", "current": 9.9, "percent": 6.5}}
+    )
+    mb.observe(db, adapter, None)
+
+    row = mb._state["rows"][0]
+    assert adapter.calls == [["SZ002187"]]
+    assert (row["name"], row["price"], row["percent"]) == ("广博股份", 9.9, 6.5)
+    assert row["stage"] == "已启动" and row["unready"] is False
+
+    block = mb.format_terminal_block()
+    assert "— 已启动（今日已拉升·确认）" in block
+    assert "行情未就绪" not in block
+    assert mb.snapshot_payload()["unready"] == []
+
+
+def test_rows_still_missing_quotes_are_listed_separately(db):
+    """批量报价也未覆盖的票单列「行情未就绪」，不混进两阶段分组。"""
+    adapter = _LiveAdapter({})
+    mb.observe(db, adapter, None)
+
+    row = mb._state["rows"][0]
+    assert row["unready"] is True
+    block = mb.format_terminal_block()
+    assert "— 行情未就绪（批量报价未覆盖，不判阶段）" in block
+    assert "— 待启动" not in block and "— 已启动" not in block
+    assert "1. SZ002187 — — —% |" in block, "名称回退成代码时不重复显示代码"
+
+    payload = mb.snapshot_payload()
+    assert payload["pending"] == [] and payload["started"] == []
+    assert len(payload["unready"]) == 1 and payload["rows"][0]["unready"] is True
+
+    from scanner.ai_digest.panel import parse_mbl_text
+
+    parsed = parse_mbl_text(f"```text\n{block}\n```")
+    assert parsed is not None and parsed.rows[0]["阶段"] == "行情未就绪"
+
+
+def test_live_quote_failure_is_fail_open(db):
+    import requests
+
+    class _BrokenAdapter:
+        def fetch_hot_quotes_batch(self, symbols):
+            raise requests.Timeout("upstream down")
+
+    mb.observe(db, _BrokenAdapter(), None)
+    assert len(mb._state["rows"]) == 1
+    assert mb._state["rows"][0]["unready"] is True

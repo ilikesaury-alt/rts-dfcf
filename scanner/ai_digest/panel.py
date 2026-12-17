@@ -459,7 +459,7 @@ def parse_panel_text(text: str) -> PanelSnapshot | None:
 #   首行 + 形态分布，必须能区分「块在、命中 0」与「块根本不在」（后者=扫描器没跑或
 #   `RTS_MB_LAUNCH=0`）—— 前者是「今天没有启动点」，后者是「这层没在工作」。
 _MBL_REGION_RE = re.compile(r"^\s*◆\s*主板连扳启动点\s*(?:·\s*(?P<time>\d{2}:\d{2}:\d{2}))?\s*\|?(?P<head>.*)$")
-_MBL_STAGE_RE = re.compile(r"^\s*—\s*(?P<stage>待启动|已启动)")
+_MBL_STAGE_RE = re.compile(r"^\s*—\s*(?P<stage>待启动|已启动|行情未就绪)")
 _MBL_ROW_RE = re.compile(
     r"^\s*\d{1,3}\.\s+(?P<symbol>(?:SH|SZ|BJ)?\d{6})\s+(?P<name>\S+)\s+"
     r"(?P<price>[\d.]+|—)\s+(?P<pct>[+-]?\d+(?:\.\d+)?%|—%)\s*\|\s*"
