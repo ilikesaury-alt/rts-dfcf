@@ -628,6 +628,31 @@ def test_heat_profile_fail_open_without_leaderboard_table(db):
     assert stat["vol_ratio"] == 2.0
 
 
+def test_display_order_prefers_flow_surge(db):
+    """前 N 只按相邻快照增量优先，其次累计净额；增量来自后写入的同日行。"""
+    pool = _pool()
+    for sym in ("SZ000001", "SZ000002"):
+        pool[sym] = {
+            "wash_date": "2026-11-24",
+            "wash_pct": -8.5,
+            "settle_date": "2026-11-25",
+            "settle_pct": -1.2,
+            "form": "C",
+            "form_note": "距10日高-15%",
+        }
+    mb.mbl_wash_pool.wash_pool = lambda conn: pool
+    _insert_flow(db, symbol="SZ002187", main_net=1.0e8)
+    _insert_flow(db, symbol="SZ000001", main_net=9.0e7)
+    _insert_flow(db, symbol="SZ000002", main_net=8.0e7)
+    mb.observe(db, object(), None)
+    assert [r["symbol"] for r in mb._state["rows"]] == ["SZ002187", "SZ000001", "SZ000002"]
+
+    _insert_flow(db, symbol="SZ000002", main_net=1.3e8)  # 增量 +5000万
+    mb.observe(db, object(), None)
+    assert mb._state["rows"][0]["symbol"] == "SZ000002"
+    assert [r["symbol"] for r in mb._display_rows()] == ["SZ000002", "SZ002187", "SZ000001"]
+
+
 def test_flow_surge_detected_on_adjacent_snapshot(db):
     """相邻 f62 快照增量达阈值即告警；首轮没有基准不报。"""
     _insert_flow(db, main_net=1.0e7)

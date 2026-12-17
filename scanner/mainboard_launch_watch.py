@@ -584,6 +584,18 @@ def observe(conn: Any, adapter: Any = None, board_items: list[dict] | None = Non
         r["unready"] = r.get("price") is None or r.get("percent") is None
         r["heat"] = _fmt_heat(heat.get(str(r.get("symbol") or ""), {}))
     _update_flow_surges(rows, stamp)
+    for r in rows:
+        alert = _state["flow_alerts"].get(str(r.get("symbol") or ""))
+        if alert:
+            r["flow_surge"] = alert["delta"]
+            r["flow_surge_at"] = alert["at"]
+    rows.sort(
+        key=lambda r: (
+            -(_num(r.get("flow_surge")) or 0),
+            -(_num(r.get("main_net")) or 0),
+            str(r.get("symbol") or ""),
+        )
+    )
     wash = sources[SOURCE_WASH]
     _state.update(
         {
@@ -602,11 +614,6 @@ def observe(conn: Any, adapter: Any = None, board_items: list[dict] | None = Non
     )
     if MBL_PERSIST and rows:
         try:
-            for r in rows:
-                alert = _state["flow_alerts"].get(str(r.get("symbol") or ""))
-                if alert:
-                    r["flow_surge"] = alert["delta"]
-                    r["flow_surge_at"] = alert["at"]
             kept: set[str] = set()
             unique: list[dict[str, Any]] = []
             for r in rows:
@@ -627,7 +634,7 @@ def note() -> str:
         f"且≤{MBL_WASH_T1_MAX_PCT:g}%，形态仅{forms}，不看当日涨幅）；"
         f"已启动 = 当日涨幅≥{MBL_STARTED_MIN_PCT:g}%（确认）；"
         "形态标签7类仅展示；样本 四源（同一套判据·合并展示·行尾标来源），"
-        f"展示前 {MBL_TOP_N} 只，观察段"
+        f"展示前 {MBL_TOP_N} 只（异动增量降序，其次累计净额），观察段"
     )
 
 
