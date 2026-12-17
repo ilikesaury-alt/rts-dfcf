@@ -203,6 +203,7 @@ class TestMigrationCatalog:
             "m031_market_extra_date_index",
             "m032_crosssection_persist",
             "m033_mbl_launch_hit",
+            "m034_mbl_hit_source",
         ]
 
     def test_every_migration_has_desc(self):

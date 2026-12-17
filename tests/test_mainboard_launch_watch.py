@@ -75,6 +75,8 @@ def _reset(monkeypatch):
     )
     monkeypatch.setattr(mb.mbl_wash_pool, "wash_pool", lambda conn: _pool())
     monkeypatch.setattr(mb, "register_fund_flow_codes", lambda codes: None)
+    monkeypatch.setattr(mb.mbl_universe, "request_warmup", lambda: None)
+    monkeypatch.setattr(mb.mbl_universe, "universe", lambda: None)
     yield
 
 
@@ -210,10 +212,8 @@ def test_pool_is_truncated_by_depth_with_explicit_count(db, monkeypatch):
     assert "另有 2 只未核对" in block
 
 
-def test_main_net_gate_excludes_missing_and_below_threshold(db):
-    """主力净额 ≥ 3000 万才推出；缺快照（判不了）与不足门槛都不推出，但计数要留痕。"""
-    from scanner.config import MBL_MAIN_NET_MIN
-
+def test_flow_gate_removed_all_candidates_pass(db):
+    """主力净额为负、缺快照都不再剔除候选；净额只作画像展示。"""
     pool = {}
     for sym in ("SZ000001", "SZ000002", "SZ000003"):
         pool[sym] = {
@@ -224,30 +224,28 @@ def test_main_net_gate_excludes_missing_and_below_threshold(db):
             "form": "B",
             "form_note": "涨停后整理",
         }
-    _insert_flow(db, symbol="SZ000001", main_net=MBL_MAIN_NET_MIN)          # 刚好达标
-    _insert_flow(db, symbol="SZ000002", main_net=MBL_MAIN_NET_MIN - 1.0)    # 差一块钱
+    _insert_flow(db, symbol="SZ000001", main_net=1.2e8)
+    _insert_flow(db, symbol="SZ000002", main_net=-5.0e6)
     mb.mbl_wash_pool.wash_pool = lambda conn: pool
     mb.observe(db, object(), None)
 
-    assert [r["symbol"] for r in mb._state["rows"]] == ["SZ000001"]
-    assert mb._state["flow_below"] == 1
-    assert mb._state["flow_missing"] == 1
-    assert _hits(db) and _hits(db)[0][0] == "SZ000001"
+    assert sorted(r["symbol"] for r in mb._state["rows"]) == ["SZ000001", "SZ000002", "SZ000003"]
+    assert "flow_below" not in mb._state and "flow_missing" not in mb._state
+    assert sorted(h[0] for h in _hits(db)) == ["SZ000001", "SZ000002", "SZ000003"]
 
+    block = mb.format_terminal_block()
+    assert "命中 3 只" in block
+    assert "主力-500万" in block and "资金—" in block
+    assert "主力未达" not in block and "快照缺" not in block and "资金门槛" not in block
+
+
+def test_no_flow_snapshot_still_lists_candidates(db):
+    mb.observe(db, object(), None)  # 无任何快照 ⇒ 洗盘候选照常推出
+    assert len(mb._state["rows"]) == 1
     block = mb.format_terminal_block()
     assert "命中 1 只" in block
-    assert "主力未达 3000 万 1 只" in block
-    assert "快照缺 1 只" in block
-    assert "SZ000002" not in block and "SZ000003" not in block
-
-
-def test_nothing_passes_gate_still_prints_a_trace(db):
-    mb.observe(db, object(), None)  # 无任何快照 ⇒ 全部判不了
-    assert mb._state["rows"] == [] and mb._state["flow_missing"] == 1
-    block = mb.format_terminal_block()
-    assert "命中 0 只" in block
-    assert "无通过主力资金门槛的启动点" in block
-    assert "快照缺 1 只" in block
+    assert "SZ002187" in block
+    assert "快照缺" not in block
 
 
 def test_hit_count_and_histogram_not_capped_by_display_limit(db):
@@ -271,7 +269,7 @@ def test_hit_count_and_histogram_not_capped_by_display_limit(db):
     assert len(mb._state["rows"]) == MBL_TOP_N + 1, "状态存全量"
     block = mb.format_terminal_block()
     assert f"命中 {MBL_TOP_N + 1} 只" in block
-    assert f"（展示前 {MBL_TOP_N}）" in block
+    assert f"（展示前 {MBL_TOP_N}，共 {MBL_TOP_N + 1} 只）" in block
     assert block.count("SZ00001") == MBL_TOP_N
     assert f"C 深度调整×{MBL_TOP_N + 1}" in block
 
@@ -298,7 +296,7 @@ def test_note_is_derived_from_config():
         assert f"{v:g}" in text, f"阈值 {v} 未出现在说明里"
     for form in MBL_WASH_FORMS:
         assert form in text
-    assert "3000万" in text
+    assert "3000万" not in text and "资金" not in text
     assert f"展示前 {MBL_TOP_N} 只" in text
     assert text.startswith("待启动 = ")
 
@@ -350,7 +348,7 @@ def test_form_label_unknown_falls_back():
 def _hits(db, date="2026-11-26"):
     return db.execute(
         "SELECT symbol, name, round_time, first_stage, first_percent, form, profile, main_net,"
-        " last_stage, last_percent, last_seen FROM mainboard_launch_hit"
+        " last_stage, last_percent, last_seen, source FROM mainboard_launch_hit"
         " WHERE date=? ORDER BY symbol",
         (date,),
     ).fetchall()
@@ -362,7 +360,7 @@ def test_hit_is_persisted_with_frozen_first_columns(db):
 
     rows = _hits(db)
     assert len(rows) == 1
-    sym, name, t0, stage0, pct0, form, profile, net0, last_stage, last_pct, _seen = rows[0]
+    sym, name, t0, stage0, pct0, form, profile, net0, last_stage, last_pct, _seen, _source = rows[0]
     assert sym == "SZ002187" and name == "广博股份" and t0 == "10:00:00"
     assert stage0 == "待启动" and pct0 == 4.0
     assert form == "C" and "洗盘后企稳" in profile and net0 == 1.2e8
@@ -377,7 +375,7 @@ def test_hit_is_persisted_with_frozen_first_columns(db):
 
     rows = _hits(db)
     assert len(rows) == 1, "一票一天一行"
-    sym, name, t0, stage0, pct0, _form, _profile, net0, last_stage, last_pct, seen = rows[0]
+    sym, name, t0, stage0, pct0, _form, _profile, net0, last_stage, last_pct, seen, _source = rows[0]
     assert (stage0, pct0) == ("待启动", 4.0)
     assert net0 == 1.2e8
     assert (last_stage, last_pct) == ("已启动", 6.5)
@@ -389,7 +387,7 @@ def test_missing_first_round_fields_are_backfilled_once(db):
     下一轮到位补全一次（COALESCE），之后不再改写。"""
     _insert_flow(db, name=None, price=None, percent=None, main_net=3.5e7)
     mb.observe(db, object(), None)
-    _sym, name, _t0, _stage0, pct0, _form, _profile, net0, _ls, _lp, _seen = _hits(db)[0]
+    _sym, name, _t0, _stage0, pct0, _form, _profile, net0, _ls, _lp, _seen, _source = _hits(db)[0]
     assert name is None and pct0 is None and net0 == 3.5e7
 
     db.execute(
@@ -398,7 +396,7 @@ def test_missing_first_round_fields_are_backfilled_once(db):
     )
     db.commit()
     mb.observe(db, object(), None)
-    _sym, name, _t0, _stage0, pct0, _form, _profile, net0, _ls, _lp, _seen = _hits(db)[0]
+    _sym, name, _t0, _stage0, pct0, _form, _profile, net0, _ls, _lp, _seen, _source = _hits(db)[0]
     assert name == "广博股份" and pct0 == 4.0 and net0 == 3.5e7
 
     # 第三轮变化不得改写已补齐的冻结列
@@ -408,7 +406,7 @@ def test_missing_first_round_fields_are_backfilled_once(db):
     )
     db.commit()
     mb.observe(db, object(), None)
-    _s, _n, _t, _st, pct0, _f, _p, net0, last_stage, last_pct, _s2 = _hits(db)[0]
+    _s, _n, _t, _st, pct0, _f, _p, net0, last_stage, last_pct, _s2, _source = _hits(db)[0]
     assert pct0 == 4.0 and net0 == 3.5e7
     assert (last_stage, last_pct) == ("已启动", 6.5)
 
@@ -463,3 +461,69 @@ def test_load_hits_returns_labels_and_old_days_are_pruned(db):
     days = [r[0] for r in db.execute("SELECT DISTINCT date FROM mainboard_launch_hit").fetchall()]
     assert len(days) <= MBL_KEEP_DAYS
     assert "2025-01-01" not in days
+
+
+# ── 多源候选（四源同一套判据·分源展示·分源存档）────────────────────────────
+
+
+def test_board_source_uses_same_rules(db):
+    """飙升榜候选过同一套判据，命中行带来源并按源分节展示。"""
+    for d, pct, close in (
+        ("2026-11-23", 10.0, 10.0),
+        ("2026-11-24", -8.5, 9.15),
+        ("2026-11-25", -1.0, 9.06),
+    ):
+        db.execute(
+            "INSERT INTO daily_kline(symbol,date,open,close,high,low,volume,percent,finalized)"
+            " VALUES(?,?,?,?,?,?,?,?,1)",
+            ("SZ000001", d, close, close, close, close, 1e6, pct),
+        )
+    _insert_flow(db, symbol="SZ000001", name="榜单主板票")
+    db.commit()
+    mb.observe(db, object(), [{"symbol": "SZ000001", "name": "榜单主板票"}])
+
+    board = mb._state["sources"]["飙升榜"]
+    assert board["hits"] == 1 and board["rows"][0]["source"] == "飙升榜"
+    assert board["rows"][0]["form"] == "B 涨停后回调"
+    block = mb.format_terminal_block()
+    assert "榜单主板票" in block and "· 飙升榜" in block
+    assert all(r["source"] in ("洗盘池", "飙升榜", "涨停池", "横截面") for r in mb._state["rows"])
+    assert _hits(db)[0][-1] in ("洗盘池", "飙升榜")
+
+
+def test_all_four_sources_reported(db):
+    """未就绪的源也要留痕：涨停池 None、横截面表缺失 ⇒ 各自小节报未就绪。"""
+    mb.observe(db, object(), None)
+    payload = mb.snapshot_payload()
+    assert set(payload["sources"]) == {"洗盘池", "飙升榜", "涨停池", "横截面"}
+    assert payload["sources"]["涨停池"]["stale"] is True
+    assert payload["sources"]["横截面"]["hits"] == 0
+    block = mb.format_terminal_block()
+    head = block.splitlines()[0]
+    for name in ("洗盘池", "飙升榜", "涨停池", "横截面"):
+        assert name in head
+
+
+def test_duplicate_across_sources_is_not_displayed_twice(db):
+    """同票多源命中：首源展示，后续源只报重复数，面板载荷同步去重。"""
+    for d, pct, close in (
+        ("2026-11-23", 10.0, 10.0),
+        ("2026-11-24", -8.5, 9.15),
+        ("2026-11-25", -1.0, 9.06),
+    ):
+        db.execute(
+            "INSERT INTO daily_kline(symbol,date,open,close,high,low,volume,percent,finalized)"
+            " VALUES(?,?,?,?,?,?,?,?,1)",
+            ("SZ002187", d, close, close, close, close, 1e6, pct),
+        )
+    _insert_flow(db)
+    db.commit()
+    mb.observe(db, object(), [{"symbol": "SZ002187", "name": "广博股份"}])
+
+    block = mb.format_terminal_block()
+    assert block.count("SZ002187") == 1
+    assert "跨源重复 1 次" in block
+    payload = mb.snapshot_payload()
+    assert payload["sources"]["飙升榜"]["hits"] == 1
+    assert payload["sources"]["飙升榜"]["shown"] == 0
+    assert payload["sources"]["飙升榜"]["rows"] == []

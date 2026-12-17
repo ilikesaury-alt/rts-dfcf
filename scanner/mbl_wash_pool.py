@@ -13,6 +13,8 @@
 
 数据前提：全主板日线由 `scripts/mbl_backfill_pool.py --all` 补齐（盘后 after_hours
 自动跑、次日盘前可重试）；主板最新 bar 日期 —— `wash_pool()` 的缓存版本键。
+名称取 `market_extra_cache` 最近一次快照（`appearances` 兜底），交给 `is_mainboard`
+过滤 ST/退市；名称缺失时按普通主板票放行（fail-open）。
 
 依赖方向：只 import `mbl_rules` 与 `mbl_universe.recent_trade_days`（后者不反向依赖本模块）。
 """
@@ -22,10 +24,10 @@ from __future__ import annotations
 import logging
 import threading
 from datetime import date, timedelta
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from scanner.config import now_beijing
-from scanner.db.queries import get_cached_klines
+from scanner.db.queries import get_cached_klines, get_symbol_names
 from scanner.mbl_rules import is_mainboard, setup_evidence
 from scanner.mbl_universe import recent_trade_days
 from scanner.utils import EXTERNAL_FAILURES
@@ -44,7 +46,7 @@ def expected_settle_date(end: date) -> str:
     return recent_trade_days(1, end=end - timedelta(days=1))[0]
 
 
-def _default_mainboard_filter() -> Callable[[str], bool]:
+def _default_mainboard_filter() -> Callable[[str, str], bool]:
     return is_mainboard
 
 
@@ -59,9 +61,92 @@ def _latest_mainboard_date(conn: Any) -> str:
     return str(row[0] or "") if row else ""
 
 
+def _latest_names(conn: Any, symbols: list[str]) -> dict[str, str]:
+    """symbol → 最近一次名称（market_extra_cache 快照，appearances 兜底）。
+
+    名称只用于 ST/退市过滤；查不到名称时 `is_mainboard` 按普通主板票放行。
+    """
+    out: dict[str, str] = {}
+    uniq = list(dict.fromkeys(symbols))
+    for i in range(0, len(uniq), 400):
+        chunk = uniq[i : i + 400]
+        placeholders = ",".join("?" for _ in chunk)
+        try:
+            rows = conn.execute(
+                f"SELECT symbol, json_extract(payload_json, '$.name') FROM market_extra_cache "  # noqa: S608 - 占位符由 ",".join("?" for _ in chunk) 生成
+                f"WHERE data_type='fund_flow' AND symbol IN ({placeholders}) ORDER BY date",
+                tuple(chunk),
+            ).fetchall()
+        except EXTERNAL_FAILURES as e:
+            logger.warning("洗盘池读名称失败: %s: %s", type(e).__name__, e)
+            continue
+        for sym, name in rows:
+            if name:
+                out[str(sym)] = str(name)
+    for sym, name in get_symbol_names(conn, uniq).items():
+        out.setdefault(sym, name)
+    return out
+
+
+def _screen(
+    conn: Any,
+    items: Mapping[str, str],
+    matcher: Callable[[str, str], bool],
+    end: str | None = None,
+) -> tuple[dict[str, dict[str, Any]] | None, bool]:
+    """候选集过同一套判据：主板域 + ST/退市 + 洗盘判据 + 形态 B/C。
+
+    返回 `(证据集, 是否有票满足严格 T-1)`；取数失败返回 `(None, False)`。
+    `items` 的 value 是候选自带名称，空串时回退 `market_extra_cache` 最近名称。
+    """
+    end_date = date.fromisoformat(end) if end else now_beijing().date()
+    today = end_date.isoformat()
+    expected_t1 = expected_settle_date(end_date)
+    symbols = list(dict.fromkeys(items))
+    if not symbols:
+        return {}, False
+    missing_names = [s for s in symbols if not str(items.get(s) or "")]
+    names = _latest_names(conn, missing_names) if missing_names else {}
+    candidates = [s for s in symbols if matcher(s, str(items.get(s) or names.get(s) or ""))]
+    if not candidates:
+        return {}, False
+    try:
+        bars_map = get_cached_klines(conn, candidates)
+    except EXTERNAL_FAILURES as e:
+        logger.warning("候选 K 线读取失败: %s: %s", type(e).__name__, e)
+        return None, False
+
+    out: dict[str, dict[str, Any]] = {}
+    have_t1 = False
+    for sym in candidates:
+        bars = sorted(
+            (b for b in (bars_map.get(sym) or []) if str(b.get("date") or "") < today),
+            key=lambda b: str(b.get("date") or ""),
+        )
+        if not bars:
+            continue
+        if str(bars[-1].get("date") or "") != expected_t1:
+            continue  # 停牌/缺数：最近 bar 非 T-1，不当今日候选
+        have_t1 = True
+        ev = setup_evidence(bars)
+        if ev is not None:
+            out[sym] = ev
+    return out, have_t1
+
+
+def screen_candidates(conn: Any, items: Mapping[str, str], end: str | None = None) -> dict[str, dict[str, Any]]:
+    """任意候选集（symbol → 名称）过同一套判据，返回通过者的证据集。
+
+    供飙升榜 / 涨停池 / 横截面等并行源使用；数据不足按空集处理（fail-open）。
+    `end` 由调用方传入当日，避免多源各自读时钟产生日期漂移。
+    """
+    out, _ = _screen(conn, items, _default_mainboard_filter(), end=end)
+    return out or {}
+
+
 def build_wash_pool(
     conn: Any,
-    is_mainboard_fn: Callable[[str], bool] | None = None,
+    is_mainboard_fn: Callable[[str, str], bool] | None = None,
     end: str | None = None,
 ) -> dict[str, dict[str, Any]] | None:
     """从本地 `daily_kline` 构建洗盘池。
@@ -71,50 +156,22 @@ def build_wash_pool(
     """
     matcher = is_mainboard_fn or _default_mainboard_filter()
     end_date = date.fromisoformat(end) if end else now_beijing().date()
-    today = end_date.isoformat()
-    expected_t1 = expected_settle_date(end_date)
-
     try:
-        symbols = [
-            str(r[0]) for r in conn.execute("SELECT DISTINCT symbol FROM daily_kline").fetchall() if matcher(str(r[0]))
-        ]
+        symbols = [str(r[0]) for r in conn.execute("SELECT DISTINCT symbol FROM daily_kline").fetchall()]
     except EXTERNAL_FAILURES as e:
         logger.warning("洗盘池读库失败: %s: %s", type(e).__name__, e)
         return None
     if not symbols:
         return None
-    try:
-        bars_map = get_cached_klines(conn, symbols)
-    except EXTERNAL_FAILURES as e:
-        logger.warning("洗盘池取 K 线失败: %s: %s", type(e).__name__, e)
+    pool, have_t1 = _screen(conn, dict.fromkeys(symbols, ""), matcher, end=end)
+    if pool is None:
         return None
-
-    pool: dict[str, dict[str, Any]] = {}
-    have_t1 = False
-    for sym in symbols:
-        bars = sorted(
-            (b for b in (bars_map.get(sym) or []) if str(b.get("date") or "") < today),
-            key=lambda b: str(b.get("date") or ""),
-        )
-        if not bars:
-            continue
-        if str(bars[-1].get("date") or "") == expected_t1:
-            have_t1 = True
-        else:
-            continue  # 停牌/缺数：最近 bar 非 T-1，不当今日候选
-        ev = setup_evidence(bars)
-        if ev is None:
-            continue
-        pool[sym] = {
-            "wash_date": ev["wash_date"],
-            "wash_pct": ev["wash_pct"],
-            "settle_date": ev["settle_date"],
-            "settle_pct": ev["settle_pct"],
-            "form": ev["form"],
-            "form_note": ev["form_note"],
-        }
     if not have_t1:
-        logger.warning("洗盘池数据未到 T-1（预期 %s，库最新主板日 %s）", expected_t1, _latest_mainboard_date(conn))
+        logger.warning(
+            "洗盘池数据未到 T-1（预期 %s，库最新主板日 %s）",
+            expected_settle_date(end_date),
+            _latest_mainboard_date(conn),
+        )
         return None
     return pool
 
@@ -144,4 +201,10 @@ def reset_for_tests() -> None:
         _pool_cache.update({"date": "", "version": "", "items": None})
 
 
-__all__ = ["build_wash_pool", "expected_settle_date", "reset_for_tests", "wash_pool"]
+__all__ = [
+    "build_wash_pool",
+    "expected_settle_date",
+    "reset_for_tests",
+    "screen_candidates",
+    "wash_pool",
+]

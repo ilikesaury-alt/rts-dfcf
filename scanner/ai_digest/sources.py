@@ -169,13 +169,20 @@ def _resolve_offboard(args: argparse.Namespace, conn: Any) -> dict[str, Any]:
     rows = load_offboard_rows(conn, log_date)
     if not rows:
         raise OffboardSourceError(f"{log_date} 没有过门行（该日榜外段可能整段为空）")
-    return {"date": log_date, "rows": rows, "source": "log", "time": "", "market": None, "baseline": _baseline_text(conn, log_date)}
+    return {
+        "date": log_date,
+        "rows": rows,
+        "source": "log",
+        "time": "",
+        "market": None,
+        "baseline": _baseline_text(conn, log_date),
+    }
 
 
 #: 主板块送进提示词的列（与 `_prepare_research_inputs` 的行字段逐项同序）。
 #: 「首进」与「最新」分两列：本层口径是**今日累计**，单看任一列都会读错
 #: （首进涨幅低但已拉到 9% ≠ 现在才 +1%）。
-_MBL_COLS: tuple[str, ...] = ("进入", "形态", "阶段", "首进涨幅", "最新涨幅", "主力净额", "画像")
+_MBL_COLS: tuple[str, ...] = ("来源", "进入", "形态", "阶段", "首进涨幅", "最新涨幅", "主力净额", "画像")
 
 
 def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
@@ -218,9 +225,12 @@ def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
             {
                 "symbol": h["symbol"],
                 "name": h["name"],
+                "来源": h.get("source") or "洗盘池",
                 "进入": h.get("round_time") or "—",
                 "形态": f"[{h.get('form') or '?'}]",
-                "阶段": (f"{h.get('first_stage')}→{h.get('last_stage')}" if upgraded else str(h.get("first_stage") or "—")),
+                "阶段": (
+                    f"{h.get('first_stage')}→{h.get('last_stage')}" if upgraded else str(h.get("first_stage") or "—")
+                ),
                 "首进涨幅": _fmt_pct(first_pct),
                 "最新涨幅": _fmt_pct(last_pct),
                 "主力净额": _fmt_money_bare(h.get("main_net")),

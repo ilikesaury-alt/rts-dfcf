@@ -46,10 +46,12 @@ MBL_WASH_FORMS = ("B", "C")
 # ── 洗盘池候选 ──
 MBL_WASH_POOL_MAX = 160  # 单轮最多核对票数（按洗盘深度排序截断，块头报截断数）
 
-# ── 主力资金门槛（2026-12-15 用户决策）──
-# 观察区只推出「主力大额流入」的票：当日累计主力净额（东财 f62，market_extra_cache）≥ 3000 万。
-# 快照缺失 ⇒ 判不了资金 ⇒ 不推出（fail-closed，与「必须满足」一致）；门槛按元存储。
-MBL_MAIN_NET_MIN = 30_000_000.0
+# ── 多源观察（2026-12-16 用户决策）──
+# 四个候选源各过同一套判据（mbl_rules），按源分节展示、互不排名。
+MBL_CROSSSECTION_MAX = 160  # 横截面源单轮最多核对票数（按 persist 降序截断）
+
+# 主力净额（东财 f62）只作画像展示：2026-12-16 用户决策移除准入资金门槛，
+# 洗盘池候选不再因净额不足或快照缺失被剔除。
 
 # ── 观察存档（m033）──
 # 面板每轮整份覆盖 ⇒「今日进入过启动点」的票收盘后不可得；AI（`--source mbl`）
@@ -85,7 +87,7 @@ __all__ = [
     "MBL_WASH_T1_MAX_PCT",
     "MBL_WASH_FORMS",
     "MBL_WASH_POOL_MAX",
-    "MBL_MAIN_NET_MIN",
+    "MBL_CROSSSECTION_MAX",
     "MBL_PERSIST",
     "MBL_KEEP_DAYS",
     "MBL_STARTED_MIN_PCT",

@@ -917,11 +917,24 @@ def _up_mbl_launch_hit(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mbl_hit_date ON mainboard_launch_hit(date)")
 
 
+def _check_mbl_hit_source(conn: sqlite3.Connection) -> bool:
+    return _has_column(conn, "mainboard_launch_hit", "source")
+
+
+def _up_mbl_hit_source(conn: sqlite3.Connection) -> None:
+    """m034（2026-12-16）：mainboard_launch_hit 补 source（候选来源域）。
+
+    多源观察后同一票可能由洗盘池 / 飙升榜 / 涨停池 / 横截面进入，存档须保留来源，
+    否则 AI 与离线回看会把不同口径的命中混成一组。存量行按「洗盘池」回填。
+    """
+    if not _has_table(conn, "mainboard_launch_hit"):
+        return
+    conn.execute("ALTER TABLE mainboard_launch_hit ADD COLUMN source TEXT NOT NULL DEFAULT '洗盘池'")
+
+
 def _check_market_extra_date_index(conn: sqlite3.Connection) -> bool:
     # 测试 mini schema 的 market_extra_cache 可能没有 updated 列 ⇒ 视为无需该索引。
-    return _has_column(conn, "market_extra_cache", "updated") and _has_index(
-        conn, "idx_mec_type_date_updated"
-    )
+    return _has_column(conn, "market_extra_cache", "updated") and _has_index(conn, "idx_mec_type_date_updated")
 
 
 def _up_market_extra_date_index(conn: sqlite3.Connection) -> None:
@@ -939,10 +952,7 @@ def _up_market_extra_date_index(conn: sqlite3.Connection) -> None:
     """
     if not _has_column(conn, "market_extra_cache", "updated"):
         return  # 残缺/测试 mini schema：缺列则无处建索引，跳过（非生产库）
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_mec_type_date_updated "
-        "ON market_extra_cache(data_type, date, updated)"
-    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mec_type_date_updated ON market_extra_cache(data_type, date, updated)")
 
 
 # ── 迁移总表（顺序即执行顺序；只在末尾追加）──
@@ -1153,6 +1163,12 @@ MIGRATIONS: list[Migration] = [
         desc="新增 mainboard_launch_hit：主板连扳启动点**今日累计**存档（首写冻结 + last_* 覆盖；只服务 AI/离线观察）",
         check=_check_mbl_launch_hit,
         up=_up_mbl_launch_hit,
+    ),
+    Migration(
+        id="m034_mbl_hit_source",
+        desc="mainboard_launch_hit 补 source（候选来源域）：多源命中分源存档，存量行回填洗盘池",
+        check=_check_mbl_hit_source,
+        up=_up_mbl_hit_source,
     ),
 ]
 

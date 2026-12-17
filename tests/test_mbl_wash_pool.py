@@ -29,6 +29,8 @@ def _db(bars: dict[str, list[tuple[str, float, float]]]) -> sqlite3.Connection:
         "CREATE TABLE daily_kline (symbol TEXT, timestamp INTEGER, date TEXT, open REAL, close REAL, "
         "high REAL, low REAL, volume REAL, percent REAL, finalized INTEGER, PRIMARY KEY(symbol, date))"
     )
+    conn.execute("CREATE TABLE market_extra_cache (symbol TEXT, date TEXT, data_type TEXT, payload_json TEXT)")
+    conn.execute("CREATE TABLE appearances (symbol TEXT, name TEXT, date TEXT)")
     for sym, rows in bars.items():
         for d, pct, close in rows:
             conn.execute(
@@ -109,6 +111,35 @@ def test_build_wash_pool_keeps_b_and_c_only(monkeypatch):
     assert pool["SH600001"]["wash_pct"] == -8.5
     assert pool["SH600001"]["settle_date"] == "2026-12-14"
     assert pool["SH600002"]["form"] == "C"
+
+
+def test_st_stock_is_excluded_by_latest_name(monkeypatch):
+    _patch_now(monkeypatch)
+    db = _db({"SH600003": _B_BARS, "SH600004": _B_BARS})
+    db.execute(
+        "INSERT INTO market_extra_cache VALUES(?,?,?,?)",
+        ("SH600003", "2026-12-14", "fund_flow", '{"name":"ST某某"}'),
+    )
+    db.execute(
+        "INSERT INTO market_extra_cache VALUES(?,?,?,?)",
+        ("SH600004", "2026-12-14", "fund_flow", '{"name":"正常股份"}'),
+    )
+    db.commit()
+    try:
+        pool = mw.build_wash_pool(db, end="2026-12-15")
+    finally:
+        db.close()
+    assert set(pool or {}) == {"SH600004"}
+
+
+def test_missing_name_fails_open(monkeypatch):
+    _patch_now(monkeypatch)
+    db = _db({"SH600001": _B_BARS})
+    try:
+        pool = mw.build_wash_pool(db, end="2026-12-15")
+    finally:
+        db.close()
+    assert set(pool or {}) == {"SH600001"}
 
 
 def test_wash_signal_t1_upper_bound_is_config_sourced(monkeypatch):
