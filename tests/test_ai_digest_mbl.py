@@ -128,7 +128,7 @@ class TestResolve:
         assert row["画像"].endswith("主力+6.10亿"), "主力金额取最近一轮，不用首写冻结值"
         reg = info["panel"].regions[0]
         assert "最近一轮" in reg.title
-        assert "洗盘后企稳" in reg.note, "区内口径原文要随行（不是重写的摘要）"
+        assert "T-2≤-7%" in reg.note, "区内口径原文要随行（不是重写的摘要）"
 
     def test_only_latest_round_is_returned(self) -> None:
         """存档整日累加；按 `last_seen` 取最后一轮，掉出展示的票不进素材。"""

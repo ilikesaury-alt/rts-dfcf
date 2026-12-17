@@ -630,11 +630,9 @@ def note() -> str:
     """观察段口径说明（阈值全部从 config 派生，防手抄漂移）。"""
     forms = "/".join(MBL_WASH_FORMS)
     return (
-        f"待启动 = 洗盘后企稳（T-2跌幅≤{MBL_WASH_T2_MAX_PCT:g}%且T-1>{MBL_WASH_T1_MIN_PCT:g}%"
-        f"且≤{MBL_WASH_T1_MAX_PCT:g}%，形态仅{forms}，不看当日涨幅）；"
-        f"已启动 = 当日涨幅≥{MBL_STARTED_MIN_PCT:g}%（确认）；"
-        "形态标签7类仅展示；样本 四源（同一套判据·合并展示·行尾标来源），"
-        f"展示前 {MBL_TOP_N} 只（异动增量降序，其次累计净额），观察段"
+        f"待启动 = T-2≤{MBL_WASH_T2_MAX_PCT:g}%,{MBL_WASH_T1_MIN_PCT:g}%<T-1≤{MBL_WASH_T1_MAX_PCT:g}%,形态{forms}；"
+        f"已启动 = 当日≥{MBL_STARTED_MIN_PCT:g}%；"
+        f"四源去重·展示前 {MBL_TOP_N} 只(异动→净额)"
     )
 
 
