@@ -592,3 +592,35 @@ def test_live_quote_failure_is_fail_open(db):
     mb.observe(db, _BrokenAdapter(), None)
     assert len(mb._state["rows"]) == 1
     assert mb._state["rows"][0]["unready"] is True
+
+
+def test_heat_profile_counts_board_limitups_and_quote(db):
+    """人气画像只读本地库：上榜天数 / 涨停天数 / 当日量比换手。"""
+    db.execute("CREATE TABLE leaderboard_log (date TEXT, symbol_snapshot TEXT)")
+    for day, pct in (("2026-11-24", 10.0), ("2026-11-25", -1.2), ("2026-11-26", 0.5)):
+        db.execute(
+            "INSERT INTO daily_kline(symbol,date,open,close,high,low,volume,percent,finalized)"
+            " VALUES('SZ002187',?,?,?,?,?,?,?,1)",
+            (day, 10.0, 10.0, 10.0, 10.0, 1e6, pct),
+        )
+    for day in ("2026-11-25", "2026-11-26"):
+        db.execute(
+            "INSERT INTO leaderboard_log(date,symbol_snapshot) VALUES(?,?)",
+            (day, json.dumps([{"symbol": "SZ002187", "name": "广博股份"}], ensure_ascii=False)),
+        )
+    _insert_flow(db, vol_ratio=1.89, turnover=7.67)
+    db.commit()
+
+    stat = mb.heat_profile(db, "2026-11-26", ["SZ002187"])["SZ002187"]
+    assert len(stat["board_days"]) == 2
+    assert len(stat["limit_days"]) == 1
+    assert (stat["vol_ratio"], stat["turnover"]) == (1.89, 7.67)
+    assert mb._fmt_heat(stat) == "榜2 涨停1 量比1.89 换手7.67%"
+
+
+def test_heat_profile_fail_open_without_leaderboard_table(db):
+    """榜单表缺失时只丢上榜次数，其余字段照常返回。"""
+    _insert_flow(db, vol_ratio=2.0, turnover=3.0)
+    stat = mb.heat_profile(db, "2026-11-26", ["SZ002187"])["SZ002187"]
+    assert stat["board_days"] == set()
+    assert stat["vol_ratio"] == 2.0

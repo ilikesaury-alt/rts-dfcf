@@ -53,9 +53,15 @@ MBL_CROSSSECTION_MAX = 160  # 横截面源单轮最多核对票数（按 persist
 # 主力净额（东财 f62）只作画像展示：2026-12-16 用户决策移除准入资金门槛，
 # 洗盘池候选不再因净额不足或快照缺失被剔除。
 
+# ── 人气画像（2026-12-17 用户决策：只展示，不设准入闸）──
+# 洗盘判据找的是「启动前、今日未拉升」，天然低人气。下列字段只补画像，
+# 供人工/AI 自行判断热度；先积累分布，之后再决定是否设阈值。
+MBL_HEAT_DAYS = 5  # 上榜/涨停回看交易日数
+MBL_HEAT_LIMIT_UP_PCT = 9.8  # 主板日线涨幅达到该值记为一次涨停（ST 已被判据剔除）
+
 # ── 观察存档（m033）──
-# 面板每轮整份覆盖 ⇒「今日进入过启动点」的票收盘后不可得；AI（`--source mbl`）
-# 要的是今日累计。只服务观察（AI 读 + 离线回看），不进 recommendations / 飞书 / 排序。
+# 面板每轮整份覆盖；AI（`--source mbl`）按 `last_seen` 取存档最近一轮，
+# 字段与终端相同。只服务观察（AI 读 + 离线回看），不进 recommendations / 飞书 / 排序。
 MBL_PERSIST = os.environ.get("RTS_MB_PERSIST", "1") != "0"  # 观察存档开关（0=不写库）
 MBL_KEEP_DAYS = 60  # 存档按天保留最近 N 天
 
@@ -88,6 +94,8 @@ __all__ = [
     "MBL_WASH_FORMS",
     "MBL_WASH_POOL_MAX",
     "MBL_CROSSSECTION_MAX",
+    "MBL_HEAT_DAYS",
+    "MBL_HEAT_LIMIT_UP_PCT",
     "MBL_PERSIST",
     "MBL_KEEP_DAYS",
     "MBL_STARTED_MIN_PCT",

@@ -180,7 +180,7 @@ def _resolve_offboard(args: argparse.Namespace, conn: Any) -> dict[str, Any]:
 
 
 #: 主板块送进提示词的列（与终端行逐项同序：代码 名称 价格 涨幅 | [形态] 画像 · 来源）。
-_MBL_COLS: tuple[str, ...] = ("价格", "涨幅", "阶段", "形态", "画像", "来源")
+_MBL_COLS: tuple[str, ...] = ("价格", "涨幅", "阶段", "形态", "画像", "来源", "人气")
 
 
 def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
@@ -190,7 +190,7 @@ def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
     按最大 `last_seen` 过滤即重建终端最近一轮；字段取价格/涨幅/阶段/形态/画像/来源。
     ⚠ 不取「今日累计」：`first_*` 冻结列是进入那一刻的值，与终端当前展示不同。
     """
-    from scanner.mainboard_launch_watch import load_hits
+    from scanner.mainboard_launch_watch import _fmt_heat, heat_profile, load_hits
     from scanner.mainboard_launch_watch import note as mbl_note
 
     day = args.date or now_beijing().date().isoformat()
@@ -216,6 +216,7 @@ def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
             "panel": PanelSnapshot(date=day, time="", regions=()),
             "regions": [],
         }
+    heat = heat_profile(conn, day, [str(h.get("symbol") or "") for h in hits])
     rows: list[dict[str, Any]] = []
     for h in hits:
         rows.append(
@@ -228,6 +229,7 @@ def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
                 "形态": f"[{h.get('form') or '?'}]",
                 "画像": _terminal_profile(h),
                 "来源": str(h.get("source") or "洗盘池"),
+                "人气": _fmt_heat(heat.get(str(h.get("symbol") or ""), {})),
             }
         )
     stage_order = {"待启动": 0, "已启动": 1}
@@ -373,9 +375,10 @@ def _research_origin(source: str) -> str:
 _EXTRA_HEAD: dict[str, tuple[str, ...]] = {
     "mbl": (
         "本批候选是**主板连扳启动点**（000/001/002/003/600/601/603/605）的**最近一轮**："
-        "与终端屏幕同一轮、同一批票、同一组字段（价格/涨幅/阶段/形态/画像/来源）。",
+        "与终端屏幕同一轮、同一批票、同一组字段（价格/涨幅/阶段/形态/画像/来源/人气）。",
         "「阶段」取最近一轮；终端按「待启动/已启动」分组展示，这里按同一顺序排列。",
         "价格与涨幅是最近一轮的盘中快照；画像含洗盘证据与主力净额。",
+        "「人气」= 近 5 日上榜次数 / 涨停次数 + 当日量比与换手，只作画像，不设准入闸。",
         "工具里的「市场概览」指数是创业板指 —— 本批候选是主板，只能当参考环境。",
     ),
 }

@@ -123,6 +123,7 @@ class TestResolve:
         assert row["阶段"] == "已启动"
         assert row["形态"] == "[C 深度调整]"
         assert row["来源"] == "洗盘池"
+        assert row["人气"].startswith("榜"), "人气画像列与终端同文案"
         assert "洗盘后企稳" in row["画像"]
         assert row["画像"].endswith("主力+6.10亿"), "主力金额取最近一轮，不用首写冻结值"
         reg = info["panel"].regions[0]

@@ -28,13 +28,17 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import sqlite3
 from typing import Any, Mapping
 
 from scanner import mbl_universe, mbl_wash_pool
 from scanner.config import (
     MBL_CROSSSECTION_MAX,
     MBL_ENABLED,
+    MBL_HEAT_DAYS,
+    MBL_HEAT_LIMIT_UP_PCT,
     MBL_KEEP_DAYS,
     MBL_PERSIST,
     MBL_STAGE_PENDING,
@@ -112,6 +116,85 @@ def _fmt_money(v: float | None) -> str:
     if v is None:
         return "资金—"
     return f"主力{_fmt_money_bare(v)}"
+
+
+def heat_profile(conn: Any, date: str, symbols: list[str]) -> dict[str, dict[str, Any]]:
+    """近 `MBL_HEAT_DAYS` 日人气画像，零新增请求：上榜天数 / 涨停天数 / 当日量比换手。
+
+    全部读本地库；任一张表缺失或格式异常按空统计返回（fail-open），
+    展示层的「—」表示数据不可得，不写 0。
+    """
+    syms = list(dict.fromkeys(str(s or "") for s in symbols if str(s or "")))
+    out: dict[str, dict[str, Any]] = {
+        s: {"board_days": set(), "limit_days": set(), "vol_ratio": None, "turnover": None}
+        for s in syms
+    }
+    if not syms:
+        return out
+    marks = ",".join("?" for _ in syms)
+    try:
+        dates = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT date FROM daily_kline WHERE date<=? ORDER BY date DESC LIMIT ?",
+                (date, MBL_HEAT_DAYS),
+            ).fetchall()
+        ]
+    except sqlite3.Error:
+        dates = []
+    if dates:
+        day_marks = ",".join("?" for _ in dates)
+        try:
+            snaps = conn.execute(
+                f"SELECT date, symbol_snapshot FROM leaderboard_log WHERE date IN ({day_marks})",  # noqa: S608 - 占位符由 join("?") 生成
+                dates,
+            ).fetchall()
+            for day, snap in snaps:
+                for item in json.loads(snap or "[]"):
+                    sym = str(item.get("symbol") or "") if isinstance(item, dict) else ""
+                    if sym in out:
+                        out[sym]["board_days"].add(str(day))
+        except (sqlite3.Error, json.JSONDecodeError, TypeError):
+            pass
+        try:
+            rows = conn.execute(
+                f"SELECT symbol, date FROM daily_kline WHERE date IN ({day_marks}) "  # noqa: S608 - 占位符由 join("?") 生成
+                f"AND symbol IN ({marks}) AND percent>=?",
+                (*dates, *syms, MBL_HEAT_LIMIT_UP_PCT),
+            ).fetchall()
+            for sym, day in rows:
+                out[str(sym)]["limit_days"].add(str(day))
+        except sqlite3.Error:
+            pass
+    try:
+        rows = conn.execute(
+            f"SELECT symbol, payload_json FROM market_extra_cache "  # noqa: S608 - 占位符由 join("?") 生成
+            f"WHERE data_type='fund_flow' AND date=? AND symbol IN ({marks})",
+            (date, *syms),
+        ).fetchall()
+        for sym, payload in rows:
+            stat = out.get(str(sym))
+            if stat is None:
+                continue
+            parsed = json.loads(payload or "{}")
+            if isinstance(parsed, dict):
+                stat["vol_ratio"] = _num(parsed.get("vol_ratio"))
+                stat["turnover"] = _num(parsed.get("turnover"))
+    except (sqlite3.Error, json.JSONDecodeError, TypeError):
+        pass
+    return out
+
+
+def _fmt_heat(stat: Mapping[str, Any]) -> str:
+    """人气画像 → `榜2 涨停1 量比1.89 换手7.67%`（列名由终端/素材各自给出）。"""
+    vol_ratio = stat.get("vol_ratio")
+    turnover = stat.get("turnover")
+    vr = f"{vol_ratio:.2f}" if isinstance(vol_ratio, (int, float)) else "—"
+    to = f"{turnover:.2f}%" if isinstance(turnover, (int, float)) else "—"
+    return (
+        f"榜{len(stat.get('board_days') or ())} "
+        f"涨停{len(stat.get('limit_days') or ())} 量比{vr} 换手{to}"
+    )
 
 
 def _form_histogram() -> str:
@@ -445,8 +528,10 @@ def observe(conn: Any, adapter: Any = None, board_items: list[dict] | None = Non
 
     rows = [r for name in SOURCE_ORDER for r in sources.get(name, {}).get("rows", [])]
     _fill_live_quotes(rows, adapter)
+    heat = heat_profile(conn, today, [str(r.get("symbol") or "") for r in rows])
     for r in rows:
         r["unready"] = r.get("price") is None or r.get("percent") is None
+        r["heat"] = _fmt_heat(heat.get(str(r.get("symbol") or ""), {}))
     wash = sources[SOURCE_WASH]
     _state.update(
         {
@@ -553,7 +638,8 @@ def _row_line(r: Mapping[str, Any]) -> str:
     symbol = str(r.get("symbol") or "")
     name = str(r.get("name") or "")
     label = name if name and name != symbol else "—"
-    return f"{symbol} {label} {price} {pct} | [{r.get('form') or '?'}] {r['profile']} · {source}"
+    heat = f" · 人气 {r['heat']}" if r.get("heat") else ""
+    return f"{symbol} {label} {price} {pct} | [{r.get('form') or '?'}] {r['profile']} · {source}{heat}"
 
 
 def snapshot_payload() -> dict[str, Any]:
@@ -608,6 +694,7 @@ def _signal_row(r: Mapping[str, Any]) -> dict[str, Any]:
         "percent": r.get("percent"),
         "persist": r.get("persist") or 0,
         "unready": bool(r.get("unready")),
+        "heat": r.get("heat") or "",
         "profile": r.get("profile"),
         "section": r.get("section"),
         "stage": r.get("stage"),
