@@ -31,7 +31,7 @@ if _ENV_FILE:
 else:
     load_dotenv()  # 从 .env 加载环境变量（飞书 webhook 等）
 
-from scanner import after_hours, crosssection, mainboard_launch_watch
+from scanner import after_hours, crosssection, main_force_watch, mainboard_launch_watch
 from scanner.announcement_prefetch import request_prefetch
 from scanner.backtest import backfill_outcomes
 from scanner.config import (
@@ -466,6 +466,26 @@ def _observe_mainboard_launch(conn, adapter, board_items: list[dict] | None) -> 
         logger.warning("主板启动点观察跳过（不影响主循环）: %s: %s", type(e).__name__, e)
 
 
+def _observe_main_force(conn) -> None:
+    """主力异动观察层接线点：全量 f62 相邻快照增量，异常不影响主循环。"""
+    if not main_force_watch.MF_ENABLED:
+        return
+    try:
+        main_force_watch.observe(conn)
+    except EXTERNAL_FAILURES as e:
+        logger.warning("主力异动观察跳过（不影响主循环）: %s: %s", type(e).__name__, e)
+
+
+def _observe_surge_prewatch(conn, xq_raw: list[dict] | None) -> None:
+    """异动追踪前置阶段接线点：60 秒级飙升榜首入提示，异常不影响主循环。"""
+    if not main_force_watch.MF_ENABLED:
+        return
+    try:
+        main_force_watch.observe_prewatch(conn, xq_raw)
+    except EXTERNAL_FAILURES as e:
+        logger.warning("飙升榜前置提示跳过（不影响主循环）: %s: %s", type(e).__name__, e)
+
+
 def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
     """单进程扫描循环。"""
     conn = init_db()
@@ -591,9 +611,11 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                 # 这样本层与飙升榜真正解耦。异常已在接线点内 fail-open。
                 _observe_crosssection(conn, adapter, xq_raw or [])
                 _prof.mark("crosssection")
-                _observe_mainboard_launch(conn, adapter, xq_raw or [])
-                _prof.mark("mainboard")
                 if not xq_raw:
+                    _observe_mainboard_launch(conn, adapter, [])
+                    _prof.mark("mainboard")
+                    _observe_main_force(conn)
+                    _prof.mark("main_force")
                     print("\r  [!] 飙升榜数据为空，等待刷新...", end="", flush=True)
                     time.sleep(interval)
                     continue
@@ -611,9 +633,17 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                     # 收窄为 EXTERNAL_FAILURES（2026-09-04 审查修复）：与全模块
                     # 异常纪律对齐，编程错误冒泡到主循环兜底记录完整 traceback。
                     print(f"  [!] 榜单可观测性落库失败: {e}")
+                _observe_surge_prewatch(conn, xq_raw)
+                _prof.mark("surge_prewatch")
 
                 res = scan_with_raw(xq_raw, conn, adapter)
                 _prof.mark("scan_with_raw")
+                # 排在 scan_with_raw 之后：collect_market_extra 已落库本轮 f62，
+                # 主板启动点读到的是新快照（榜空轮在上方单独观察，不落 f62）。
+                _observe_mainboard_launch(conn, adapter, xq_raw or [])
+                _prof.mark("mainboard")
+                _observe_main_force(conn)
+                _prof.mark("main_force")
                 new_faces = res.new_faces
                 momentum = res.momentum
                 rebound_list = res.rebound
@@ -832,6 +862,11 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                             print(mainboard_launch_watch.format_terminal_block())
                         except EXTERNAL_FAILURES as e:
                             logger.warning("主板启动点块渲染跳过（不影响主循环）: %s: %s", type(e).__name__, e)
+                    if main_force_watch.MF_ENABLED:
+                        try:
+                            print(main_force_watch.format_terminal_block())
+                        except EXTERNAL_FAILURES as e:
+                            logger.warning("主力异动块渲染跳过（不影响主循环）: %s: %s", type(e).__name__, e)
                 _prof.mark("display")
                 # 快照本轮榜单排名供下一轮展示排名变化（上一轮为 None 时显示纯名次）。
                 last_ranks = dict(current_rank_map)
@@ -973,6 +1008,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
         if tasks_on:
             try:
                 from scanner import tasks_server
+
                 tasks_server.stop_server()
             except Exception as e:
                 _log_exception("停止任务服务失败", e)

@@ -8,6 +8,8 @@
   · 阶段：当日涨幅 ≥ `MBL_STARTED_MIN_PCT` ⇒ 已启动，否则待启动；
     行情缺失（快照未覆盖且批量报价也未补齐）⇒ `unready`，不判阶段、单列；
   · 展示前 `MBL_TOP_N` 只；状态存全量命中，截断只在出口做。
+  · 「当日进入过（已离池）」段：存档 `last_seen` 停更的票只读展示，不重判阶段、不重排。
+    入口事实存在存档里，终端补一段让盘中短暂命中后掉出的票不被漏看。
 
 为什么四源并列（2026-12-16 用户决策）：四个候选域各过同一套判据后合并，扩大召回；
 互不排名、行尾标来源。洗盘池（`mbl_wash_pool`）是唯一「本地可得、盘中零网络」的源，
@@ -19,8 +21,12 @@
   · 飙升榜：当轮榜单（`board_items`）；
   · 涨停池：`mbl_universe` 后台预热（THS 近 `MBL_UNIVERSE_DAYS` 日首板池）；
   · 横截面：本地 `crosssection_signal` 当日信号（按 persist 降序截断）；
-  · 展示价/涨幅/主力净额取 `market_extra_cache` 当日 f62 快照，缺字段时用一次雪球
-    批量报价补齐。主力净额只作画像，不设准入闸。
+  · 现价/涨幅：每轮用雪球批量报价覆盖，避免 `market_extra_cache` 的 5 分钟
+    快照把已涨停票显示成旧涨幅；主力净额/量比/换手取 `market_extra_cache`
+    当日 f62 快照（主循环每 5 分钟落库，观察区排在落库之后读新值）。观察区
+    不额外请求东财：每轮小批请求会撞上 push2 家族 IP 限频，连主循环的全市场
+    落库也一起停更（2026-12-18 九阳股份主力冻结 4.55亿）。主力净额只作画像，
+    不设准入闸。
 
 三出口同源：`format_terminal_block()`（终端）、`snapshot_payload()`（面板）与
 `mainboard_launch_hit` 存档（AI / 离线）都投影自同一个 `_state`；面板列真源 `COLS_MBL`。
@@ -114,6 +120,7 @@ def _empty_state() -> dict[str, Any]:
         "source": "",
         "flow_prev": {},
         "flow_alerts": {},
+        "departed": [],
     }
 
 
@@ -141,6 +148,16 @@ def _fmt_money(v: float | None) -> str:
     if v is None:
         return "资金—"
     return f"主力{_fmt_money_bare(v)}"
+
+
+def _fmt_price(v: Any) -> str:
+    x = _num(v)
+    return f"{x:.2f}" if x is not None else "—"
+
+
+def _fmt_pct(v: Any) -> str:
+    x = _num(v)
+    return f"{x:+.2f}%" if x is not None else "—%"
 
 
 def heat_profile(conn: Any, date: str, symbols: list[str]) -> dict[str, dict[str, Any]]:
@@ -340,27 +357,24 @@ def _row_from(candidate: Mapping[str, Any], quote: Mapping[str, Any], source: st
 
 
 def _fill_live_quotes(rows: list[dict[str, Any]], adapter: Any) -> None:
-    """f62 当日快照未落库时，用雪球批量报价补齐展示字段。
+    """雪球批量报价覆盖全部命中票的现价/涨幅，并重判阶段（一次请求）。
 
-    一次请求覆盖全部缺字段的命中票；整批失败保持原值，由 `unready` 标记交给展示层单列。
+    f62 快照冻结在 5 分钟前，已涨停票会被读成旧涨幅，报价到即无条件覆盖。
+    整批失败保持原值，由 `unready` 标记交给展示层单列。
     """
     if not rows or adapter is None:
         return
     fetch = getattr(adapter, "fetch_hot_quotes_batch", None)
     if fetch is None:
         return
-    targets = {
-        str(r.get("symbol") or "")
-        for r in rows
-        if r.get("price") is None or r.get("percent") is None or not r.get("name") or r.get("name") == r.get("symbol")
-    }
+    targets = {str(r.get("symbol") or "") for r in rows}
     targets.discard("")
     if not targets:
         return
     try:
         quotes = fetch(sorted(targets))
     except EXTERNAL_FAILURES as e:
-        logger.warning("主板启动点批量行情补齐失败: %s", e)
+        logger.warning("主板启动点批量行情覆盖失败: %s", e)
         return
     for r in rows:
         q = quotes.get(str(r.get("symbol") or "")) or {}
@@ -371,12 +385,36 @@ def _fill_live_quotes(rows: list[dict[str, Any]], adapter: Any) -> None:
             if name:
                 r["name"] = name
         for src, dst in (("current", "price"), ("percent", "percent")):
-            if r.get(dst) is None:
-                value = _num(q.get(src))
-                if value is not None:
-                    r[dst] = value
+            value = _num(q.get(src))
+            if value is not None:
+                r[dst] = value
+        # 换手率随批量报价同返，零新增请求；f62 快照不可用时用它补人气画像。
+        turnover = _num(q.get("turnover_rate"))
+        if turnover is not None:
+            r["turnover_live"] = turnover
         if r.get("percent") is not None:
             r["stage"] = stage_of(r["percent"])
+
+
+def _fill_live_detail(rows: list[dict[str, Any]], adapter: Any) -> None:
+    """仅给展示前 N 票补雪球 detail 量比（1 请求/票），f62 快照不可用时顶上。"""
+    fetch = getattr(adapter, "fetch_hot_quote_detail", None)
+    if fetch is None:
+        return
+    for r in _dedupe_rows(rows)[:MBL_TOP_N]:
+        symbol = str(r.get("symbol") or "")
+        if not symbol:
+            continue
+        try:
+            detail = fetch(symbol)
+        except EXTERNAL_FAILURES as e:
+            logger.warning("主板启动点 detail 补全失败 %s: %s", symbol, e)
+            continue
+        if not detail:
+            continue
+        value = _num(detail.get("volume_ratio"))
+        if value is not None:
+            r["vol_ratio_live"] = value
 
 
 def _persist_hits(conn: Any, date: str, rows: list[dict[str, Any]], stamp: str) -> None:
@@ -482,6 +520,27 @@ def load_hits(conn: Any, date: str) -> list[dict[str, Any]] | None:
                 "flow_surge_at": r[17] or "",
             }
         )
+    return out
+
+
+def _departed_rows(conn: Any, date: str, stamp: str, current_symbols: set[str]) -> list[dict[str, Any]]:
+    """当日进入过展示集、当前已离池的票（只读存档，展示层用）。
+
+    存档每轮刷新展示集的 `last_seen`；停更且不在当前展示集的票即「进过又出去」。
+    当前展示集整体排除，兼容 `MBL_PERSIST=0` 时存档 last_seen 未刷新的情形。
+    """
+    hits = load_hits(conn, date)
+    if not hits:
+        return []
+    stamp_full = f"{date} {stamp}"
+    out = [
+        h
+        for h in hits
+        if str(h.get("symbol") or "") not in current_symbols
+        and str(h.get("last_seen") or "") != stamp_full
+    ]
+    out.sort(key=lambda h: str(h.get("symbol") or ""))
+    out.sort(key=lambda h: str(h.get("last_seen") or ""), reverse=True)
     return out
 
 
@@ -627,11 +686,17 @@ def observe(conn: Any, adapter: Any = None, board_items: list[dict] | None = Non
     }
 
     rows = [r for name in SOURCE_ORDER for r in sources[name]["rows"]]
-    _fill_live_quotes(rows, adapter)
     heat = heat_profile(conn, today, [str(r.get("symbol") or "") for r in rows])
+    _fill_live_quotes(rows, adapter)
+    _fill_live_detail(rows, adapter)
     for r in rows:
         r["unready"] = r.get("price") is None or r.get("percent") is None
-        r["heat"] = _fmt_heat(heat.get(str(r.get("symbol") or ""), {}))
+        stat = dict(heat.get(str(r.get("symbol") or ""), {}))
+        for key in ("vol_ratio", "turnover"):
+            live = r.get(f"{key}_live")
+            if live is not None:
+                stat[key] = live
+        r["heat"] = _fmt_heat(stat)
     _update_flow_surges(rows, stamp)
     for r in rows:
         alert = _state["flow_alerts"].get(str(r.get("symbol") or ""))
@@ -657,6 +722,12 @@ def observe(conn: Any, adapter: Any = None, board_items: list[dict] | None = Non
             _persist_hits(conn, today, _display_rows(), stamp)
         except EXTERNAL_FAILURES as e:
             logger.warning("主板启动点存档写入失败（不影响展示）: %s: %s", type(e).__name__, e)
+    _state["departed"] = _departed_rows(
+        conn,
+        today,
+        stamp,
+        {str(r.get("symbol") or "") for r in _display_rows()},
+    )
 
 
 def note() -> str:
@@ -730,6 +801,11 @@ def format_terminal_block() -> str:
             lines.append("  — 行情未就绪（批量报价未覆盖，不判阶段）")
             for i, r in enumerate(unready, 1):
                 lines.append(f"    {i}. {_row_line(r)}")
+    departed = _state.get("departed") or []
+    if departed:
+        lines.append(f"  — 当日进入过（已离池，{len(departed)} 只）")
+        for h in departed:
+            lines.append(f"    · {_departed_line(h)}")
     lines.append(f"  {note()}")
     hist = _form_histogram()
     if hist:
@@ -746,6 +822,20 @@ def _row_line(r: Mapping[str, Any]) -> str:
     label = name if name and name != symbol else "—"
     heat = f" · 人气 {r['heat']}" if r.get("heat") else ""
     return f"{symbol} {label} {price} {pct} | [{r.get('form') or '?'}] {r['profile']} · {source}{heat}"
+
+
+def _departed_line(h: Mapping[str, Any]) -> str:
+    """离池票用 `·` 前缀，避免被 `ai_digest.panel` 当成当前命中行解析。"""
+    symbol = str(h.get("symbol") or "")
+    name = str(h.get("name") or symbol)
+    label = name if name and name != symbol else "—"
+    seen = str(h.get("last_seen") or "")
+    seen_time = seen.split(" ", 1)[1] if " " in seen else seen
+    source = str(h.get("source") or SOURCE_WASH)
+    return (
+        f"{symbol} {label} {_fmt_price(h.get('last_price'))} {_fmt_pct(h.get('last_percent'))}"
+        f" | [{h.get('form') or '?'}] {h.get('profile') or ''} · {source} · 最后可见 {seen_time}"
+    )
 
 
 def snapshot_payload() -> dict[str, Any]:
@@ -781,6 +871,7 @@ def snapshot_payload() -> dict[str, Any]:
         "form_histogram": _form_histogram(),
         "sources": source_payload,
         "flow_surge": [dict(a) for a in _state["flow_alerts"].values()],
+        "departed": [dict(h) for h in _state.get("departed") or []],
         "pending": [_signal_row(r) for r in display if not r.get("unready") and r.get("stage") == MBL_STAGE_PENDING],
         "started": [_signal_row(r) for r in display if not r.get("unready") and r.get("stage") == MBL_STAGE_STARTED],
         "unready": [_signal_row(r) for r in display if r.get("unready")],

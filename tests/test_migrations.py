@@ -205,6 +205,8 @@ class TestMigrationCatalog:
             "m033_mbl_launch_hit",
             "m034_mbl_hit_source",
             "m035_mbl_hit_flow_surge",
+            "m036_main_force_surge",
+            "m037_main_force_last_net",
         ]
 
     def test_every_migration_has_desc(self):

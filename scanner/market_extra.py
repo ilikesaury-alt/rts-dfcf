@@ -52,6 +52,7 @@ from scanner.config import (
 )
 from scanner.data_source import ak_to_xq
 from scanner.database import get_market_extra_cache, save_market_extra_cache
+from scanner.models import KlineBar, make_kline_bar
 from scanner.net import EASTMONEY_HEADERS, EASTMONEY_UT_TOKEN, bounded_call, eastmoney_no_proxy
 from scanner.utils import EXTERNAL_FAILURES, _strip_exchange, to_float
 from scanner.utils import cache_put as _cache_put
@@ -494,6 +495,75 @@ def _num(row, key) -> float:
     if v is None:
         return 0.0
     return to_float(v) or 0.0
+
+
+#: 当日 bar 字段：与资金流同一响应行返回，不增加请求数。
+#: ⚠ ulist 的 OHLC 是 f15/f16/f17/f2；f44/f45/f46 是资金流字段，不可照搬 push2his。
+_DAILY_BAR_FIELDS = "f12,f2,f3,f5,f15,f16,f17,f18"
+
+
+def fetch_daily_bars(symbols: list[str], day: str) -> dict[str, KlineBar]:
+    """收盘后批量取当日 bar：{symbol: KlineBar}（500 码/批，复用资金流通道）。
+
+    历史 bar 静态，每个交易日只新增一根；逐票 THS 40 根重拉 3193 只实测
+    650~1075s，这里约 7 批即取全。首批 0 行/异常即整体失败，不对余批打请求。
+    ⚠ f5 单位是手，daily_kline.volume 是股 ⇒ ×100。
+    """
+    syms = list(dict.fromkeys(symbols))
+    if not syms:
+        return {}
+    batches = [syms[i : i + _FUND_FLOW_BATCH_SIZE] for i in range(0, len(syms), _FUND_FLOW_BATCH_SIZE)]
+    url = f"https://{FUND_FLOW_HOST}/api/qt/ulist.np/get"
+
+    def _once(idx: int, batch: list[str]) -> list[dict]:
+        p = {
+            "fltt": "2",
+            "invt": "2",
+            "np": "1",
+            "ut": EASTMONEY_UT_TOKEN,
+            "secids": ",".join(_secid(s[2:]) for s in batch),
+            "fields": _DAILY_BAR_FIELDS,
+        }
+        try:
+            resp = _requests.get(url, params=p, timeout=10, headers=EASTMONEY_HEADERS, proxies=eastmoney_no_proxy())
+            data = resp.json().get("data")
+            if data is None:
+                return []
+            diff = data.get("diff") or []
+            return [r for r in (list(diff.values()) if isinstance(diff, dict) else diff) if isinstance(r, dict)]
+        except EXTERNAL_FAILURES as e:
+            logger.warning("当日 bar 报价批 %s 失败: %s: %s", idx, type(e).__name__, e)
+            return []
+
+    first = _once(0, batches[0])
+    if not first:
+        return {}
+    out: dict[str, KlineBar] = {}
+    code_to_sym = {s[2:]: s for s in syms}
+
+    def _absorb(rows: list[dict]) -> None:
+        for row in rows:
+            sym = code_to_sym.get(str(row.get("f12") or "").strip())
+            if not sym:
+                continue
+            bar = make_kline_bar({
+                "date": day,
+                "open": _num(row, "f17"),
+                "high": _num(row, "f15"),
+                "low": _num(row, "f16"),
+                "close": _num(row, "f2"),
+                "volume": _num(row, "f5") * 100.0,
+                "percent": _num(row, "f3"),
+            })
+            if bar is not None:
+                out[sym] = bar
+
+    _absorb(first)
+    if len(batches) > 1:
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for rows in ex.map(lambda pair: _once(pair[0], pair[1]), enumerate(batches[1:], 1)):
+                _absorb(rows)
+    return out
 
 
 def _merge_from_db(

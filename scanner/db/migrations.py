@@ -950,6 +950,43 @@ def _up_mbl_hit_flow_surge(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE mainboard_launch_hit ADD COLUMN flow_surge_at TEXT")
 
 
+def _check_main_force_surge(conn: sqlite3.Connection) -> bool:
+    return _has_table(conn, "main_force_surge")
+
+
+def _up_main_force_surge(conn: sqlite3.Connection) -> None:
+    """m036（2026-12-22）：主力异动事件存档（全量 f62 相邻快照增量）。
+
+    每笔异动一行（主键 date+symbol+first_time）：冻结触发时的事实（增量/累计
+    主力净额/占额/首次价与涨幅），后续轮次覆盖 last_* 与 peak_price 用于
+    「信号后」读数。只服务观察层与离线验证，不进推荐/飞书。
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS main_force_surge ("
+        " date TEXT NOT NULL, symbol TEXT NOT NULL, first_time TEXT NOT NULL,"
+        " name TEXT, delta REAL, main_net REAL, main_pct REAL,"
+        " first_price REAL, first_percent REAL, amount REAL, float_cap REAL,"
+        " vol_ratio REAL, turnover REAL, super_net REAL,"
+        " peak_price REAL, last_price REAL, last_percent REAL, last_seen TEXT,"
+        " updated_at TEXT,"
+        " PRIMARY KEY (date, symbol, first_time))"
+    )
+
+
+def _check_main_force_last_net(conn: sqlite3.Connection) -> bool:
+    return _has_column(conn, "main_force_surge", "last_main_net")
+
+
+def _up_main_force_last_net(conn: sqlite3.Connection) -> None:
+    """m037（2026-12-22）：主力异动事件补后续累计主力净额。
+
+    用途：区分「异动后资金继续流入」（后续 − 首次 > 0）与「一次脉冲后停止/流出」。
+    """
+    if not _has_table(conn, "main_force_surge"):
+        return
+    conn.execute("ALTER TABLE main_force_surge ADD COLUMN last_main_net REAL")
+
+
 def _check_market_extra_date_index(conn: sqlite3.Connection) -> bool:
     # 测试 mini schema 的 market_extra_cache 可能没有 updated 列 ⇒ 视为无需该索引。
     return _has_column(conn, "market_extra_cache", "updated") and _has_index(conn, "idx_mec_type_date_updated")
@@ -1193,6 +1230,18 @@ MIGRATIONS: list[Migration] = [
         desc="mainboard_launch_hit 补 flow_surge/flow_surge_at：相邻快照资金增量与告警时刻",
         check=_check_mbl_hit_flow_surge,
         up=_up_mbl_hit_flow_surge,
+    ),
+    Migration(
+        id="m036_main_force_surge",
+        desc="新增 main_force_surge：全量 f62 主力净额相邻快照增量事件（观察层 + 离线验证样本）",
+        check=_check_main_force_surge,
+        up=_up_main_force_surge,
+    ),
+    Migration(
+        id="m037_main_force_last_net",
+        desc="main_force_surge 补 last_main_net：事件后的累计主力净额（识别一次性脉冲）",
+        check=_check_main_force_last_net,
+        up=_up_main_force_last_net,
     ),
 ]
 

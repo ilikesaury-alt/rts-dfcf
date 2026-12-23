@@ -213,7 +213,15 @@ if sys.platform == "win32":
     if callable(_reconfigure):
         _reconfigure(encoding="utf-8")
 
-__all__ = ["observe", "health", "format_terminal_block", "signal_sort_key", "backfill_next_day", "main"]
+__all__ = [
+    "observe",
+    "health",
+    "format_terminal_block",
+    "signal_sort_key",
+    "backfill_next_day",
+    "latest_quotes",
+    "main",
+]
 
 # 环形缓冲：主循环单线程写（observe），仅测试/CLI 读。deque 的 maxlen 自动淘汰最旧。
 _ring: deque[dict[str, Any]] = deque(maxlen=CS_BUFFER_ROUNDS)
@@ -292,6 +300,14 @@ def _now() -> datetime:
     `BEIJING_TZ` + `_clock()` 自己组装，与其等价。
     """
     return datetime.fromtimestamp(_clock(), tz=BEIJING_TZ)
+
+
+def latest_quotes() -> dict[str, dict[str, Any]]:
+    """最近一轮横截面有效行快照拷贝（供并列观察层读现价/涨幅，零新增请求）。"""
+    with _lock:
+        if not _ring:
+            return {}
+        return {sym: dict(row) for sym, row in _ring[-1]["symbols"].items()}
 
 
 def _hydrate_reentry_state(

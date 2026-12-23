@@ -15,8 +15,12 @@
   · 每交易日一次：进程内日期标记；同一天重复触发直接跳过；
   · 只读库 + 写历史 bar（`date <= latest_closed_trading_day()`），与交易时段对今日
     bar 的定稿写入不冲突；
-  · 双窗口：交易日收盘后（post）补当日，次日开盘前（pre）重试昨日补数失败
-    （正常情况下补数已最新 → 全部跳过、零请求）。两窗口按 `date:phase` 各跑一次。
+  · 双窗口：交易日收盘后（post）补当日，次日开盘前（pre）重试昨日补数失败。
+    `mbl_backfill_pool` 只在 post 跑：pre 窗口全主板补数实测 650s，开盘瞬间
+    抢主循环写库/网络（2026-12-21），而 post 失败次日收盘还会再补。
+    失败子进程的完整 stdout/stderr 落 `logs/after_hours_<name>.log`，
+    finalize.log 只留摘要（此前只留末行，进程被杀时输出全丢，无法定位）。
+    两窗口按 `date:phase` 各跑一次。
 """
 
 from __future__ import annotations
@@ -45,6 +49,17 @@ JOBS: tuple[tuple[str, str, list[str], int], ...] = (
 
 _state: dict[str, Any] = {"key": "", "running": False}
 _lock = threading.Lock()
+#: 该任务只在收盘后窗口跑；开盘前全量补数会拖慢首轮数据（2026-12-21 实测 650s）。
+_POST_ONLY_JOB = "mbl_backfill_pool"
+
+
+def _dump_failure(name: str, started: Any, output: str) -> None:
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(Path(LOG_DIR) / f"after_hours_{name}.log", "a", encoding="utf-8") as f:
+            f.write(f"\n=== {started.isoformat()} ===\n{output}\n")
+    except OSError:
+        pass
 
 
 def _log(line: str) -> None:
@@ -57,12 +72,15 @@ def _log(line: str) -> None:
         pass
 
 
-def _run_jobs(today: str) -> None:
+def _run_jobs(today: str, phase: str = "post") -> None:
     """后台线程：逐个跑 JOBS，单任务失败只告警，全部完成清 running。"""
     try:
         for name, rel, extra, timeout in JOBS:
-            cmd = [sys.executable, str(ROOT / rel), *extra]
             started = now_beijing()
+            if name == _POST_ONLY_JOB and phase == "pre":
+                continue
+            cmd = [sys.executable, str(ROOT / rel), *extra]
+            full_output = ""
             try:
                 proc = subprocess.run(  # noqa: S603 - cmd 由硬编码 JOBS 构造，无外部输入
                     cmd,
@@ -76,15 +94,23 @@ def _run_jobs(today: str) -> None:
                 ok = proc.returncode == 0
                 detail = (proc.stderr or proc.stdout or "").strip().splitlines()
                 tail = detail[-1] if detail else ""
+                full_output = (
+                    f"returncode={proc.returncode}\n--- stdout ---\n{proc.stdout or ''}"
+                    f"\n--- stderr ---\n{proc.stderr or ''}"
+                )
             except subprocess.TimeoutExpired:
                 ok, tail = False, f"超时 {timeout}s"
+                full_output = tail
             except EXTERNAL_FAILURES as e:
                 ok, tail = False, f"{type(e).__name__}: {e}"
+                full_output = tail
             elapsed = (now_beijing() - started).total_seconds()
             status = "OK" if ok else "FAILED"
             line = f"{today} {started.strftime('%H:%M:%S')} after_hours[{name}] {status} {elapsed:.0f}s {tail[:120]}"
             print(f"\r  [盘后维护] {name} {status} ({elapsed:.0f}s)  ", flush=True)
             _log(line)
+            if not ok:
+                _dump_failure(name, started, full_output)
     finally:
         with _lock:
             _state["running"] = False
@@ -114,7 +140,7 @@ def run_after_hours() -> None:
         if _state["key"] == key or _state["running"]:
             return
         _state.update({"key": key, "running": True})
-    thread = threading.Thread(target=_run_jobs, args=(today,), name="after-hours", daemon=True)
+    thread = threading.Thread(target=_run_jobs, args=(today, phase), name="after-hours", daemon=True)
     thread.start()
 
 

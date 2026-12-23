@@ -248,7 +248,8 @@ scanner/
   database.py               # SQLite CRUD: recommendations, appearances, daily_kline
   config.py                 # ALL thresholds, weights re-exports, env flags (single source)
   config_core.py / config_scoring.py / config_categories.py / config_risk.py / config_tactics.py /
-  config_sources.py / config_historical.py / config_crosssection.py / config_mainboard_launch.py  # 各域真源，由 config.py re-export
+  config_sources.py / config_historical.py / config_crosssection.py / config_mainboard_launch.py /
+  config_main_force.py  # 各域真源，由 config.py re-export
   config_push.py            # 飞书过滤门阈值（A/B 档边界、兜底、节流）
   config_hot_watch.py       # 飙升三段阈值（含改动依据 docstring）
   categories.py             # CATEGORY_REGISTRY: single truth for label/color/priority/suggest
@@ -270,6 +271,7 @@ scanner/
   crosssection_store.py     # ≡ 段落库/次日标签/离线读（不持进程内状态）
   crosssection_daily.py     # ≡ 段日级组：「今日优选池」（每轮现算·准入不排名·不落库）
   mainboard_launch_watch.py # 主板连扳启动点观察区（◆ 段；唯一候选=洗盘池；只写 hit 存档 m033）
+  main_force_watch.py       # 异动追踪观察区（◆ 段；飙升榜前置 60s + f62 资金确认 → m036 存档·同票一行）
   mbl_rules.py              # 主板启动点纯规则（形态分类/洗盘判据/准入/主板域；池与观察共用单源）
   mbl_wash_pool.py          # 主板洗盘池候选（本地K线严格 T-1；盘中零网络；None=数据未就绪）
   mbl_universe.py           # 涨停池候选源（已退出生产路径；仅 backfill 非 --all 与离线研究）

@@ -52,7 +52,7 @@ def test_trigger_after_close(monkeypatch):
     monkeypatch.setattr(ah, "now_beijing", lambda: _now(hour=16))
     monkeypatch.setattr(ah, "is_trading_time", lambda now=None: False)
     started: list[str] = []
-    monkeypatch.setattr(ah, "_run_jobs", lambda today: started.append(today))
+    monkeypatch.setattr(ah, "_run_jobs", lambda today, phase: started.append(today))
     ah.run_after_hours()
     assert ah._state["key"] == "2026-12-14:post"
     for _ in range(100):
@@ -67,7 +67,7 @@ def test_trigger_before_open_retries_previous_day(monkeypatch):
     monkeypatch.setattr(ah, "now_beijing", lambda: _now(hour=8))
     monkeypatch.setattr(ah, "is_trading_time", lambda now=None: False)
     started: list[str] = []
-    monkeypatch.setattr(ah, "_run_jobs", lambda today: started.append(today))
+    monkeypatch.setattr(ah, "_run_jobs", lambda today, phase: started.append(today))
     ah.run_after_hours()
     assert ah._state["key"] == "2026-12-14:pre"
     for _ in range(100):
@@ -82,7 +82,7 @@ def test_once_per_day(monkeypatch):
     monkeypatch.setattr(ah, "now_beijing", lambda: _now(hour=16))
     monkeypatch.setattr(ah, "is_trading_time", lambda now=None: False)
     calls: list[str] = []
-    monkeypatch.setattr(ah, "_run_jobs", lambda today: calls.append(today))
+    monkeypatch.setattr(ah, "_run_jobs", lambda today, phase: calls.append(today))
     ah.run_after_hours()
     ah.run_after_hours()
     ah.run_after_hours()
@@ -106,6 +106,42 @@ def test_fail_open_one_job_failure_continues(monkeypatch):
     monkeypatch.setattr(ah.subprocess, "run", _fake_run)
     monkeypatch.setattr(ah, "now_beijing", lambda: _now(hour=16))
     monkeypatch.setattr(ah, "_log", lambda line: None)
+    monkeypatch.setattr(ah, "_dump_failure", lambda *args: None)
 
     ah._run_jobs("2026-12-14")
     assert len(results) == len(ah.JOBS)  # 失败的任务没有中断后续
+
+
+def test_pre_window_skips_mbl_backfill(monkeypatch, tmp_path):
+    """开盘前窗口不对全主板逐票拉数（避免抢主循环）。"""
+    monkeypatch.setattr(ah, "LOG_DIR", str(tmp_path))
+    calls: list[str] = []
+
+    def _fake_run(cmd, **kw):
+        calls.append(cmd[1])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(ah.subprocess, "run", _fake_run)
+    monkeypatch.setattr(ah, "now_beijing", lambda: _now(hour=8))
+    monkeypatch.setattr(ah, "_log", lambda line: None)
+
+    ah._run_jobs("2026-12-14", "pre")
+    assert all("mbl_backfill_pool" not in c for c in calls)
+    assert any("backfill_kline" in c for c in calls)
+
+
+def test_post_runs_mbl_backfill(monkeypatch, tmp_path):
+    """收盘窗口补当日 bar；开盘前窗口跳过（避免抢主循环）。"""
+    monkeypatch.setattr(ah, "LOG_DIR", str(tmp_path))
+    calls: list[str] = []
+
+    def _fake_run(cmd, **kw):
+        calls.append(cmd[1])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(ah.subprocess, "run", _fake_run)
+    monkeypatch.setattr(ah, "now_beijing", lambda: _now(hour=16))
+    monkeypatch.setattr(ah, "_log", lambda line: None)
+
+    ah._run_jobs("2026-12-14", "post")
+    assert any("mbl_backfill_pool" in c for c in calls)

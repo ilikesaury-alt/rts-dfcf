@@ -558,6 +558,24 @@ def test_live_batch_quotes_fill_missing_snapshot(db):
     assert (row["name"], row["price"], row["percent"]) == ("广博股份", 9.9, 6.5)
     assert row["stage"] == "已启动" and row["unready"] is False
 
+
+def test_live_quote_fills_turnover_and_detail_fills_vol_ratio(db):
+    """f62 快照缺失时，雪球批量报价补换手、单票 detail 补量比（资金仍留空）。"""
+    adapter = _LiveAdapter({"SZ002187": {"name": "广博股份", "current": 10.5, "percent": 6.5, "turnover_rate": 3.4}})
+    details: list[str] = []
+
+    def _detail(symbol):
+        details.append(symbol)
+        return {"volume_ratio": 1.8} if symbol == "SZ002187" else {}
+
+    adapter.fetch_hot_quote_detail = _detail
+    mb.observe(db, adapter, None)
+
+    row = mb._state["rows"][0]
+    assert "量比1.80 换手3.40%" in row["heat"]
+    assert details == ["SZ002187"]
+    assert row["main_net"] is None
+
     block = mb.format_terminal_block()
     assert "— 已启动（今日已拉升·确认）" in block
     assert "行情未就绪" not in block
@@ -596,6 +614,38 @@ def test_live_quote_failure_is_fail_open(db):
     mb.observe(db, _BrokenAdapter(), None)
     assert len(mb._state["rows"]) == 1
     assert mb._state["rows"][0]["unready"] is True
+
+
+def test_snapshot_fields_with_snowball_quotes(db):
+    """f62 快照提供资金/量比/换手，雪球报价覆盖现价/涨幅并重判阶段。"""
+    _insert_flow(db, price=9.3, percent=4.0, main_net=1.0e8, vol_ratio=1.0, turnover=2.0)
+    adapter = _LiveAdapter({"SZ002187": {"name": "广博股份", "current": 10.5, "percent": 6.5}})
+    mb.observe(db, adapter, None)
+
+    row = mb._state["rows"][0]
+    assert (row["price"], row["percent"], row["main_net"]) == (10.5, 6.5, 1.0e8)
+    assert row["stage"] == "已启动"
+    assert "-8.50%" in row["profile"] and "主力+1.00亿" in row["profile"]
+    assert "量比1.00 换手2.00%" in row["heat"]
+
+    block = mb.format_terminal_block()
+    assert "10.50 +6.50%" in block
+    assert "主力+1.00亿" in block
+    payload = mb.snapshot_payload()
+    assert payload["rows"][0]["percent"] == 6.5
+    assert payload["started"] and not payload["pending"]
+
+
+def test_snowball_quote_overrides_stale_pct(db):
+    """雪球报价覆盖 f62 陈旧涨幅：已涨停票按实时涨幅判阶段。"""
+    _insert_flow(db, price=33.2, percent=1.37, main_net=4.55e8)
+    adapter = _LiveAdapter({"SZ002187": {"name": "九阳股份", "current": 36.52, "percent": 10.0}})
+    mb.observe(db, adapter, None)
+
+    row = mb._state["rows"][0]
+    assert (row["price"], row["percent"]) == (36.52, 10.0)
+    assert row["stage"] == "已启动"
+    assert "36.52 +10.00%" in mb.format_terminal_block()
 
 
 def test_heat_profile_counts_board_limitups_and_quote(db):
@@ -781,3 +831,88 @@ def test_archive_stores_display_set_only_and_dropped_rows_freeze(db, monkeypatch
     info = sources._resolve_mbl(db, SimpleNamespace(date="2026-11-26", limit=None))
     assert [r["symbol"] for r in info["rows"]] == second_shown, "AI 素材 = 终端展示集且同顺序"
     assert info["time"] == "10:01:00"
+
+
+# ── 当日进入过（已离池）─────────────────────────────────────────────────────
+
+
+def _two_round_turnover(db, monkeypatch, bump_symbol: str):
+    """首轮展示前 N；次轮抬高 `bump_symbol` 净额，令首轮末位掉出展示。"""
+    from scanner.config import MBL_TOP_N
+
+    clock = [datetime(2026, 11, 26, 10, 0, 0, tzinfo=BEIJING_TZ)]
+    monkeypatch.setattr(mb, "now_beijing", lambda: clock[0])
+    syms = [f"SZ00001{i}" for i in range(MBL_TOP_N + 1)]
+    mb.mbl_wash_pool.wash_pool = lambda conn: _pool_rows(syms)
+    for i, sym in enumerate(syms):
+        _insert_flow(db, symbol=sym, main_net=1.0e8 + (len(syms) - i) * 1.0e6)
+    mb.observe(db, object(), None)
+    first = [r["symbol"] for r in mb._display_rows()]
+
+    clock[0] = datetime(2026, 11, 26, 10, 5, 0, tzinfo=BEIJING_TZ)
+    _insert_flow(db, symbol=bump_symbol, main_net=2.0e8)
+    mb.observe(db, object(), None)
+    return first, [r["symbol"] for r in mb._display_rows()]
+
+
+def test_departed_section_lists_dropped_stock_with_last_seen(db, monkeypatch):
+    first, second = _two_round_turnover(db, monkeypatch, bump_symbol="SZ000015")
+    dropped = next(s for s in first if s not in second)
+
+    block = mb.format_terminal_block()
+    assert "— 当日进入过（已离池，1 只）" in block
+    assert f"· {dropped}" in block
+    assert "最后可见 10:00:00" in block
+    assert [h["symbol"] for h in mb._state["departed"]] == [dropped]
+    assert [h["symbol"] for h in mb.snapshot_payload()["departed"]] == [dropped]
+    assert dropped not in second
+
+
+def test_departed_section_absent_on_first_round(db, monkeypatch):
+    from scanner.config import MBL_TOP_N
+
+    syms = [f"SZ00001{i}" for i in range(MBL_TOP_N)]
+    mb.mbl_wash_pool.wash_pool = lambda conn: _pool_rows(syms)
+    for sym in syms:
+        _insert_flow(db, symbol=sym)
+    mb.observe(db, object(), None)
+
+    assert mb._state["departed"] == []
+    assert "当日进入过" not in mb.format_terminal_block()
+
+
+def test_truncated_previously_displayed_hit_is_marked_departed(db, monkeypatch):
+    """掉出展示上限即「已离池」，即使仍是当前命中票。"""
+    from scanner.config import MBL_TOP_N
+
+    clock = [datetime(2026, 11, 26, 10, 0, 0, tzinfo=BEIJING_TZ)]
+    monkeypatch.setattr(mb, "now_beijing", lambda: clock[0])
+    syms = [f"SZ00001{i}" for i in range(MBL_TOP_N + 1)]
+    mb.mbl_wash_pool.wash_pool = lambda conn: _pool_rows(syms)
+    for i, sym in enumerate(syms):
+        _insert_flow(db, symbol=sym, main_net=1.0e8 + (len(syms) - i) * 1.0e6)
+    mb.observe(db, object(), None)
+
+    clock[0] = datetime(2026, 11, 26, 10, 5, 0, tzinfo=BEIJING_TZ)
+    _insert_flow(db, symbol=syms[-1], main_net=1.025e8)
+    mb.observe(db, object(), None)
+
+    shown = {r["symbol"] for r in mb._display_rows()}
+    hits = {r["symbol"] for r in mb._state["rows"]}
+    truncated = hits - shown
+    assert truncated, "存在被展示上限截断的命中票"
+    assert {h["symbol"] for h in mb._state["departed"]} == truncated
+    assert "当日进入过" in mb.format_terminal_block()
+
+
+def test_departed_rows_not_parsed_as_current_hits(db, monkeypatch):
+    from scanner.ai_digest.panel import parse_mbl_text
+
+    _first, second = _two_round_turnover(db, monkeypatch, bump_symbol="SZ000015")
+    block = mb.format_terminal_block()
+    text = f"## 快照 2026-11-26 10:05\n\n```text\n{block}\n```\n"
+    parsed = parse_mbl_text(text)
+
+    assert parsed is not None
+    assert [r["symbol"] for r in parsed.rows] == second
+    assert not any("最后可见" in r["画像"] for r in parsed.rows)
