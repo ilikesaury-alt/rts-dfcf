@@ -37,6 +37,7 @@ from scanner.backtest import backfill_outcomes
 from scanner.config import (
     AFTERNOON_END,
     DB_PATH,
+    FEISHU_ENABLED,
     FEISHU_SOURCE,
     HIST_DISPLAY_TOP,
     HIST_WATCH_ENABLED,
@@ -466,12 +467,13 @@ def _observe_mainboard_launch(conn, adapter, board_items: list[dict] | None) -> 
         logger.warning("主板启动点观察跳过（不影响主循环）: %s: %s", type(e).__name__, e)
 
 
-def _observe_main_force(conn) -> None:
-    """主力异动观察层接线点：全量 f62 相邻快照增量，异常不影响主循环。"""
+def _observe_main_force(conn, adapter=None) -> None:
+    """主力异动观察层接线点：f62 相邻快照增量 + 次日处置/结果回填，异常不影响主循环。"""
     if not main_force_watch.MF_ENABLED:
         return
     try:
-        main_force_watch.observe(conn)
+        main_force_watch.observe(conn, adapter)
+        main_force_watch.backfill_outcomes(conn)
     except EXTERNAL_FAILURES as e:
         logger.warning("主力异动观察跳过（不影响主循环）: %s: %s", type(e).__name__, e)
 
@@ -614,7 +616,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                 if not xq_raw:
                     _observe_mainboard_launch(conn, adapter, [])
                     _prof.mark("mainboard")
-                    _observe_main_force(conn)
+                    _observe_main_force(conn, adapter)
                     _prof.mark("main_force")
                     print("\r  [!] 飙升榜数据为空，等待刷新...", end="", flush=True)
                     time.sleep(interval)
@@ -642,7 +644,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                 # 主板启动点读到的是新快照（榜空轮在上方单独观察，不落 f62）。
                 _observe_mainboard_launch(conn, adapter, xq_raw or [])
                 _prof.mark("mainboard")
-                _observe_main_force(conn)
+                _observe_main_force(conn, adapter)
                 _prof.mark("main_force")
                 new_faces = res.new_faces
                 momentum = res.momentum
@@ -779,7 +781,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
 
                 # ── v1 回捞独立区（2026-09-16）──
                 # 2026-09-28 起终端区块已隐藏（render_terminal 不再画，用户决策「终端隐藏、
-                # 飞书保留」）；行数据仍照常计算 —— 飞书卡片回捞节与「飞书过门」区的
+                # 飞书保留」）；行数据仍照常计算 —— 飞书卡片与面板 gate 视图的
                 # 「回捞」组仍消费 hist_rows。
                 # 动机：飙升榜天然滞后——好票等上榜单时已涨一截，追进去性价比差。本区把
                 # 「系统自己在前 N 个交易日认可过的票（v1 五桶产出）」拿出来，用一套**只
@@ -865,6 +867,9 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                     if main_force_watch.MF_ENABLED:
                         try:
                             print(main_force_watch.format_terminal_block())
+                            next_day_block = main_force_watch.format_next_day_block()
+                            if next_day_block:
+                                print(next_day_block)
                         except EXTERNAL_FAILURES as e:
                             logger.warning("主力异动块渲染跳过（不影响主循环）: %s: %s", type(e).__name__, e)
                 _prof.mark("display")
@@ -890,7 +895,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                         print(f"    [!] 公告预取跳过: {type(e).__name__}: {e}", flush=True)
 
                 log_results(new_faces, momentum + rebound_list + short_term_list)
-                if not no_feishu:
+                if not no_feishu and FEISHU_ENABLED:
                     # 默认只推横截面 ≡ 区；RTS_FEISHU_SOURCE=view 显式回旧四区卡片。
                     # 取一次传给推送层，判空/去重/渲染全以它为准（无推荐时段横截面照推）。
                     cs_payload = _feishu_payload(crosssection.CS_ENABLED)

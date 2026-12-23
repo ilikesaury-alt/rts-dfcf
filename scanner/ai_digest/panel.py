@@ -121,8 +121,13 @@ _CROSSSECTION_ROW_RE = re.compile(
     # 动向词表（量价齐升/稳步走强/反复放量/放量滞涨/一致回落/动向不明）皆不含
     # 符号数字、也不等于「同步」⇒ 可选段不会把「动向」误读成「相对强度」
     # （否则画像缺该段但带「近K轮新增」时，贪婪匹配会整段错位一格）。
-    r"(?:" + _CS_SEP + r"(?P<rel>[^·，；|\s]*[+\-]\d[^·，；|\s]*|同步))?"
-    + _CS_SEP + r"(?P<motion>[^·，；|\s]+)" + _CS_SEP + r"(?P<flow>[^·，；|\s]+)"
+    r"(?:"
+    + _CS_SEP
+    + r"(?P<rel>[^·，；|\s]*[+\-]\d[^·，；|\s]*|同步))?"
+    + _CS_SEP
+    + r"(?P<motion>[^·，；|\s]+)"
+    + _CS_SEP
+    + r"(?P<flow>[^·，；|\s]+)"
     r"(?:" + _CS_SEP + r"近(?P<delta_rounds>\d+)轮(?P<delta>[^·，；|\s]+))?"
     r"(?:" + _CS_SEP + r"重进(?P<reentries>\d+)次)?\s*$"
 )
@@ -137,7 +142,13 @@ _CROSSSECTION_ENTRY_RE = re.compile(
 #: 横截面区的列（供素材构建与「一只票一行」的核对视图使用；与 `crosssection.COLS_CS`
 #: 除 `#` 外同名 —— 数字列已撤出终端/面板，仍落库供离线回查）。
 COLS_CROSSSECTION: tuple[str, ...] = (
-    "代码", "名称", "现价", "涨幅", "轮次", "分节", "画像",
+    "代码",
+    "名称",
+    "现价",
+    "涨幅",
+    "轮次",
+    "分节",
+    "画像",
 )
 
 
@@ -246,6 +257,7 @@ def limit_per_region(snap: PanelSnapshot, limit: int | None) -> PanelSnapshot:
             if r.rows
         ),
     )
+
 
 def exclude_regions(snap: PanelSnapshot, keywords: tuple[str, ...] | list[str]) -> PanelSnapshot:
     """按区标题关键字排除区（`load_panel_md` 剔除横截面区的单源实现）。
@@ -413,7 +425,7 @@ def parse_panel_text(text: str) -> PanelSnapshot | None:
             continue
 
         # 数据行：首列是序号。**只有长得像数据行却解析失败才计 dropped** ——
-        # 口径说明/分隔线/飞书过门那几行本来就不是表格行，算进 dropped 会把
+        # 口径说明/分隔线那几行本来就不是表格行，算进 dropped 会把
         # 「解析器坏了」和「这行不是数据」混成一个数，告警就没人看了。
         if cur_spec is None or not _DATA_ROW_RE.match(line):
             continue

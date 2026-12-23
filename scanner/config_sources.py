@@ -18,8 +18,10 @@ FEISHU_TOP_N = 10  # 飞书卡片精选池展示条数（去重/门控同源，�
 
 # 飞书卡片数据源（2026-12-05）：默认 `crosssection` = 2026-11-27 起的生产口径（只推 ≡ 区）。
 # `RTS_FEISHU_SOURCE=view` 显式回到旧 ScanView 四区卡片（含 push_gate），是真正的回滚杠杆；
-# 此前 `RTS_PUSH_GATE=0` 被误传为回滚开关，实际只影响终端过门区。
+# 此前 `RTS_PUSH_GATE=0` 被误传为回滚开关，实际只影响面板 gate 视图（终端过门区已移除）。
 FEISHU_SOURCE = os.environ.get("RTS_FEISHU_SOURCE", "crosssection").strip().lower()
+# 飞书总闸（2026-12-23 用户决策：关闭飞书推送；RTS_FEISHU=1 可显式恢复）。
+FEISHU_ENABLED = _env_flag("RTS_FEISHU", False)
 
 # ── 行情增强数据（涨停池 AKShare + 个股资金流自实现直连 push2delay）──
 # 开关：环境变量可覆盖（RTS_ENABLE_ZT_POOL / RTS_ENABLE_FUND_FLOW），0/1/false/true
@@ -291,6 +293,7 @@ __all__ = [
     "FEISHU_MIN_INTERVAL",
     "FEISHU_TOP_N",
     "FEISHU_SOURCE",
+    "FEISHU_ENABLED",
     "ENABLE_ZT_POOL",
     "ENABLE_FUND_FLOW",
     "FUND_FLOW_HOST",

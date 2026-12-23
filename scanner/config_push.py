@@ -57,7 +57,7 @@ from scanner.config_core import _env_flag
 from scanner.config_scoring import CATEGORY_HIT_RATE_DEFAULT
 
 # ── 开关 ──
-# 总闸：RTS_PUSH_GATE=0 关掉类别先验门（终端过门观察区 + 面板 gate 视图）。
+# 总闸：RTS_PUSH_GATE=0 关掉类别先验门（面板 gate 视图；终端过门区 2026-12-23 已移除）。
 # ⚠ 2026-11-27 起生产飞书只推 ≡ 横截面、不读 ScanView ⇒ 本开关**不再**改变飞书卡片；
 #   要回旧四区卡片请用 `RTS_FEISHU_SOURCE=view`；停推用 `--no-feishu` / `RTS_CROSSSECTION=0`。
 PUSH_GATE_ENABLED = _env_flag("RTS_PUSH_GATE", True)

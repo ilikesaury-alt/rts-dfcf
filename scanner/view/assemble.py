@@ -220,7 +220,7 @@ def build_scan_view(
     if not today_recs:
         # 三段由调用方独立取数，不依赖今日推荐。三段全空时维持旧行为（返回 None，
         # 不打一张只有标题的空屏）；有任何一段有内容则返回「空主线」视图。
-        # hist_rows 终端已隐藏，不作为触发条件（避免屏幕只剩过门区的回捞组）。
+        # hist_rows 终端已隐藏，不作为触发条件（避免屏幕只剩回捞组）。
         if not (hot_rows or offboard_rows or onboard_rows):
             return None
         _weak_empty = weak

@@ -847,6 +847,7 @@ _HOT_QUOTE_FIELDS = (
     "current",
     "percent",
     "chg",
+    "open",
     "volume",
     "amount",
     "turnover_rate",

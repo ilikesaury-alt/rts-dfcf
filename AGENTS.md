@@ -96,8 +96,8 @@ python -m scanner.hot_watch --offline-demo   # 12 条内置样本逐条核对，
   通过 = ¬否决 ∧ 分级≥兜底档；分级 = CATEGORY_HIT_RATE（表外→C）；兜底(C) = 榜内热度
   （v1 rank≤40 / 飙升 streak≥3∨排名跃升≥30 / 回捞·榜外量比≥2）；
   否决 = 资金流出 ∨ 5日累计≥OVERHEAT_ACCUM_MAX ∨ 风险硬信号；节流 300s。
-  纯展示层（不写库/不进回测）；`RTS_PUSH_GATE=0` 只关终端过门区，旧飞书口径用 `RTS_FEISHU_SOURCE=view` 恢复。
-  ⚠ 2026-11-27 起生产飞书只推 ≡ 横截面；终端「◆ 飞书过门」仅类别过门观察，非推送预览。
+  纯展示层（不写库/不进回测）；`RTS_PUSH_GATE=0` 只关面板 gate 视图（终端过门区 2026-12-23 已移除），
+  旧飞书口径用 `RTS_FEISHU_SOURCE=view` 恢复。⚠ 2026-11-27 起生产飞书只推 ≡ 横截面。
 - **schema 迁移**走版本化清单（`scanner/db/migrations.py`）：`MIGRATIONS` **末尾追加**
   `Migration(id, desc, check, up)`，id `mXXX_简述` 递增，**发布后不得改名/删除**。
   `check()` 判已满足（存量库靠它回填账本）；`up()` 失败 → 回滚 + 原样上抛 + 不写账本
@@ -271,7 +271,7 @@ scanner/
   crosssection_store.py     # ≡ 段落库/次日标签/离线读（不持进程内状态）
   crosssection_daily.py     # ≡ 段日级组：「今日优选池」（每轮现算·准入不排名·不落库）
   mainboard_launch_watch.py # 主板连扳启动点观察区（◆ 段；唯一候选=洗盘池；只写 hit 存档 m033）
-  main_force_watch.py       # 异动追踪观察区（◆ 段；飙升榜前置 60s + f62 资金确认 → m036 存档·同票一行）
+  main_force_watch.py / tencent_quotes.py  # 异动追踪（◆ 段；腾讯外盘/内盘差分触发 + f62 门 → m036 存档；tencent_quotes=盘中 flow_net 源）
   mbl_rules.py              # 主板启动点纯规则（形态分类/洗盘判据/准入/主板域；池与观察共用单源）
   mbl_wash_pool.py          # 主板洗盘池候选（本地K线严格 T-1；盘中零网络；None=数据未就绪）
   mbl_universe.py           # 涨停池候选源（已退出生产路径；仅 backfill 非 --all 与离线研究）
