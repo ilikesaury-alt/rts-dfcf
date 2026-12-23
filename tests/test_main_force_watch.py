@@ -52,7 +52,6 @@ def _reset(monkeypatch):
     monkeypatch.setattr(mf, "is_trading_time", lambda now=None: True)
     monkeypatch.setattr(mf, "now_beijing", lambda: now_box["now"])
     monkeypatch.setattr(mf, "_live_quotes", lambda: {})
-    monkeypatch.setattr(mf, "_fetch_flow_quotes", lambda symbols: {})
     yield now_box
 
 
@@ -148,8 +147,6 @@ def test_adjacent_surge_records_event_and_persists(db, _reset):
     ev = next(iter(mf._state["events"].values()))
     assert ev["delta"] == 5.0e7
     assert ev["main_net"] == 1.5e8
-    assert ev["flow_net"] == 1.5e8
-    assert ev["delta_source"] == "f62"
     assert ev["prior_super_sum"] == pytest.approx(2.4e8)
     assert ev["super_sum_3d"] == pytest.approx(3.6e8)
     block = mf.format_terminal_block()
@@ -204,20 +201,20 @@ def test_outflow_not_recorded(db, _reset):
 
 def test_long_gap_rebaselines_without_event(db, _reset):
     """东财停更/恢复造成的跨时段累计差额不得当成 5 分钟增量；连续档同步清零。"""
-    _put_flow(db, main_net=1.0e8, updated="2026-12-22T09:30:00+08:00")
+    _put_flow(db, main_net=1.0e8, super_net=1.5e8, updated="2026-12-22T09:30:00+08:00")
     mf.observe(db)
     _reset["now"] = datetime(2026, 12, 22, 10, 0, 0, tzinfo=BEIJING_TZ)
-    _put_flow(db, main_net=1.6e8, updated="2026-12-22T10:00:00+08:00")
+    _put_flow(db, main_net=1.6e8, super_net=1.5e8, updated="2026-12-22T10:00:00+08:00")
     mf.observe(db)
     assert mf._state["events"] == {}
 
     _reset["now"] = datetime(2026, 12, 22, 10, 5, 0, tzinfo=BEIJING_TZ)
-    _put_flow(db, main_net=2.05e8, updated="2026-12-22T10:05:00+08:00")
+    _put_flow(db, main_net=2.05e8, super_net=1.5e8, updated="2026-12-22T10:05:00+08:00")
     mf.observe(db)
     assert mf._state["events"] == {}, "重设基准后第一档正增量只记 streak=1"
 
     _reset["now"] = datetime(2026, 12, 22, 10, 10, 0, tzinfo=BEIJING_TZ)
-    _put_flow(db, main_net=2.55e8, updated="2026-12-22T10:10:00+08:00")
+    _put_flow(db, main_net=2.55e8, super_net=1.5e8, updated="2026-12-22T10:10:00+08:00")
     mf.observe(db)
     assert len(mf._state["events"]) == 1
     ev = next(iter(mf._state["events"].values()))
@@ -294,13 +291,13 @@ def test_disabled_skips_observe_and_block(db, monkeypatch):
 
 def test_relative_thresholds_and_cumulative_gate(db, _reset):
     """相对下限（占流通/占额）、累计 <= 0、非主板/创业板均不记事件。"""
-    # 占流通 0.08% < 0.10%
-    _trigger(db, _reset, symbol="SZ300002", float_cap=5.0e10)
+    # 占流通 0.05% < 0.10%
+    _trigger(db, _reset, symbol="SZ300002", float_cap=1.0e11)
     assert ("SZ300002", "10:05:00") not in mf._state["events"]
 
-    # 占额 0.8% < 1.0%
+    # 占额 0.50% < 1.00%
     _reset["now"] = datetime(2026, 12, 22, 10, 10, 0, tzinfo=BEIJING_TZ)
-    _trigger(db, _reset, symbol="SZ300003", amount=5.0e9)
+    _trigger(db, _reset, symbol="SZ300003", amount=1.0e10)
     assert ("SZ300003", "10:05:00") not in mf._state["events"]
 
     # 累计主力净额仍为负（单笔反抽）
@@ -323,15 +320,15 @@ def test_relative_thresholds_and_cumulative_gate(db, _reset):
     assert ("SZ002086", "10:05:00") in mf._state["events"]
 
 
-def test_vol_flag_and_super_ratio_only_label(db, _reset):
-    """高量比只标 ⚠ 不剔除；超大单占比仅展示，不再作当日硬门；缺 super_net fail-open。"""
+def test_vol_flag_label_and_super_ratio_gate(db, _reset):
+    """高量比只标 ⚠ 不剔除；超大单/主力 <0.5 排除；缺 super_net fail-open。"""
     _trigger(db, _reset, symbol="SZ300011", vol_ratio=2.5)
     assert ("SZ300011", "10:05:00") in mf._state["events"]
     assert "⚠高量比" in mf.format_terminal_block()
 
     _reset["now"] = datetime(2026, 12, 22, 10, 10, 0, tzinfo=BEIJING_TZ)
     _trigger(db, _reset, symbol="SZ300012", super_net=4.0e7)
-    assert ("SZ300012", "10:05:00") in mf._state["events"]
+    assert ("SZ300012", "10:05:00") not in mf._state["events"]
 
     _reset["now"] = datetime(2026, 12, 22, 10, 20, 0, tzinfo=BEIJING_TZ)
     _put_flow(db, symbol="SZ300013", main_net=0.9e8, super_net=None, updated="2026-12-22T10:20:00+08:00")
@@ -681,54 +678,6 @@ def test_backfill_outcomes_low_open_and_stop(db, _reset):
     assert rows["SZ002086"]["next_open"] == 10.2 and rows["SZ002086"]["next_close"] == 10.1
     assert rows["SZ300001"]["next_open"] == 10.6 and rows["SZ300001"]["next_close"] == 9.8
     assert rows["SZ002086"]["exit_rule"] is None and rows["SZ300001"]["exit_rule"] is None
-
-
-def test_tencent_flow_delta_triggers_independent_of_f62_diff(db, _reset, monkeypatch):
-    """盘中增量由腾讯外盘/内盘累计差分触发（f62 main_net 不变也能在 2 档确认后触发）。"""
-    now_box = _reset
-    quotes = {
-        "SZ300001": {
-            "name": "测试股",
-            "price": 10.0,
-            "percent": 4.0,
-            "high": 10.5,
-            "low": 9.8,
-            "amount": 5.0e8,
-            "float_cap": 5.0e9,
-            "turnover": 3.0,
-            "vol_ratio": 1.5,
-            "flow_net": 5.0e7,
-        }
-    }
-
-    def fake_fetch(symbols):
-        out = {}
-        for s in symbols:
-            if s in quotes:
-                q = dict(quotes[s])
-                q["ts"] = now_box["now"].timestamp()
-                out[s] = q
-        return out
-
-    monkeypatch.setattr(mf, "_fetch_flow_quotes", fake_fetch)
-    _put_flow(db, symbol="SZ300001", main_net=1.0e8, updated="2026-12-22T10:00:00+08:00")
-    mf.observe(db)
-    _reset["now"] = datetime(2026, 12, 22, 10, 4, 0, tzinfo=BEIJING_TZ)
-    _put_flow(db, symbol="SZ300001", main_net=1.0e8, updated="2026-12-22T10:04:00+08:00")
-    quotes["SZ300001"]["flow_net"] = 6.0e7
-    mf.observe(db)
-    assert mf._state["events"] == {}
-    _reset["now"] = datetime(2026, 12, 22, 10, 5, 0, tzinfo=BEIJING_TZ)
-    _put_flow(db, symbol="SZ300001", main_net=1.0e8, updated="2026-12-22T10:05:00+08:00")
-    quotes["SZ300001"]["flow_net"] = 1.1e8
-    mf.observe(db)
-    ev = mf._state["events"][("SZ300001", "10:05:00")]
-    assert ev["delta"] == 5.0e7
-    assert ev["main_net"] == 1.0e8
-    assert ev["flow_net"] == 1.1e8
-    assert ev["delta_source"] == "tencent"
-    assert ev["intraday_pos"] == pytest.approx((10.0 - 9.8) / (10.5 - 9.8) * 100.0, abs=0.01)
-    assert mf._state["flow_source"] == "tencent"
 
 
 def test_min_trigger_pct_gate(db, _reset):

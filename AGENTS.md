@@ -271,7 +271,7 @@ scanner/
   crosssection_store.py     # ≡ 段落库/次日标签/离线读（不持进程内状态）
   crosssection_daily.py     # ≡ 段日级组：「今日优选池」（每轮现算·准入不排名·不落库）
   mainboard_launch_watch.py # 主板连扳启动点观察区（◆ 段；唯一候选=洗盘池；只写 hit 存档 m033）
-  main_force_watch.py / tencent_quotes.py  # 异动追踪（◆ 段；腾讯外盘/内盘差分触发 + f62 门 → m036 存档；tencent_quotes=盘中 flow_net 源）
+  main_force_watch.py       # 主力异动追踪（◆ 段；东财 f62 主力净额增量触发 + 次日 10:00 处置 → m036~m039 存档）
   mbl_rules.py              # 主板启动点纯规则（形态分类/洗盘判据/准入/主板域；池与观察共用单源）
   mbl_wash_pool.py          # 主板洗盘池候选（本地K线严格 T-1；盘中零网络；None=数据未就绪）
   mbl_universe.py           # 涨停池候选源（已退出生产路径；仅 backfill 非 --all 与离线研究）

@@ -209,7 +209,6 @@ class TestMigrationCatalog:
             "m037_main_force_last_net",
             "m038_main_force_outcome",
             "m039_main_force_gates",
-            "m040_main_force_flow_source",
         ]
 
     def test_every_migration_has_desc(self):

@@ -3,24 +3,21 @@
 ## 目标口径（2026-12-23 重设计，用户决策）
 
 当日盘中买 → 次日看走势强度卖，快进快出。系统只保留一条主链：
-观察（飙升榜前置）→ 资金确认（统一腾讯口径：盘中触发与累计方向都用
-`(外盘−内盘)×100×均价`；东财 f62 仅作超大单标注与跨日先验）→
-入场记录 → 次日 10:00 判定 → 结果回填。
+观察（飙升榜前置）→ 资金确认（东财 f62 主力净额相邻快照增量，与超大单、
+跨日先验同源同口径）→ 入场记录 → 次日 10:00 判定 → 结果回填。
 
 ## 信号定义
 
 - 股票池：沪深主板 + 创业板（`SH60xxxx` / `SZ00xxxx` / `SZ30xxxx`），剔 ST/退市；
   科创板、北交所、ETF、港股不入池（前置与资金两侧同一正则 `_A_SHARE_RE`）。
-- 盘中触发增量 `Δflow_net`（腾讯 `(外盘−内盘)×100×均价` 相邻快照差分，约 1 分钟级；
-  腾讯整批不可用时回落东财 f62 `main_net` 差分，事件标 `delta_source=f62`）。
-- 触发量相对化（阈值按腾讯口径重标，单源见 `config_main_force`）：
+- 盘中触发增量 `Δmain_net`（东财 f62 主力净额相邻快照差分，约 5 分钟一笔）。
+- 触发量相对化（阈值单源见 `config_main_force`）：
   `Δ ≥ MF_SURGE_MIN` 且 `Δ/float_cap ≥ MF_MIN_DELTA_RATIO_CAP`
   且 `Δ/amount ≥ MF_MIN_DELTA_RATIO_AMOUNT`。
-- 累计净主动买（腾讯 `flow_net`）必须 `> MF_MIN_CUM_FLOW_NET`：
-  排除大额流出中的单笔反抽（2026-12-23 实测天孚通信 -2.27 亿、常山北明 -1.80 亿
-  却因单次增量触发）。
-- 东财 f62 的 `main_net` / `super_net` 只做行内标注（超大单占比），不作当日硬门；
-  量比 `≥ MF_FAKE_VOL_RATIO` 仅标 ⚠（样本依据弱，不硬剔）。
+- 累计主力净额必须 `> MF_MIN_CUM_MAIN_NET`，且超大单/主力 `≥ MF_FAKE_SUPER_RATIO`
+  （真假流入门，缺值 fail-open）：排除大额流出中的单笔反抽（2026-12-23 实测
+  天孚通信 -2.27 亿、常山北明 -1.80 亿却因单次增量触发）。
+- 量比 `≥ MF_FAKE_VOL_RATIO` 仅标 ⚠（样本依据弱，不硬剔）。
 - 买入可行性：触发时涨幅 `≥ 板块涨停 × MF_LIMIT_UP_NEAR` 不记事件。
 - 第二版（2026-12-23）：① 日级连续流入先验——信号日前 `MF_PRIOR_DAYS` 个交易日
   超大单净额均 > 0（`market_extra_cache` 每日快照，零新增请求；历史缺失按不满足处理）；
@@ -60,13 +57,14 @@ import sqlite3
 from datetime import date, datetime, timedelta
 from typing import Any, Mapping
 
-from scanner import crosssection, tencent_quotes
+from scanner import crosssection
 from scanner.config import (
     BEIJING_TZ,
     HOT_LIMIT_PCT_GEM,
     HOT_LIMIT_PCT_MAIN,
     MF_CONFIRM_ROUNDS,
     MF_ENABLED,
+    MF_FAKE_SUPER_RATIO,
     MF_FAKE_VOL_RATIO,
     MF_KEEP_DAYS,
     MF_LIMIT_UP_NEAR,
@@ -74,7 +72,7 @@ from scanner.config import (
     MF_MAX_INTRADAY_POS,
     MF_MID_CAP_MAX,
     MF_MID_CAP_MIN,
-    MF_MIN_CUM_FLOW_NET,
+    MF_MIN_CUM_MAIN_NET,
     MF_MIN_DELTA_RATIO_AMOUNT,
     MF_MIN_DELTA_RATIO_CAP,
     MF_MIN_TRIGGER_PCT,
@@ -115,9 +113,6 @@ _EVENT_COLUMNS = (
     "turnover",
     "super_net",
     "last_main_net",
-    "flow_net",
-    "last_flow_net",
-    "delta_source",
     "peak_price",
     "last_price",
     "last_percent",
@@ -145,7 +140,7 @@ _EVENT_COLUMNS = (
 _EVENT_SELECT = (
     "SELECT symbol, first_time, name, delta, main_net, main_pct,"
     " first_price, first_percent, amount, float_cap, vol_ratio,"
-    " turnover, super_net, last_main_net, flow_net, last_flow_net, delta_source,"
+    " turnover, super_net, last_main_net,"
     " peak_price, last_price, last_percent, last_seen,"
     " intraday_pos, prior_super_sum, super_sum_3d,"
     " next_date, next_open, next_high, next_low, next_close,"
@@ -158,15 +153,14 @@ _UPSERT_EVENT = (
     "INSERT INTO main_force_surge("
     " date, symbol, first_time, name, delta, main_net, main_pct,"
     " first_price, first_percent, amount, float_cap, vol_ratio,"
-    " turnover, super_net, last_main_net, flow_net, last_flow_net, delta_source,"
+    " turnover, super_net, last_main_net,"
     " peak_price, last_price, last_percent, last_seen,"
     " intraday_pos, prior_super_sum, super_sum_3d, updated_at)"
-    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
     " ON CONFLICT(date, symbol, first_time) DO UPDATE SET"
     "  name=COALESCE(main_force_surge.name, excluded.name),"
     "  peak_price=excluded.peak_price,"
     "  last_main_net=excluded.last_main_net,"
-    "  last_flow_net=excluded.last_flow_net,"
     "  last_price=excluded.last_price,"
     "  last_percent=excluded.last_percent,"
     "  last_seen=excluded.last_seen,"
@@ -181,7 +175,6 @@ def _empty_state() -> dict[str, Any]:
         "sample": 0,
         "prev": {},
         "streak": {},
-        "flow_source": "",
         "events": {},
         "new_keys": [],
         "prewatched": {},
@@ -282,9 +275,6 @@ def _persist_events(conn: Any, date_str: str, events: list[dict[str, Any]], stam
                 _num(e.get("turnover")),
                 _num(e.get("super_net")),
                 _num(e.get("last_main_net")),
-                _num(e.get("flow_net")),
-                _num(e.get("last_flow_net")),
-                e.get("delta_source") or "f62",
                 _num(e.get("peak_price")),
                 _num(e.get("last_price")),
                 _num(e.get("last_percent")),
@@ -312,6 +302,15 @@ def _is_limit_up(symbol: str, percent: Any) -> bool:
     return x is not None and x >= near_limit_pct(symbol, MF_LIMIT_UP_NEAR)
 
 
+def _super_weak(payload: Mapping[str, Any]) -> bool:
+    """超大单占比门：超大单净额/主力净额 < 阈值；缺值 fail-open（False = 通过）。"""
+    main_net = _num(payload.get("main_net"))
+    super_net = _num(payload.get("super_net"))
+    if main_net is None or main_net <= 0 or super_net is None:
+        return False
+    return super_net / main_net < MF_FAKE_SUPER_RATIO
+
+
 def _passes_relative(delta: float, payload: Mapping[str, Any]) -> bool:
     """相对触发下限：占流通市值 / 占当日成交额；缺字段按 fail-open 不拦。"""
     float_cap = _num(payload.get("float_cap"))
@@ -331,13 +330,13 @@ def _event_passes(conn: Any, ev: Mapping[str, Any], day: str) -> bool:
         return False
     if not _passes_relative(delta, {"float_cap": ev.get("float_cap"), "amount": ev.get("amount")}):
         return False
-    flow_net = _num(ev.get("flow_net"))
-    if flow_net is None:
-        flow_net = _num(ev.get("main_net"))
-    if flow_net is None or flow_net <= MF_MIN_CUM_FLOW_NET:
+    main_net = _num(ev.get("main_net"))
+    if main_net is None or main_net <= MF_MIN_CUM_MAIN_NET:
         return False
     pct = _num(ev.get("first_percent"))
     if pct is not None and pct < MF_MIN_TRIGGER_PCT:
+        return False
+    if _super_weak({"main_net": main_net, "super_net": ev.get("super_net")}):
         return False
     if MF_PRIOR_DAYS > 0 and ev.get("prior_super_sum") is None:
         ok, _ = _prior_daily_inflow(conn, sym, day)
@@ -511,9 +510,6 @@ def _new_event(
     q = quote or {}
     price = _first_pos(q.get("price"), payload.get("price"))
     percent = _first_num(q.get("percent"), payload.get("percent"))
-    flow_net = _num(payload.get("flow_net"))
-    if flow_net is None:
-        flow_net = _num(payload.get("main_net"))
     return {
         "symbol": sym,
         "first_time": stamp,
@@ -529,9 +525,6 @@ def _new_event(
         "turnover": _num(payload.get("turnover")),
         "super_net": _num(payload.get("super_net")),
         "last_main_net": _num(payload.get("main_net")),
-        "flow_net": flow_net,
-        "last_flow_net": flow_net,
-        "delta_source": str(payload.get("delta_source") or "f62"),
         "peak_price": price,
         "last_price": price,
         "last_percent": percent,
@@ -555,9 +548,6 @@ def _refresh_events(
         net = _num(payload.get("main_net"))
         if net is not None:
             ev["last_main_net"] = net
-        flow = _num(payload.get("flow_net"))
-        if flow is not None:
-            ev["last_flow_net"] = flow
         price = _first_pos(quote.get("price"), payload.get("price"))
         pct = _first_num(quote.get("percent"), payload.get("percent"))
         if price is None:
@@ -597,70 +587,20 @@ def observe_prewatch(conn: Any, xq_raw: list[dict] | None) -> None:
     _state.update({"time": stamp, "new_pre": new_pre})
 
 
-def _fetch_flow_quotes(symbols: list[str]) -> dict[str, dict[str, Any]]:
-    """腾讯盘中快照（外盘/内盘）；失败返回 {}，由调用方回落东财 f62 快照差分。"""
-    if not symbols:
-        return {}
-    try:
-        return tencent_quotes.fetch_tencent_quotes(symbols)
-    except EXTERNAL_FAILURES as e:
-        logger.warning("腾讯盘中行情失败（回落东财快照差分）: %s: %s", type(e).__name__, e)
-        return {}
-
-
-def _build_intraday_snapshot(
-    f62_snap: Mapping[str, tuple[dict[str, Any], float]],
-) -> tuple[dict[str, tuple[dict[str, Any], float]], str]:
-    """合并腾讯盘中快照与东财 f62 快照。
-
-    腾讯提供 `flow_net`（累计主动净买额 = (外盘−内盘)×100×均价）与实时价量；
-    东财 f62 的 main_net/super_net 等字段仅保留作超大单标注。
-    腾讯整批不可用时全部回落 `flow_net = main_net`（原东财差分口径）。
-    """
-    symbols = [s for s in f62_snap if _A_SHARE_RE.match(s)]
-    tq = _fetch_flow_quotes(symbols)
-    use_tx = bool(tq)
-    out: dict[str, tuple[dict[str, Any], float]] = {}
-    for sym, (fp, fts) in f62_snap.items():
-        merged = dict(fp)
-        q = tq.get(sym)
-        if q is not None:
-            for key in ("name", "price", "percent", "high", "low", "amount", "float_cap", "turnover", "vol_ratio"):
-                if q.get(key) is not None:
-                    merged[key] = q[key]
-            merged["flow_net"] = q.get("flow_net")
-            merged["delta_source"] = "tencent"
-            out[sym] = (merged, q.get("ts") or fts)
-        elif not use_tx:
-            merged["flow_net"] = _num(merged.get("main_net"))
-            merged["delta_source"] = "f62"
-            out[sym] = (merged, fts)
-        else:
-            merged["flow_net"] = None
-            merged["delta_source"] = "tencent"
-            out[sym] = (merged, fts)
-    return out, ("tencent" if use_tx else "f62")
-
-
 def observe(conn: Any, adapter: Any = None) -> None:
-    """逐轮观察：腾讯盘中增量触发（累计方向同口径）+ f62 标注 → 刷新事件/次日处置 → 落库。"""
+    """逐轮观察：东财 f62 相邻快照增量触发 → 刷新事件/次日处置 → 落库。"""
     if not MF_ENABLED or not is_trading_time():
         return
     now = now_beijing()
     today = now.date().isoformat()
     stamp = now.strftime("%H:%M:%S")
     _roll_state(conn, today)
-    f62_snap = _load_snapshot(conn, today)
+    snap = _load_snapshot(conn, today)
     live = dict(_live_quotes())
-    _refresh_next_day(conn, adapter, today, stamp, f62_snap, live)
-    if not f62_snap:
+    _refresh_next_day(conn, adapter, today, stamp, snap, live)
+    if not snap:
         _state["time"] = stamp
         return
-    snap, flow_source = _build_intraday_snapshot(f62_snap)
-    if _state.get("flow_source") != flow_source:
-        _state["prev"].clear()
-        _state["streak"].clear()
-        _state["flow_source"] = flow_source
     prev: dict[str, tuple[float, float]] = _state["prev"]
     streak: dict[str, int] = _state["streak"]
     events: dict[tuple[str, str], dict[str, Any]] = _state["events"]
@@ -670,30 +610,32 @@ def observe(conn: Any, adapter: Any = None) -> None:
         name = str(payload.get("name") or "")
         if is_st(name) or not _A_SHARE_RE.match(sym):
             continue
-        flow_net = _num(payload.get("flow_net"))
-        if flow_net is None:
+        net = _num(payload.get("main_net"))
+        if net is None:
             continue
         base = prev.get(sym)
         if base is None:
-            prev[sym] = (flow_net, updated_ts)
+            prev[sym] = (net, updated_ts)
             continue
         base_net, base_ts = base
         if updated_ts <= base_ts:
             continue
         gap = updated_ts - base_ts
-        prev[sym] = (flow_net, updated_ts)
+        prev[sym] = (net, updated_ts)
         if gap > MF_MAX_DELTA_GAP_SEC:
             streak[sym] = 0
             continue
-        delta = flow_net - base_net
+        delta = net - base_net
         streak[sym] = streak.get(sym, 0) + 1 if delta > 0 else 0
         if delta < MF_SURGE_MIN or streak[sym] < MF_CONFIRM_ROUNDS:
             continue
         if sym in seen:
             continue
-        if flow_net <= MF_MIN_CUM_FLOW_NET:
+        if net <= MF_MIN_CUM_MAIN_NET:
             continue
         if not _passes_relative(delta, payload):
+            continue
+        if _super_weak(payload):
             continue
         pct = _first_num(live.get(sym, {}).get("percent"), payload.get("percent"))
         if pct is None or pct < MF_MIN_TRIGGER_PCT:
@@ -918,7 +860,7 @@ def backfill_outcomes(conn: Any, today: str | None = None) -> int:
     try:
         rows = conn.execute(
             "SELECT date, symbol, first_time, name, delta, main_net, first_percent,"
-            " first_price, last_price, float_cap, amount, super_net, flow_net, prior_super_sum"
+            " first_price, last_price, float_cap, amount, super_net, prior_super_sum"
             " FROM main_force_surge"
             " WHERE outcome_at IS NULL AND date < ?",
             (today,),
@@ -945,7 +887,6 @@ def backfill_outcomes(conn: Any, today: str | None = None) -> int:
         float_cap,
         amount,
         super_net,
-        flow_net,
         prior_super_sum,
     ) in rows:
         d = str(d)
@@ -961,7 +902,6 @@ def backfill_outcomes(conn: Any, today: str | None = None) -> int:
                 "float_cap": float_cap,
                 "amount": amount,
                 "super_net": super_net,
-                "flow_net": flow_net,
                 "prior_super_sum": prior_super_sum,
             },
             d,
@@ -1114,20 +1054,15 @@ def _super_ratio(ev: Mapping[str, Any]) -> float | None:
     return super_net / main_net
 
 
-def _cum_flow(ev: Mapping[str, Any]) -> float | None:
-    """事件累计净主动买（与 delta 同源；旧行无 flow_net 时回落东财 main_net）。"""
-    v = _num(ev.get("flow_net"))
-    return v if v is not None else _num(ev.get("main_net"))
+def _cum_main_net(ev: Mapping[str, Any]) -> float | None:
+    """事件触发时的累计主力净额（东财 f62，与 delta 同源）。"""
+    return _num(ev.get("main_net"))
 
 
 def _follow_net_delta(ev: Mapping[str, Any]) -> float | None:
-    """首次异动后的累计净流入变化（正 = 继续流入，负 = 回吐/流出）。"""
-    first = _num(ev.get("flow_net"))
-    if first is None:
-        first = _num(ev.get("main_net"))
-    last = _num(ev.get("last_flow_net"))
-    if last is None:
-        last = _num(ev.get("last_main_net"))
+    """首次异动后的累计主力净额变化（正 = 继续流入，负 = 回吐/流出）。"""
+    first = _num(ev.get("main_net"))
+    last = _num(ev.get("last_main_net"))
     if first is None or last is None:
         return None
     return last - first
@@ -1196,7 +1131,7 @@ def _row_line(idx: int, row: Mapping[str, Any]) -> str:
         f" | Δ{_fmt_money_bare(_num(ev.get('delta')))}"
         f" 占流通{_ratio_pct(ev.get('delta'), ev.get('float_cap'))}"
         f" 占额{_ratio_pct(ev.get('delta'), ev.get('amount'))}"
-        f" 累计{_fmt_money_bare(_cum_flow(ev))}"
+        f" 累计{_fmt_money_bare(_cum_main_net(ev))}"
         f" 后续{_fmt_money_bare(_follow_net_delta(ev))}"
         f" 超大单{super_txt} 量比{vol_txt}"
         f" | {_cap_text(_num(ev.get('float_cap')))}"
@@ -1217,15 +1152,14 @@ def format_terminal_block() -> str:
         f" · 主板+创业板 · Δ≥{MF_SURGE_MIN / 1e4:g}万"
         f" 且占流通≥{MF_MIN_DELTA_RATIO_CAP * 100:g}% 占额≥{MF_MIN_DELTA_RATIO_AMOUNT * 100:g}%"
         f" · 剔近涨停(≥{HOT_LIMIT_PCT_MAIN * MF_LIMIT_UP_NEAR:g}%/{HOT_LIMIT_PCT_GEM * MF_LIMIT_UP_NEAR:g}%)"
-        f" · 涨幅≥{MF_MIN_TRIGGER_PCT:g}% · 累计净主动买>0 · 连续{MF_PRIOR_DAYS}日前超大单>0"
+        f" · 涨幅≥{MF_MIN_TRIGGER_PCT:g}% · 累计主力净额>0 · 连续{MF_PRIOR_DAYS}日前超大单>0"
         f" · 连续{MF_CONFIRM_ROUNDS}档正增量 · 位置<{MF_MAX_INTRADAY_POS:g}% · 同票一行"
-        f" · 盘中源:{_state.get('flow_source') or 'f62'}"
     ]
     if not rows:
         return "\n".join(lines)
     lines.append(
-        "  — ★本轮新触发；Δ=相邻快照净主动买增量（腾讯外盘−内盘；无腾讯数据时回落东财主力净额）；"
-        "累计/后续=净主动买累计；超大单=东财超大单/主力（仅标注）；信号后/最高相对触发价"
+        "  — ★本轮新触发；Δ=东财 f62 主力净额相邻快照增量；累计/后续=累计主力净额；"
+        "超大单=超大单/主力（仅标注）；信号后/最高相对触发价"
     )
     for i, row in enumerate(rows[:MF_TOP_N], 1):
         lines.append(_row_line(i, row))

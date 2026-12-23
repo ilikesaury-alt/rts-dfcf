@@ -1031,24 +1031,6 @@ def _up_main_force_gates(conn: sqlite3.Connection) -> None:
         conn.execute(f"ALTER TABLE main_force_surge ADD COLUMN {col}")
 
 
-def _check_main_force_flow_source(conn: sqlite3.Connection) -> bool:
-    return _has_column(conn, "main_force_surge", "delta_source")
-
-
-def _up_main_force_flow_source(conn: sqlite3.Connection) -> None:
-    """m040（2026-12-23）：主力异动切腾讯口径——补 flow_net / last_flow_net / delta_source。
-
-    存量行 delta_source 回填 'f62'（旧口径事件），新行写 'tencent'；
-    统计/回测须按来源分批比较，不混用两套量纲。
-    """
-    if not _has_table(conn, "main_force_surge"):
-        return
-    for col in ("flow_net REAL", "last_flow_net REAL"):
-        conn.execute(f"ALTER TABLE main_force_surge ADD COLUMN {col}")
-    conn.execute("ALTER TABLE main_force_surge ADD COLUMN delta_source TEXT")
-    conn.execute("UPDATE main_force_surge SET delta_source='f62' WHERE delta_source IS NULL")
-
-
 def _check_market_extra_date_index(conn: sqlite3.Connection) -> bool:
     # 测试 mini schema 的 market_extra_cache 可能没有 updated 列 ⇒ 视为无需该索引。
     return _has_column(conn, "market_extra_cache", "updated") and _has_index(conn, "idx_mec_type_date_updated")
@@ -1316,12 +1298,6 @@ MIGRATIONS: list[Migration] = [
         desc="main_force_surge 补日内位置与多日超大单累计：第二版准入与体量分层标注",
         check=_check_main_force_gates,
         up=_up_main_force_gates,
-    ),
-    Migration(
-        id="m040_main_force_flow_source",
-        desc="main_force_surge 补 flow_net/last_flow_net/delta_source：统一腾讯口径并标来源（旧行=f62）",
-        check=_check_main_force_flow_source,
-        up=_up_main_force_flow_source,
     ),
 ]
 
