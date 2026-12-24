@@ -90,31 +90,92 @@ def load_flow_history(
     if not symbols or window <= 0:
         return {}
     uniq = list(dict.fromkeys(symbols))
-    # 占位符数量由 len(uniq) 决定（非外部输入），但 ruff 的 S608 不认这个推导 ⇒
-    # 改用**参数化 IN**（每个元素一个占位符），让检查器也能确认没有字符串拼接。
+    as_of_day = as_of or _today()
+
+    # 先取最近 window 个有快照的日期，再只读这些日期里幸存 symbols 的行。
+    # 旧写法把每个 symbol 的全部历史都搬回来再在 Python 截断（51 只 × 75 天 =
+    # 3830 行/轮，JSON 解析约 0.5s）。日期用索引端点逐日点查，O(window·log n)。
+    dates: list[str] = []
+    cursor = as_of_day
+    for _ in range(window):
+        row = conn.execute(
+            "SELECT MAX(date) FROM market_extra_cache WHERE data_type = ? AND date < ?",
+            (FLOW_DATA_TYPE, cursor),
+        ).fetchone()
+        if not row or row[0] is None:
+            break
+        d = str(row[0])
+        dates.append(d)
+        cursor = d
+    if not dates:
+        return {}
+
     placeholders = ",".join("?" * len(uniq))
+    date_placeholders = ",".join("?" * len(dates))
     rows = conn.execute(
-        f"SELECT symbol, date, payload_json FROM market_extra_cache "  # noqa: S608 - 占位符由 len(uniq) 决定
-        f"WHERE data_type = ? AND symbol IN ({placeholders}) AND date < ? "
+        f"SELECT symbol, date, payload_json FROM market_extra_cache "  # noqa: S608 - 占位符由 len() 决定
+        f"WHERE data_type = ? AND symbol IN ({placeholders}) AND date IN ({date_placeholders}) "
         f"ORDER BY symbol ASC, date DESC",
-        (FLOW_DATA_TYPE, *uniq, as_of or _today()),
+        (FLOW_DATA_TYPE, *uniq, *dates),
     ).fetchall()
 
     out: dict[str, list[tuple[str, float]]] = {}
     for sym, date, payload in rows:
-        try:
-            parsed = json.loads(payload)
-        except (json.JSONDecodeError, TypeError):
+        net = _parse_main_net(payload)
+        if net is None:
             continue
-        if not isinstance(parsed, dict):
-            continue
-        net = parsed.get("main_net")
-        if not isinstance(net, (int, float)):
-            continue
-        out.setdefault(sym, []).append((date, float(net)))
-    # SQL 是 date DESC，取完反转成升序；并截断到 window 行。
+        out.setdefault(sym, []).append((date, net))
+
+    # 有 symbol 在最近 window 个全局日期里无足够记录（停牌/新股/坏行）⇒ 对这批
+    # 回落最原始的全历史查询并截断，保持「每票自身最近 window 条有效记录」语义。
+    need_older = [sym for sym in uniq if len(out.get(sym, ())) < window]
+    if need_older:
+        older = _load_full_history(conn, need_older, as_of_day)
+        for sym in need_older:
+            if sym in older:
+                out[sym] = older[sym]
+            else:
+                out.pop(sym, None)
     for sym in list(out):
         out[sym] = list(reversed(out[sym]))[-window:]
+        if not out[sym]:
+            out.pop(sym, None)
+    return out
+
+
+def _parse_main_net(payload: str | None) -> float | None:
+    if not isinstance(payload, str):
+        return None
+    try:
+        parsed = json.loads(payload)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    net = parsed.get("main_net")
+    if not isinstance(net, (int, float)):
+        return None
+    return float(net)
+
+
+def _load_full_history(
+    conn: sqlite3.Connection,
+    symbols: list[str],
+    as_of: str,
+) -> dict[str, list[tuple[str, float]]]:
+    placeholders = ",".join("?" * len(symbols))
+    rows = conn.execute(
+        f"SELECT symbol, date, payload_json FROM market_extra_cache "  # noqa: S608 - 占位符由 len() 决定
+        f"WHERE data_type = ? AND symbol IN ({placeholders}) AND date < ? "
+        f"ORDER BY symbol ASC, date DESC",
+        (FLOW_DATA_TYPE, *symbols, as_of),
+    ).fetchall()
+    out: dict[str, list[tuple[str, float]]] = {}
+    for sym, date, payload in rows:
+        net = _parse_main_net(payload)
+        if net is None:
+            continue
+        out.setdefault(sym, []).append((date, net))
     return out
 
 

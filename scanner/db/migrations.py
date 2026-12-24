@@ -1054,6 +1054,30 @@ def _up_market_extra_date_index(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mec_type_date_updated ON market_extra_cache(data_type, date, updated)")
 
 
+def _check_crosssection_unlabeled_index(conn: sqlite3.Connection) -> bool:
+    return _has_index(conn, "idx_cs_signal_unlabeled")
+
+
+def _up_crosssection_unlabeled_index(conn: sqlite3.Connection) -> None:
+    """m040（2026-12-24）：crosssection_signal 次日标签回填查询的部分索引。
+
+    `crosssection_store.backfill_next_day` 每轮查
+    `SELECT DISTINCT date, symbol FROM crosssection_signal WHERE next_day_pct IS NULL AND date < ?`；
+    全表 27.9 万行时实测 186ms，且多数轮次本就行数极少。部分索引只覆盖
+    `next_day_pct IS NULL` 的行，让该查询走索引扫描而非全表扫描。
+
+    纯索引、不改查询语义；表缺失（如只跑过部分迁移的测试库）时跳过。
+    """
+    if not _has_table(conn, "crosssection_signal"):
+        return
+    if not _has_column(conn, "crosssection_signal", "next_day_pct"):
+        return
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_cs_signal_unlabeled "
+        "ON crosssection_signal(date, symbol) WHERE next_day_pct IS NULL"
+    )
+
+
 # ── 迁移总表（顺序即执行顺序；只在末尾追加）──
 MIGRATIONS: list[Migration] = [
     add_column(
@@ -1298,6 +1322,12 @@ MIGRATIONS: list[Migration] = [
         desc="main_force_surge 补日内位置与多日超大单累计：第二版准入与体量分层标注",
         check=_check_main_force_gates,
         up=_up_main_force_gates,
+    ),
+    Migration(
+        id="m040_crosssection_unlabeled_index",
+        desc="crosssection_signal 部分索引 (date,symbol) WHERE next_day_pct IS NULL：次日标签回填查询从全表扫描降为索引扫描",
+        check=_check_crosssection_unlabeled_index,
+        up=_up_crosssection_unlabeled_index,
     ),
 ]
 

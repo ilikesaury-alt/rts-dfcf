@@ -11,11 +11,11 @@ import logging
 import sqlite3
 from collections import defaultdict
 from collections.abc import Mapping
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from scanner.config import CS_KEEP_DAYS, now_beijing
-from scanner.trading_session import nth_trading_day_after
+from scanner.trading_session import is_trading_day, nth_trading_day_after
 from scanner.utils import EXTERNAL_FAILURES, to_float
 
 logger = logging.getLogger(__name__)
@@ -78,11 +78,22 @@ def _persist(conn: sqlite3.Connection, date: str, round_seq: int, signals: list[
     )
     # 只留最近 CS_KEEP_DAYS 个**交易日**：按 date 整日淘汰（轮次行全留），
     # 跨日历史不再被截断。date 是 ISO 字符串，字典序 = 时间序。
-    conn.execute(
-        "DELETE FROM crosssection_signal WHERE date NOT IN ("
-        "SELECT DISTINCT date FROM crosssection_signal ORDER BY date DESC LIMIT ?)",
-        (CS_KEEP_DAYS,),
-    )
+    # 先取最新 K 个日期中最旧的那个作 cutoff，再用 `date < cutoff` 走主键前缀范围删除；
+    # 旧写法 `date NOT IN (SELECT DISTINCT date ... LIMIT ?)` 每轮都要扫全表两次。
+    # 日期枚举用递归 CTE 逐次走索引反向定位，避免 DISTINCT 把全表 27.9 万行扫一遍。
+    keep_days = int(CS_KEEP_DAYS)
+    if keep_days > 0:
+        row = conn.execute(
+            "WITH RECURSIVE dates(d, n) AS ("
+            " SELECT MAX(date), 1 FROM crosssection_signal"
+            " UNION ALL"
+            " SELECT (SELECT MAX(date) FROM crosssection_signal WHERE date < dates.d), n + 1"
+            " FROM dates WHERE dates.d IS NOT NULL AND n < ?"
+            ") SELECT d FROM dates WHERE n = ? AND d IS NOT NULL",
+            (keep_days, keep_days),
+        ).fetchone()
+        if row is not None:
+            conn.execute("DELETE FROM crosssection_signal WHERE date < ?", (row[0],))
     conn.commit()
 
 def backfill_next_day(conn: sqlite3.Connection, adapter: Any, signal_date: str | None = None) -> int:
@@ -110,10 +121,22 @@ def backfill_next_day(conn: sqlite3.Connection, adapter: Any, signal_date: str |
     """
     if conn is None:
         return 0
-    today = _now().date().isoformat()
+    today_date = _now().date()
+    today = today_date.isoformat()
+    # 最早可能出标签的信号日 < 今天的前一个交易日：该日及之后的信号，次一交易日
+    # 必然 >= 今天（盘中 bar 不可冻结，防呆③）。把这条纯日历判定下推到 SQL，
+    # 否则每个交易日都要把昨日 900+ 对 NULL 行取回来再逐条丢掉。
+    cutoff_date = today_date - timedelta(days=1)
+    guard = 0
+    while not is_trading_day(cutoff_date) and guard < 365:
+        cutoff_date -= timedelta(days=1)
+        guard += 1
+    cutoff = cutoff_date.isoformat()
     sql = "SELECT DISTINCT date, symbol FROM crosssection_signal WHERE next_day_pct IS NULL AND date < ?"
-    params: tuple = (today,)
+    params: tuple = (cutoff,)
     if signal_date:
+        if signal_date >= cutoff:
+            return 0
         sql += " AND date = ?"
         params = (signal_date,)
     try:

@@ -55,6 +55,11 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - 极简环境；退回随机数逐次重采样
+    np = None  # type: ignore[assignment]
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 # win32 控制台默认 GBK，报告里的 ⚠ / ∞ / ≥ 都不是 GBK 字符 ⇒ 直接 print 会抛
@@ -125,7 +130,7 @@ class Summary:
             return cls()
         return cls(
             n=len(vals),
-            mean=st.mean(vals),
+            mean=_mean(vals),
             median=st.median(vals),
             lo=min(vals),
             hi=max(vals),
@@ -305,18 +310,37 @@ def paired_ci(
     diffs = _paired_diffs(a_by_day, b_by_day)
     if len(diffs) < min_days:
         return None
-    point = st.mean(diffs)
-    rng = random.Random(seed)  # noqa: S311 - 数值可复现的配对 bootstrap，无安全用途
+    point = _mean(diffs)
     n = len(diffs)
-    boots = sorted(st.mean(rng.choices(diffs, k=n)) for _ in range(iters))
+    if np is not None:
+        # 数值可复现的同分布配对 bootstrap：一次抽 (batch, n) 索引再按行求均值。
+        # 原实现 20000 次 rng.choices + st.mean 在 n=45 时约 5.8s；向量化后约 20ms。
+        arr = np.asarray(diffs, dtype=float)
+        rng = np.random.default_rng(seed)
+        boots_arr = np.empty(iters, dtype=float)
+        batch = max(1, min(iters, 4000))
+        for start in range(0, iters, batch):
+            k = min(batch, iters - start)
+            idx = rng.integers(0, n, size=(k, n))
+            boots_arr[start : start + k] = arr[idx].mean(axis=1)
+        boots_arr.sort()
+        lo = float(boots_arr[int(0.025 * iters)])
+        hi = float(boots_arr[int(0.975 * iters) - 1])
+        return point, lo, hi, n
+    rng = random.Random(seed)  # noqa: S311 - 数值可复现的配对 bootstrap，无安全用途
+    boots = sorted(_mean(rng.choices(diffs, k=n)) for _ in range(iters))
     lo, hi = boots[int(0.025 * iters)], boots[int(0.975 * iters) - 1]
     return point, lo, hi, n
+
+
+def _mean(vals: list[float]) -> float:
+    return sum(vals) / len(vals)
 
 
 def _paired_diffs(a_by_day: dict[str, list[float]], b_by_day: dict[str, list[float]]) -> list[float]:
     """逐日 (均值_a - 均值_b)，只取两侧都有非空样本的交易日。方向是 a - b。"""
     return [
-        st.mean(a_by_day[d]) - st.mean(b_by_day[d])
+        _mean(a_by_day[d]) - _mean(b_by_day[d])
         for d in sorted(set(a_by_day) & set(b_by_day))
         if a_by_day[d] and b_by_day[d]
     ]
@@ -328,7 +352,7 @@ def paired_day_count(a_by_day: dict[str, list[float]], b_by_day: dict[str, list[
     与 `_paired_diffs` 同源同过滤 —— 两者若各写一套过滤条件，报告会打出
     「不出区间」却不给出到底差几天，而那个天数才是可诊断的信息。
     """
-    return len(_paired_diffs(a_by_day, b_by_day))
+    return sum(1 for d in sorted(set(a_by_day) & set(b_by_day)) if a_by_day[d] and b_by_day[d])
 
 
 def _fmt(v: float | None, width: int = 7, suffix: str = "%") -> str:
@@ -414,7 +438,7 @@ def build_report(conn: sqlite3.Connection, days: int | None, tier: str | None) -
         "baseline": {
             "source": "daily_kline 榜上票池横截面（非市场基准）",
             "n": len(base_vals),
-            "mean": st.mean(base_vals) if base_vals else None,
+            "mean": _mean(base_vals) if base_vals else None,
             "median": st.median(base_vals) if base_vals else None,
             "hit7": Summary.of(base_vals).hit_pct(7.0),
             "paired_days": paired_day_count(a_by_day, b_by_day),

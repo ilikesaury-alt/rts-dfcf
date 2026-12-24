@@ -25,6 +25,7 @@ from scanner.config import (
     now_beijing,
 )
 from scanner.db._common import n_trading_days_ago
+from scanner.db.snapshot_cache import load_snapshot
 from scanner.models import KlineBar, RecommendationRow, make_kline_bar, parse_score_breakdown
 from scanner.trading_session import is_trading_day
 
@@ -577,8 +578,37 @@ def get_fund_flow_pct_map(conn: sqlite3.Connection, symbols: list[str],
     }
 
 
+def _build_market_extra_snapshot(
+    conn: sqlite3.Connection, data_type: str, day: str
+) -> dict[str, tuple[dict, str | None]]:
+    """一次全表读取 + JSON 解析 → `{symbol: (payload, updated|None)}`（缓存构建器）。
+
+    `updated` 供主力异动判定逐票快照时刻；mini schema（测试）可能没有该列，
+    此时退回两列查询（updated=None）。表缺失/其它 DB 故障原样上抛，由调用方兜。
+    """
+    try:
+        rows = conn.execute(
+            "SELECT symbol, payload_json, updated FROM market_extra_cache WHERE data_type = ? AND date = ?",
+            (data_type, day),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        rows = conn.execute(
+            "SELECT symbol, payload_json FROM market_extra_cache WHERE data_type = ? AND date = ?",
+            (data_type, day),
+        ).fetchall()
+    entries: dict[str, tuple[dict, str | None]] = {}
+    for row in rows:
+        try:
+            parsed = json.loads(row[1])
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(parsed, dict):
+            entries[row[0]] = (parsed, str(row[2]) if len(row) > 2 and row[2] is not None else None)
+    return entries
+
+
 def get_market_extra_snapshot(conn: sqlite3.Connection, data_type: str = "fund_flow",
-                              as_of: str | None = None) -> dict[str, dict]:
+                              as_of: str | None = None, *, copy: bool = True) -> dict[str, dict]:
     """读取**全市场**当日快照（不限 symbol 集合），返回 {symbol: payload}。
 
     与 `get_market_extra_cache` 的差别只有一处：那个按 symbols 白名单过滤，本函数
@@ -588,25 +618,38 @@ def get_market_extra_snapshot(conn: sqlite3.Connection, data_type: str = "fund_f
     不带盘中 TTL：这里读的是「最近一次落库的快照」，由主循环按自己的节拍刷新；
     再叠一层新鲜度门只会让 B 段随资金流接口抖动而闪烁。缺失/解析失败按空处理
     （fail-open，调用方留空该区）。
+
+    `copy`：默认 True 返回逐票浅拷贝（调用方可安全就地改写 —— B 段实时覆盖/量比
+    去偏会改 payload）；**只读消费方**传 False 复用进程内缓存（省 1774 次 dict 拷贝，
+    ⚠ 不得修改返回的 payload）。底层统一走 `scanner.db.snapshot_cache` 版本缓存。
     """
     day = as_of or now_beijing().date().isoformat()
     try:
-        rows = conn.execute(
-            "SELECT symbol, payload_json FROM market_extra_cache WHERE data_type = ? AND date = ?",
-            (data_type, day),
-        ).fetchall()
+        entries = load_snapshot(
+            conn, data_type, day, lambda: _build_market_extra_snapshot(conn, data_type, day)
+        )
     except sqlite3.Error as e:
         logger.warning(f"get_market_extra_snapshot failed: {e}")
         return {}
-    result: dict[str, dict] = {}
-    for sym, payload in rows:
-        try:
-            parsed = json.loads(payload)
-        except (json.JSONDecodeError, TypeError):
-            continue
-        if isinstance(parsed, dict):
-            result[sym] = parsed
-    return result
+    if copy:
+        return {sym: dict(payload) for sym, (payload, _u) in entries.items()}
+    return {sym: payload for sym, (payload, _u) in entries.items()}
+
+
+def get_market_extra_snapshot_with_updated(
+    conn: sqlite3.Connection, data_type: str = "fund_flow", as_of: str | None = None,
+) -> dict[str, tuple[dict, str | None]]:
+    """`{symbol: (payload, updated)}` —— 与 `get_market_extra_snapshot(copy=False)`
+    共享同一份只读缓存（payload 不得就地修改）；供主力异动做快照时刻判定。"""
+    day = as_of or now_beijing().date().isoformat()
+    try:
+        entries = load_snapshot(
+            conn, data_type, day, lambda: _build_market_extra_snapshot(conn, data_type, day)
+        )
+    except sqlite3.Error as e:
+        logger.warning(f"get_market_extra_snapshot failed: {e}")
+        return {}
+    return dict(entries)
 
 
 def get_symbol_names(conn: sqlite3.Connection, symbols: list[str]) -> dict[str, str]:
@@ -629,14 +672,15 @@ def get_symbol_names(conn: sqlite3.Connection, symbols: list[str]) -> dict[str, 
         placeholders = ",".join("?" * len(chunk))
         try:
             rows = conn.execute(
-                f"SELECT symbol, name FROM appearances "  # noqa: S608 - 占位符由 ",".join("?" * n) 生成，值经参数化传入
+                f"SELECT symbol, name, MAX(date) FROM appearances "  # noqa: S608 - 占位符由 ",".join("?" * n) 生成，值经参数化传入
                 f"WHERE symbol IN ({placeholders}) AND name IS NOT NULL AND name <> '' "
-                f"ORDER BY date",
+                f"GROUP BY symbol",
                 tuple(chunk),
             ).fetchall()
         except sqlite3.Error as e:
             logger.warning(f"get_symbol_names failed: {e}")
             continue
-        # ORDER BY date 升序 → 后写的覆盖先写的，最终留下每个 symbol 最近一条。
-        out.update(dict(rows))
+        # 每个 symbol 只回最近一条（单 MAX 聚合下 SQLite 的裸列取自 MAX(date) 那行），
+        # 避免把同一 symbol 的所有历史行都搬回 Python 再覆盖。
+        out.update({row[0]: row[1] for row in rows})
     return out

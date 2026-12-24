@@ -124,7 +124,7 @@ def _snapshot_vol_ratio_map(
         return {}
     try:
         if snapshot is None:
-            snapshot = get_market_extra_snapshot(conn, "fund_flow")
+            snapshot = get_market_extra_snapshot(conn, "fund_flow", copy=False)
     except EXTERNAL_FAILURES as e:
         logger.warning("榜内异动段量比快照取数失败（本段按无量比继续）: %s", e)
         return {}
@@ -172,7 +172,7 @@ def build_onboard_candidates(
     # 快照缺省时在本函数内读一次（调用方未传 = 未去偏的原始快照，单测走这条路）。
     if snapshot is None and conn is not None:
         try:
-            snapshot = get_market_extra_snapshot(conn, "fund_flow")
+            snapshot = get_market_extra_snapshot(conn, "fund_flow", copy=False)
         except EXTERNAL_FAILURES as e:
             logger.warning("榜内异动段量比快照取数失败（本段按无量比继续）: %s", e)
             snapshot = {}
@@ -295,6 +295,7 @@ def run_onboard_anomaly(
     # ⚠ 去偏系数不可得（本地历史不足）⇒ 退回旧口径的 15 分钟窗口（读数不可信时
     # 不能假装可信），与榜外段同一处置。
     try:
+        # 下方的量比去偏会就地改写 payload，必须拿独立浅拷贝，不能共用只读缓存。
         snapshot = get_market_extra_snapshot(conn, "fund_flow")
     except EXTERNAL_FAILURES as e:
         logger.warning("榜内异动段量比快照取数失败（本段留空）: %s", e)

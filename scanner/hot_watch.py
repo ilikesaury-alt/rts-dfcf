@@ -419,7 +419,7 @@ def _snapshot_vol_ratio_map(conn, symbols: Sequence[str]) -> dict[str, float]:
     if conn is None or not symbols:
         return {}
     try:
-        snapshot = get_market_extra_snapshot(conn, "fund_flow")
+        snapshot = get_market_extra_snapshot(conn, "fund_flow", copy=False)
     except EXTERNAL_FAILURES as e:
         logger.warning("A 段量比快照取数失败（按无量比继续）: %s", e)
         return {}

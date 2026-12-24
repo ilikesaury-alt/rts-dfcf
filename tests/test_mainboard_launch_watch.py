@@ -833,7 +833,7 @@ def test_archive_stores_display_set_only_and_dropped_rows_freeze(db, monkeypatch
     assert info["time"] == "10:01:00"
 
 
-# ── 当日进入过（已离池）─────────────────────────────────────────────────────
+# ── 掉出展示集的票不再渲染离池段 ─────────────────────────────────────────────
 
 
 def _two_round_turnover(db, monkeypatch, bump_symbol: str):
@@ -855,57 +855,20 @@ def _two_round_turnover(db, monkeypatch, bump_symbol: str):
     return first, [r["symbol"] for r in mb._display_rows()]
 
 
-def test_departed_section_lists_dropped_stock_with_last_seen(db, monkeypatch):
+def test_dropped_symbol_is_not_rendered_in_departed_section(db, monkeypatch):
     first, second = _two_round_turnover(db, monkeypatch, bump_symbol="SZ000015")
     dropped = next(s for s in first if s not in second)
 
     block = mb.format_terminal_block()
-    assert "— 当日进入过（已离池，1 只）" in block
-    assert f"· {dropped}" in block
-    assert "最后可见 10:00:00" in block
-    assert [h["symbol"] for h in mb._state["departed"]] == [dropped]
-    assert [h["symbol"] for h in mb.snapshot_payload()["departed"]] == [dropped]
+    assert "当日进入过" not in block
+    assert "已离池" not in block
+    assert "最后可见" not in block
     assert dropped not in second
+    payload = mb.snapshot_payload()
+    assert "departed" not in payload
 
 
-def test_departed_section_absent_on_first_round(db, monkeypatch):
-    from scanner.config import MBL_TOP_N
-
-    syms = [f"SZ00001{i}" for i in range(MBL_TOP_N)]
-    mb.mbl_wash_pool.wash_pool = lambda conn: _pool_rows(syms)
-    for sym in syms:
-        _insert_flow(db, symbol=sym)
-    mb.observe(db, object(), None)
-
-    assert mb._state["departed"] == []
-    assert "当日进入过" not in mb.format_terminal_block()
-
-
-def test_truncated_previously_displayed_hit_is_marked_departed(db, monkeypatch):
-    """掉出展示上限即「已离池」，即使仍是当前命中票。"""
-    from scanner.config import MBL_TOP_N
-
-    clock = [datetime(2026, 11, 26, 10, 0, 0, tzinfo=BEIJING_TZ)]
-    monkeypatch.setattr(mb, "now_beijing", lambda: clock[0])
-    syms = [f"SZ00001{i}" for i in range(MBL_TOP_N + 1)]
-    mb.mbl_wash_pool.wash_pool = lambda conn: _pool_rows(syms)
-    for i, sym in enumerate(syms):
-        _insert_flow(db, symbol=sym, main_net=1.0e8 + (len(syms) - i) * 1.0e6)
-    mb.observe(db, object(), None)
-
-    clock[0] = datetime(2026, 11, 26, 10, 5, 0, tzinfo=BEIJING_TZ)
-    _insert_flow(db, symbol=syms[-1], main_net=1.025e8)
-    mb.observe(db, object(), None)
-
-    shown = {r["symbol"] for r in mb._display_rows()}
-    hits = {r["symbol"] for r in mb._state["rows"]}
-    truncated = hits - shown
-    assert truncated, "存在被展示上限截断的命中票"
-    assert {h["symbol"] for h in mb._state["departed"]} == truncated
-    assert "当日进入过" in mb.format_terminal_block()
-
-
-def test_departed_rows_not_parsed_as_current_hits(db, monkeypatch):
+def test_turnover_rows_still_parse_as_current_hits_only(db, monkeypatch):
     from scanner.ai_digest.panel import parse_mbl_text
 
     _first, second = _two_round_turnover(db, monkeypatch, bump_symbol="SZ000015")
@@ -915,4 +878,3 @@ def test_departed_rows_not_parsed_as_current_hits(db, monkeypatch):
 
     assert parsed is not None
     assert [r["symbol"] for r in parsed.rows] == second
-    assert not any("最后可见" in r["画像"] for r in parsed.rows)

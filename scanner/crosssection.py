@@ -113,6 +113,7 @@ eastmoney` 回退东财 `ulist.np/get`，零新增外部接口/字段），在�
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import logging
 import math
@@ -204,6 +205,12 @@ from scanner.trading_session import is_trading_time
 from scanner.utils import EXTERNAL_FAILURES, is_st, to_float
 
 logger = logging.getLogger(__name__)
+
+_np: Any = None
+try:
+    _np = importlib.import_module("numpy")
+except ImportError:  # pragma: no cover - akshare 未安装的极简环境
+    _np = None
 
 # Windows GBK 控制台会把中文输出打成 mojibake；`python -m` 独立入口不经过
 # unified_scanner 的 stdout 设置，故按项目惯例（unified_scanner.py / backtest.py /
@@ -409,6 +416,10 @@ def _xq_get_session() -> Any:
     return _xq_session
 
 
+class _ValidatedSnapshot(dict):
+    """雪球路径在取数循环内已完成 `_valid_snapshot` 的字段归一/过滤，带此标记。"""
+
+
 def _fetch_from_xueqiu() -> dict[str, dict]:
     """从雪球 screener 取创业板 `percent5m` 降序前 N 页。
 
@@ -432,7 +443,7 @@ def _fetch_from_xueqiu() -> dict[str, dict]:
     """
     session = _xq_get_session()
     base = "https://stock.xueqiu.com/v5/stock/screener/quote/list.json"
-    out: dict[str, dict] = {}
+    out: dict[str, dict] = _ValidatedSnapshot()
     #: 哪个页失败了（None = 全部正常结束）。**非空 + 已有数据 = 截断的全集**，
     #: 不能当全集用（见尾段说明）。
     failed_page: int | None = None
@@ -474,25 +485,30 @@ def _fetch_from_xueqiu() -> dict[str, dict]:
             sym = _normalize_symbol(row.get("symbol"))
             if not sym:
                 continue
-            price = to_float(row.get("current"), None)
-            volume = to_float(row.get("volume"), None)
-            amount = to_float(row.get("amount"), None)
+            name = str(row.get("name") or "")
+            if is_st(name):
+                continue
+            price = _fast_float(row.get("current"))
+            volume = _fast_float(row.get("volume"))
+            amount = _fast_float(row.get("amount"))
             if price is None or volume is None or amount is None:
                 continue
-            pct5 = to_float(row.get("percent5m"), None)
+            if price <= 0 or volume <= 0 or amount <= 0:
+                continue
+            pct = _fast_float(row.get("percent"), 0.0) or 0.0
             out[sym] = {
                 "price": price,
-                "percent": to_float(row.get("percent"), 0.0) or 0.0,
+                "percent": pct,
                 "volume": volume,
                 "amount": amount,
-                "vol_ratio": to_float(row.get("volume_ratio"), None),
-                "name": str(row.get("name") or ""),
+                "vol_ratio": _fast_float(row.get("volume_ratio")),
+                "name": name,
                 # 雪球原生 5 分钟涨速（%）。东财路径没有该字段，靠环形缓冲差分算。
-                "percent5m": pct5,
-                "turnover": to_float(row.get("turnover_rate"), None),
+                "percent5m": _fast_float(row.get("percent5m")),
+                "turnover": _fast_float(row.get("turnover_rate")),
                 # 不映射 main_net_inflows：与 f62 口径不一致（见模块 docstring）。
                 "main_net": None,
-                "float_cap": to_float(row.get("float_market_capital"), None),
+                "float_cap": _fast_float(row.get("float_market_capital")),
             }
         # 已取够 CS_XQ_RANK_WINDOW 就停（省请求）
         if len(out) >= CS_XQ_RANK_WINDOW:
@@ -543,6 +559,16 @@ def _normalize_symbol(raw: Any) -> str:
     return ak_to_xq(s)
 
 
+def _fast_float(v: Any, default: float | None = None) -> float | None:
+    """`to_float` 的热路径快形：JSON 数值直接走 float/int 分支，其余回退单源实现。"""
+    t = type(v)
+    if t is float:
+        return v if math.isfinite(v) else default
+    if t is int:
+        return float(v)
+    return to_float(v, default)
+
+
 def _valid_snapshot(payload: dict[str, dict]) -> dict[str, dict[str, Any]]:
     """东财全集 payload → 有效行 `{symbol: 报价}`。
 
@@ -552,31 +578,35 @@ def _valid_snapshot(payload: dict[str, dict]) -> dict[str, dict[str, Any]]:
     不进环形缓冲、不占分位分母、不落库、不展示。两条取数路径都汇入这里。
     """
     out: dict[str, dict[str, Any]] = {}
+    tf = _fast_float
+    is_st_fn = is_st
+    normalize = _normalize_symbol
     for code, row in payload.items():
         if not isinstance(row, dict):
             continue
-        if is_st(str(row.get("name") or "")):
+        name = str(row.get("name") or "")
+        if is_st_fn(name):
             continue
-        price = to_float(row.get("price"), None)
-        volume = to_float(row.get("volume"), None)
-        amount = to_float(row.get("amount"), None)
+        price = tf(row.get("price"))
+        volume = tf(row.get("volume"))
+        amount = tf(row.get("amount"))
         if price is None or volume is None or amount is None:
             continue
         if price <= 0 or volume <= 0 or amount <= 0:
             continue
-        pct = to_float(row.get("percent"), None)
-        out[_normalize_symbol(code)] = {
+        pct = tf(row.get("percent"))
+        out[normalize(code)] = {
             "price": price,
             "percent": pct if pct is not None else 0.0,
             "volume": volume,
             "amount": amount,
-            "vol_ratio": to_float(row.get("vol_ratio"), None),
-            "name": str(row.get("name") or ""),
+            "vol_ratio": tf(row.get("vol_ratio")),
+            "name": name,
             # 雪球原生 5 分钟涨速（东财路径恒为 None）。保留原始值供 _native_speed。
-            "percent5m": to_float(row.get("percent5m"), None),
+            "percent5m": tf(row.get("percent5m")),
             # 当日主力净额（元）：东财路径 rows 本就带 f62；雪球路径不带，
             # 由 observe() 从 market_extra_cache 合并。只进画像/展示，不进评分。
-            "main_net": to_float(row.get("main_net"), None),
+            "main_net": tf(row.get("main_net")),
         }
     return out
 
@@ -593,7 +623,7 @@ def _merge_main_net_f62(conn: sqlite3.Connection, symbols: dict[str, dict[str, A
     填上 DB 当日 f62（雪球路径）；DB 无值则留 None ⇒ 画像「资金—」、展示资金闸
     fail-open。只读库、零新增请求，与 B 段共用 `get_market_extra_snapshot`。
     """
-    flow = get_market_extra_snapshot(conn, "fund_flow", as_of=date)
+    flow = get_market_extra_snapshot(conn, "fund_flow", as_of=date, copy=False)
     filled = 0
     for sym, row in symbols.items():
         if row.get("main_net") is not None:
@@ -606,6 +636,31 @@ def _merge_main_net_f62(conn: sqlite3.Connection, symbols: dict[str, dict[str, A
             row["main_net"] = net
             filled += 1
     return filled
+
+
+def _main_net_delta_for(
+    rounds: list[dict[str, Any]], symbols: list[str], back: int = CS_FLOW_DELTA_ROUNDS
+) -> dict[str, tuple[float, int] | None]:
+    """只对给定 `symbols` 计算近 N 轮新增主力净额（供落库合格集使用）。"""
+    out: dict[str, tuple[float, int] | None] = {}
+    if back <= 0 or not rounds:
+        return out
+    current = rounds[-1]["symbols"]
+    for sym in symbols:
+        row = current.get(sym) or {}
+        cur = to_float(row.get("main_net"), None)
+        out[sym] = None
+        if cur is None:
+            continue
+        for i in range(back, 0, -1):
+            if len(rounds) <= i:
+                continue
+            base_row = rounds[-(i + 1)]["symbols"].get(sym) or {}
+            base = to_float(base_row.get("main_net"), None)
+            if base is not None:
+                out[sym] = (cur - base, i)
+                break
+    return out
 
 
 def _main_net_delta(
@@ -621,24 +676,9 @@ def _main_net_delta(
     当前轮缺 f62 ⇒ None（fail-open，画像不追加该段）。跨日 ring 已 clear，不跨日。
     `back <= 0` 时整段关闭（配置回滚，等价改动前行为）。
     """
-    out: dict[str, tuple[float, int] | None] = {}
     if back <= 0 or not rounds:
-        return out
-    current = rounds[-1]["symbols"]
-    for sym, row in current.items():
-        cur = to_float(row.get("main_net"), None)
-        out[sym] = None
-        if cur is None:
-            continue
-        for i in range(back, 0, -1):
-            if len(rounds) <= i:
-                continue
-            base_row = rounds[-(i + 1)]["symbols"].get(sym) or {}
-            base = to_float(base_row.get("main_net"), None)
-            if base is not None:
-                out[sym] = (cur - base, i)
-                break
-    return out
+        return {}
+    return _main_net_delta_for(rounds, list(rounds[-1]["symbols"]), back=back)
 
 
 def _speed_pct(cur: float, then: float, elapsed: float, rounds_n: int) -> float | None:
@@ -718,31 +758,30 @@ def _native_speed(symbols: dict[str, dict]) -> dict[str, float | None]:
     return out
 
 
+def _amount_surge_one(sym: str, snapshots: list[dict[str, dict]]) -> float | None:
+    """单个 symbol 的成交额增量比（公式与 `_amount_surge` 逐字一致）。"""
+    if len(snapshots) < 5:
+        return None
+    amounts: list[float] = []
+    for snap in snapshots[-5:]:
+        r = snap.get(sym)
+        if not r or r["amount"] <= 0:
+            return None
+        amounts.append(r["amount"])
+    d1 = amounts[4] - amounts[3]
+    avg_past = ((amounts[3] - amounts[2]) + (amounts[2] - amounts[1]) + (amounts[1] - amounts[0])) / 3.0
+    return d1 / avg_past if avg_past > 0 else None
+
+
 def _amount_surge(symbols: dict[str, dict], rounds: list[dict[str, dict]]) -> dict[str, float | None]:
     """本轮成交额增量 ÷ 过去 3 轮平均增量（`rounds` = 最近 5 轮，末位为本轮）。
 
     `amount` 是**当日累计**，故增量必须用相邻两轮差。分母 ≤0（横盘/早盘首分钟）
     或历史不足 → None（z-score 里当 0，不虚构一个「暴增」）。
     """
-    out: dict[str, float | None] = {}
     if len(rounds) < 5:
         return dict.fromkeys(symbols)
-    for sym in symbols:
-        amounts: list[float] = []
-        ok = True
-        for snap in rounds[-5:]:
-            r = snap.get(sym)
-            if not r or r["amount"] <= 0:
-                ok = False
-                break
-            amounts.append(r["amount"])
-        if not ok:
-            out[sym] = None
-            continue
-        d1 = amounts[4] - amounts[3]
-        avg_past = ((amounts[3] - amounts[2]) + (amounts[2] - amounts[1]) + (amounts[1] - amounts[0])) / 3.0
-        out[sym] = d1 / avg_past if avg_past > 0 else None
-    return out
+    return {sym: _amount_surge_one(sym, rounds) for sym in symbols}
 
 
 def _zscore(values: dict[str, float | None]) -> dict[str, float]:
@@ -779,6 +818,166 @@ def _percentile_ranks(scores: dict[str, float]) -> dict[str, float]:
             out[ordered[k][0]] = pct
         i = j + 1
     return out
+
+
+def _attach_round_arrays(entry: dict[str, Any]) -> None:
+    """把一轮快照的数值列预提取为 numpy 数组（同轮 ring 后续多窗口复用）。"""
+    if _np is None or "_syms" in entry:
+        return
+    symbols = entry["symbols"]
+    # 按 symbol 排序：相邻轮全集基本不变 ⇒ 排序后逐元素对齐可直接复用同一索引，
+    # 免掉每轮 8 次逐票 dict 查找（xq 页序按 percent5m 排，每轮都在变）。
+    syms = sorted(symbols)
+    rows = [symbols[sym] for sym in syms]
+    n = len(syms)
+    np = _np
+    entry["_syms"] = syms
+    entry["_pos"] = {sym: i for i, sym in enumerate(syms)}
+    entry["_price"] = np.fromiter((r["price"] for r in rows), dtype=float, count=n)
+    entry["_amount"] = np.fromiter((r["amount"] for r in rows), dtype=float, count=n)
+    entry["_vr"] = np.fromiter(
+        (r["vol_ratio"] if r.get("vol_ratio") is not None else np.nan for r in rows),
+        dtype=float,
+        count=n,
+    )
+    entry["_native"] = np.fromiter(
+        (r["percent5m"] if r.get("percent5m") is not None else np.nan for r in rows),
+        dtype=float,
+        count=n,
+    )
+
+
+def _align_indices(entry: dict[str, Any], syms: list[str], n: int) -> Any:
+    np = _np
+    pos = entry["_pos"]
+    return np.fromiter((pos.get(sym, -1) for sym in syms), dtype=np.intp, count=n)
+
+
+def _fast_round_pcts(
+    rounds: list[dict[str, Any]],
+    now_ts: float,
+    depth: int,
+) -> dict[str, float] | None:
+    """numpy 向量化版 `speeds → surges → zscore → scores → percentile`。
+
+    与下方慢路径（逐符号 dict 实现）共享同一套公式与权重；输出只用于排序/筛选，
+    落库信号字段仍按合格集逐票用原公式重算（保证写入值逐字节不变）。
+    `numpy` 不可用时返回 None，调用方走原 dict 路径。
+    """
+    if _np is None or not rounds:
+        return None
+    for entry in rounds:
+        _attach_round_arrays(entry)
+    np = _np
+    cur_entry = rounds[-1]
+    syms = cur_entry["_syms"]
+    n = len(syms)
+    if n == 0:
+        return {}
+    prices = cur_entry["_price"]
+
+    def _speed_array(entry: dict[str, Any], elapsed: float, rounds_n: int) -> Any:
+        arr = np.full(n, np.nan)
+        if elapsed <= 0 or rounds_n <= 0:
+            return arr
+        if entry["_syms"] == syms:
+            then = entry["_price"]
+            valid = (then > 0) & (prices > 0)
+        else:
+            idx = _align_indices(entry, syms, n)
+            good = idx >= 0
+            then = np.ones(n)
+            if good.any():
+                then[good] = entry["_price"][idx[good]]
+            valid = good & (then > 0) & (prices > 0)
+        if valid.any():
+            factor = (rounds_n * CS_NOMINAL_ROUND_SEC) / elapsed
+            arr[valid] = (prices[valid] / then[valid] - 1.0) * 100.0 * factor
+        return arr
+
+    def _diff_array(back: int, rounds_n: int) -> Any:
+        if depth < back + 1:
+            return np.full(n, np.nan)
+        prior_round = rounds[-(back + 1)]
+        return _speed_array(prior_round, now_ts - prior_round["ts"], rounds_n)
+
+    s1 = _diff_array(1, 1)
+    s3 = _diff_array(3, 3)
+    s5 = _diff_array(5, 5)
+    native = cur_entry["_native"]
+    s5 = np.where(np.isfinite(native), native, s5)
+
+    surge = np.full(n, np.nan)
+    if len(rounds) >= 5:
+        amounts = np.empty((5, n), dtype=float)
+        ok = np.ones(n, dtype=bool)
+        for k, entry in enumerate(rounds[-5:]):
+            if entry["_syms"] == syms:
+                vals = entry["_amount"]
+            else:
+                idx = _align_indices(entry, syms, n)
+                good = idx >= 0
+                vals = np.zeros(n)
+                if good.any():
+                    vals[good] = entry["_amount"][idx[good]]
+                ok &= good
+            ok &= vals > 0
+            amounts[k] = vals
+        if ok.any():
+            d1 = amounts[4] - amounts[3]
+            avg_past = ((amounts[3] - amounts[2]) + (amounts[2] - amounts[1]) + (amounts[1] - amounts[0])) / 3.0
+            surge = np.where(ok & (avg_past > 0), d1 / avg_past, np.nan)
+
+    vr = cur_entry["_vr"]
+
+    def _z(arr: Any) -> Any:
+        a = np.where(np.isfinite(arr), arr, 0.0)
+        if n < 2:
+            return np.zeros(n)
+        mean = float(a.mean())
+        std = math.sqrt(float(((a - mean) ** 2).sum()) / n)
+        if std <= 1e-12:
+            return np.zeros(n)
+        return (a - mean) / std
+
+    z1 = _z(s1)
+    z3 = _z(s3)
+    za = _z(surge)
+    zv = _z(vr)
+    scores = CS_SPEED_1_WEIGHT * z1 + CS_SPEED_3_WEIGHT * z3 + CS_AMOUNT_SURGE_WEIGHT * za + CS_VOL_RATIO_WEIGHT * zv
+    order = np.argsort(scores, kind="stable")
+    ordered = scores[order]
+    if n > 1:
+        first = np.empty(n, dtype=bool)
+        first[0] = True
+        first[1:] = ordered[1:] != ordered[:-1]
+        starts = np.flatnonzero(first)
+        counts = np.diff(np.append(starts, n))
+        group_pcts = starts.astype(float) / (n - 1)
+        ranked = np.repeat(group_pcts, counts)
+    else:
+        ranked = np.ones(1)
+    pcts_arr = np.empty(n)
+    pcts_arr[order] = ranked
+    return {sym: float(pcts_arr[i]) for i, sym in enumerate(syms)}
+
+
+def _speed_for_symbol(
+    rounds: list[dict[str, Any]],
+    sym: str,
+    row: dict[str, Any],
+    now_ts: float,
+    depth: int,
+    back: int,
+    rounds_n: int,
+) -> float | None:
+    if depth < back + 1:
+        return None
+    prior_round = rounds[-(back + 1)]
+    prev = prior_round["symbols"].get(sym)
+    if not prev:
+        return None
+    return _speed_pct(row["price"], prev["price"], now_ts - prior_round["ts"], rounds_n)
 
 
 def _is_stale(prev: dict[str, dict], cur: dict[str, dict]) -> bool:
@@ -913,7 +1112,7 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
         market_extra.register_fund_flow_codes(board.keys())
 
     payload = fetch_crosssection_snapshot(force=True)
-    symbols = _valid_snapshot(payload)
+    symbols = payload if isinstance(payload, _ValidatedSnapshot) else _valid_snapshot(payload)
     # 主力资金单源（2026-11-20）：雪球 screener 的 main_net_inflows 非 f62 口径，
     # 从主循环每轮已在写的 market_extra_cache 补当日 f62（零新增请求，缺失 fail-open）。
     _merge_main_net_f62(conn, symbols, today)
@@ -962,7 +1161,9 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
             _state["stale_rounds"] = int(_state["stale_rounds"]) + 1
         stale_rounds = int(_state["stale_rounds"])
         # 陈旧轮同样入缓冲：设计是「每轮存一份快照」，只是不产出信号。
-        _ring.append({"ts": now_ts, "symbols": symbols})
+        entry = {"ts": now_ts, "symbols": symbols}
+        _attach_round_arrays(entry)
+        _ring.append(entry)
         _state["last_ts"] = now_ts
         rounds = list(_ring)
         depth = len(_ring)
@@ -973,44 +1174,60 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
     sealed_skipped = 0
     now_seq = int(now.strftime("%H%M%S"))
     round_seq = now_seq
-    cur_native = _native_speed(rounds[-1]["symbols"]) if rounds else {}
-    has_native = any(v is not None for v in cur_native.values())
+    cur_native: dict[str, float | None] | None = None
+    if _np is not None and rounds:
+        has_native = (
+            bool(_np.isfinite(rounds[-1]["_native"]).any())
+            if "_native" in rounds[-1]
+            else bool(any(v is not None for v in _native_speed(rounds[-1]["symbols"]).values()))
+        )
+    else:
+        cur_native = _native_speed(rounds[-1]["symbols"]) if rounds else {}
+        has_native = any(v is not None for v in cur_native.values())
     # 雪球源给原生 percent5m ⇒ **不需要预热**（东财路径仍需 CS_WARMUP_ROUNDS 轮攒差分）。
     warm = has_native or depth >= CS_WARMUP_ROUNDS
     if warm and not stale:
         cur_round = rounds[-1]["symbols"]
-        # 资金持续性：只从本轮 ring 快照差分，零新增请求；不进排序/落库/判定。
-        deltas = _main_net_delta(rounds)
+        fast_pcts = _fast_round_pcts(rounds, now_ts, depth)
+        speeds1: dict[str, float | None] | None = None
+        speeds3: dict[str, float | None] | None = None
+        speeds5: dict[str, float | None] | None = None
+        surges: dict[str, float | None] | None = None
+        snapshots5: list[dict[str, dict]] = [r["symbols"] for r in rounds[-5:]]
+        if fast_pcts is not None:
+            pcts = fast_pcts
+        else:
+            # elapsed 一律取**相邻快照实际墙钟差**（不假定 60s）；N 轮窗口 = 当前与
+            # N 轮前快照的差值，等价于逐轮经过秒数累加。
+            # 深度不足时（雪球首轮）短窗口取 None，_zscore 里当 0 参与。
+            def _diff_win(back: int, n: int) -> dict[str, float | None]:
+                if depth < back + 1:
+                    return dict.fromkeys(cur_round)
+                prior = rounds[-(back + 1)]["symbols"]
+                return _speed(cur_round, prior, now_ts - rounds[-(back + 1)]["ts"], n)
 
-        # elapsed 一律取**相邻快照实际墙钟差**（不假定 60s）；N 轮窗口 = 当前与
-        # N 轮前快照的差值，等价于逐轮经过秒数累加。
-        # 深度不足时（雪球首轮）短窗口取 None，_zscore 里当 0 参与。
-        def _diff_win(back: int, n: int) -> dict[str, float | None]:
-            if depth < back + 1:
-                return dict.fromkeys(cur_round)
-            prior = rounds[-(back + 1)]["symbols"]
-            return _speed(cur_round, prior, now_ts - rounds[-(back + 1)]["ts"], n)
-
-        speeds1 = _diff_win(1, 1)
-        speeds3 = _diff_win(3, 3)
-        speeds5 = _diff_win(5, 5)
-        # 原生值优先（雪球 percent5m = 5 分钟涨速 ⇒ 填 speed_5 同档）
-        for sym, v in cur_native.items():
-            if v is not None:
-                speeds5[sym] = v
-        surges = _amount_surge(cur_round, [r["symbols"] for r in rounds[-5:]])
-        z1 = _zscore(speeds1)
-        z3 = _zscore(speeds3)
-        za = _zscore(surges)
-        zv = _zscore({sym: row["vol_ratio"] for sym, row in cur_round.items()})
-        scores = {
-            sym: CS_SPEED_1_WEIGHT * z1[sym]
-            + CS_SPEED_3_WEIGHT * z3[sym]
-            + CS_AMOUNT_SURGE_WEIGHT * za[sym]
-            + CS_VOL_RATIO_WEIGHT * zv[sym]
-            for sym in cur_round
-        }
-        pcts = _percentile_ranks(scores)
+            if cur_native is None:
+                cur_native = _native_speed(rounds[-1]["symbols"])
+            speeds1 = _diff_win(1, 1)
+            speeds3 = _diff_win(3, 3)
+            speeds5 = _diff_win(5, 5)
+            # 原生值优先（雪球 percent5m = 5 分钟涨速 ⇒ 填 speed_5 同档）
+            for sym, v in cur_native.items():
+                if v is not None:
+                    speeds5[sym] = v
+            surges = _amount_surge(cur_round, snapshots5)
+            z1 = _zscore(speeds1)
+            z3 = _zscore(speeds3)
+            za = _zscore(surges)
+            zv = _zscore({sym: row["vol_ratio"] for sym, row in cur_round.items()})
+            scores = {
+                sym: CS_SPEED_1_WEIGHT * z1[sym]
+                + CS_SPEED_3_WEIGHT * z3[sym]
+                + CS_AMOUNT_SURGE_WEIGHT * za[sym]
+                + CS_VOL_RATIO_WEIGHT * zv[sym]
+                for sym in cur_round
+            }
+            pcts = _percentile_ranks(scores)
         sealed_skipped = 0
         # 先累计本轮各票的持续性（在过滤前计数：只要本轮进了 p95+ 就算一次出现）。
         with _lock:
@@ -1044,8 +1261,21 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
         _pcts = [r["percent"] for _, r in eligible if r.get("percent") is not None]
         mkt_median = median(_pcts) if _pcts else None
         mkt_breadth = (sum(1 for p in _pcts if p > 0) / len(_pcts)) if _pcts else None
+        # 资金持续性只对落库合格集计算（不进排序/判定，省掉全市场差分）。
+        deltas = _main_net_delta_for(rounds, [sym for sym, _ in eligible])
         for sym, row in eligible:
             d_pair = deltas.get(sym)
+            if fast_pcts is not None:
+                sv1 = _speed_for_symbol(rounds, sym, row, now_ts, depth, 1, 1)
+                sv3 = _speed_for_symbol(rounds, sym, row, now_ts, depth, 3, 3)
+                native_v = row.get("percent5m")
+                sv5 = native_v if native_v is not None else _speed_for_symbol(rounds, sym, row, now_ts, depth, 5, 5)
+                surge_v = _amount_surge_one(sym, snapshots5)
+            else:
+                sv1 = speeds1.get(sym) if speeds1 is not None else None
+                sv3 = speeds3.get(sym) if speeds3 is not None else None
+                sv5 = speeds5.get(sym) if speeds5 is not None else None
+                surge_v = surges.get(sym) if surges is not None else None
             signals.append(
                 {
                     "symbol": sym,
@@ -1054,10 +1284,10 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
                     # 画像「占额」的分母；只进展示，不落库/不进评分。
                     "amount": row["amount"],
                     "percent": row["percent"],
-                    "speed_1": speeds1.get(sym),
-                    "speed_3": speeds3.get(sym),
-                    "speed_5": speeds5.get(sym),
-                    "amount_surge": surges.get(sym),
+                    "speed_1": sv1,
+                    "speed_3": sv3,
+                    "speed_5": sv5,
+                    "amount_surge": surge_v,
                     "vol_ratio": row["vol_ratio"],
                     "pct_rank": pcts[sym],
                     "on_board": False,
@@ -1067,8 +1297,8 @@ def observe(conn: sqlite3.Connection, board_items: list[dict] | None = None) -> 
                     "main_delta_rounds": d_pair[1] if d_pair else None,
                     # 层内一致性判据（2026-11-16）：全部由本层自算字段得出，
                     # 不引入任何外部区域数据。供终端 `≡` 段直接展示。
-                    "consistency": _consistency(speeds1.get(sym), speeds3.get(sym), speeds5.get(sym)),
-                    "volume_price": _volume_price(surges.get(sym), speeds1.get(sym)),
+                    "consistency": _consistency(sv1, sv3, sv5),
+                    "volume_price": _volume_price(surge_v, sv1),
                     "persist": persist_counts.get(sym, 1),
                     # 跨日活跃天数（近 CS_ACT_WINDOW_DAYS 个交易日在 p95+ 出现的天数）。
                     # None = 判据不适用（跨日历史不足窗口）⇒ 调用方 fail-open 放行。

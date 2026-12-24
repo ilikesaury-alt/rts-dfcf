@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sqlite3
 import statistics
 from datetime import datetime
@@ -87,23 +88,33 @@ def reference_dates(conn: sqlite3.Connection, *, days: int, today: str) -> tuple
     它的成交量只有全天的一半 ⇒ D_i 被低估 ⇒ k(m) 被高估 ⇒ 去偏过度（方向是
     偏保守：量比门更严）。故要求当天的最后一张快照落在**下午**（≥13:00）。
     """
+    out: list[str] = []
+    cursor = today
     try:
-        rows = conn.execute(
-            "SELECT date, MAX(updated) FROM market_extra_cache "
-            "WHERE data_type='fund_flow' AND date < ? GROUP BY date ORDER BY date DESC LIMIT ?",
-            (today, days * 2),
-        ).fetchall()
+        # 逐日反向点查：`MAX(date)` / `MAX(updated)` 各一次索引端点查找（O(log n)），
+        # 避免 GROUP BY 把最近 N 天全部 1774×N 条索引项都扫一遍（实测 3.5ms → 0.2ms）。
+        for _ in range(max(1, days * 2)):
+            row = conn.execute(
+                "SELECT MAX(date) FROM market_extra_cache WHERE data_type='fund_flow' AND date < ?",
+                (cursor,),
+            ).fetchone()
+            if not row or row[0] is None:
+                break
+            d = str(row[0])
+            cursor = d
+            upd = conn.execute(
+                "SELECT MAX(updated) FROM market_extra_cache WHERE data_type='fund_flow' AND date = ?",
+                (d,),
+            ).fetchone()
+            last_updated = upd[0] if upd else None
+            if last_updated and str(last_updated) < f"{d}T13:00:00":
+                continue  # 当天最后一张快照在下午之前 ⇒ 量不是全天量，不做基准
+            out.append(d)
+            if len(out) >= days:
+                break
     except sqlite3.Error as e:
         logger.warning("量比去偏：参考交易日查询失败（判不可判定）: %s", e)
         return ()
-    out: list[str] = []
-    for d, last_updated in rows:
-        d = str(d)
-        if last_updated and str(last_updated) < f"{d}T13:00:00":
-            continue  # 当天最后一张快照在下午之前 ⇒ 量不是全天量，不做基准
-        out.append(d)
-        if len(out) >= days:
-            break
     return tuple(out)
 
 
@@ -227,13 +238,25 @@ def market_bias(
     if not ref:
         return None
     fracs: list[float] = []
+    append = fracs.append
+    ref_get = ref.get
     for sym, payload in snapshot.items():
         if not payload:
             continue
-        vol = to_float(payload.get("volume"), 0.0) or 0.0
-        base = ref.get(sym)
-        if vol > 0 and base and base > 0:
-            fracs.append(vol / base)
+        raw_vol = payload.get("volume")
+        if isinstance(raw_vol, float):
+            if not math.isfinite(raw_vol):
+                continue
+            vol = raw_vol
+        elif isinstance(raw_vol, int):
+            vol = float(raw_vol)
+        else:
+            vol = to_float(raw_vol, 0.0) or 0.0
+        if vol <= 0:
+            continue
+        base = ref_get(sym)
+        if base and base > 0:
+            append(vol / base)
     if len(fracs) < OFFBOARD_VOL_BIAS_MIN_SAMPLE:
         return None
     try:

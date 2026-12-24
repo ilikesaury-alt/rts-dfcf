@@ -90,6 +90,7 @@ from scanner.config import (
     MF_TOP_N,
     now_beijing,
 )
+from scanner.db.queries import get_market_extra_snapshot_with_updated
 from scanner.limit_rules import limit_prices, near_limit_pct
 from scanner.trading_session import is_trading_day, is_trading_time, nth_trading_day_after
 from scanner.utils import EXTERNAL_FAILURES, is_st, to_float
@@ -220,27 +221,22 @@ def _parse_ts(raw: Any) -> float | None:
 
 
 def _load_snapshot(conn: Any, date_str: str) -> dict[str, tuple[dict[str, Any], float]]:
-    """当日资金流快照：`{symbol: (payload, updated_ts)}`；读不了返回 {}。"""
-    try:
-        rows = conn.execute(
-            "SELECT symbol, payload_json, updated FROM market_extra_cache WHERE data_type='fund_flow' AND date=?",
-            (date_str,),
-        ).fetchall()
-    except sqlite3.Error as e:
-        logger.warning("主力异动快照读取失败: %s", e)
-        return {}
+    """当日资金流快照：`{symbol: (payload, updated_ts)}`；读不了返回 {}。
+
+    复用 `snapshot_cache` 的共享缓存（只读 payload，不得修改），避免每轮重复
+    全表读库 + JSON 解析。
+    """
+    entries = get_market_extra_snapshot_with_updated(conn, "fund_flow", date_str)
     out: dict[str, tuple[dict[str, Any], float]] = {}
-    for sym, payload_json, updated in rows:
-        try:
-            payload = json.loads(payload_json or "{}")
-        except (json.JSONDecodeError, TypeError):
+    last_raw: Any = object()
+    last_ts: float | None = None
+    for sym, (payload, updated) in entries.items():
+        if updated != last_raw:
+            last_raw = updated
+            last_ts = _parse_ts(updated)
+        if last_ts is None:
             continue
-        if not isinstance(payload, dict):
-            continue
-        ts = _parse_ts(updated)
-        if ts is None:
-            continue
-        out[str(sym)] = (payload, ts)
+        out[str(sym)] = (payload, last_ts)
     return out
 
 

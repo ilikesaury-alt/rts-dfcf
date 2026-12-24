@@ -585,7 +585,10 @@ def run_offboard_watch(
     # 名称：快照自 2026-09-18 起带 f14；此前落库的行没有，回落到 appearances
     # （榜外 ≠ 从未上过榜）。名称不只用于展示 —— 通用门的 ST 判定依赖它。
     gem_offboard = [s for s, p in snapshot.items() if p and code_of(s).startswith(("300", "301"))]
-    names = get_symbol_names(conn, gem_offboard)
+    # 快照带 name 时直接用（当前实时名称）；只有缺名的老行才回查 appearances。
+    # 生产快照 1774 行全部带 name ⇒ 免掉每轮 ~1300 票的 appearances 历史查询。
+    missing_names = [s for s in gem_offboard if not str((snapshot.get(s) or {}).get("name") or "").strip()]
+    names = get_symbol_names(conn, missing_names) if missing_names else {}
 
     # 🔴 实时资金流覆盖（2026-10-08 修复 M1 / 2026-10-09 扩展量比）：main_pct 是
     # T1/T2 信号门的输入，vol_ratio 是 `sort_key` 段内主键 + 粗筛头部选择的排序键，
@@ -809,7 +812,7 @@ def _rejection_rows(
     `reason_code` / `reason_value`：结构化门 ID 与读数（见 `reason_code` docstring）。
     `reason` 串原样保留。
 
-    `name` 优先用 `names`（`get_symbol_names` 的回退链），快照自 2026-09-18 起也带 f14。
+    `name` 优先用快照 f14（与门判定 / 候选构造同源），缺名时才回落 `names`。
     """
     rows: list[tuple] = []
     for gate, group in (("gate", gate_rejects), ("tier", tier_rejects)):
@@ -819,7 +822,7 @@ def _rejection_rows(
             rows.append(
                 (
                     sym,
-                    names.get(sym) or p.get("name") or "",
+                    p.get("name") or names.get(sym) or "",
                     reason,
                     to_float(p.get("percent"), None),
                     to_float(p.get("vol_ratio"), None),

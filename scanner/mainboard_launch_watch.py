@@ -8,8 +8,6 @@
   · 阶段：当日涨幅 ≥ `MBL_STARTED_MIN_PCT` ⇒ 已启动，否则待启动；
     行情缺失（快照未覆盖且批量报价也未补齐）⇒ `unready`，不判阶段、单列；
   · 展示前 `MBL_TOP_N` 只；状态存全量命中，截断只在出口做。
-  · 「当日进入过（已离池）」段：存档 `last_seen` 停更的票只读展示，不重判阶段、不重排。
-    入口事实存在存档里，终端补一段让盘中短暂命中后掉出的票不被漏看。
 
 为什么四源并列（2026-12-16 用户决策）：四个候选域各过同一套判据后合并，扩大召回；
 互不排名、行尾标来源。洗盘池（`mbl_wash_pool`）是唯一「本地可得、盘中零网络」的源，
@@ -120,7 +118,6 @@ def _empty_state() -> dict[str, Any]:
         "source": "",
         "flow_prev": {},
         "flow_alerts": {},
-        "departed": [],
     }
 
 
@@ -523,27 +520,6 @@ def load_hits(conn: Any, date: str) -> list[dict[str, Any]] | None:
     return out
 
 
-def _departed_rows(conn: Any, date: str, stamp: str, current_symbols: set[str]) -> list[dict[str, Any]]:
-    """当日进入过展示集、当前已离池的票（只读存档，展示层用）。
-
-    存档每轮刷新展示集的 `last_seen`；停更且不在当前展示集的票即「进过又出去」。
-    当前展示集整体排除，兼容 `MBL_PERSIST=0` 时存档 last_seen 未刷新的情形。
-    """
-    hits = load_hits(conn, date)
-    if not hits:
-        return []
-    stamp_full = f"{date} {stamp}"
-    out = [
-        h
-        for h in hits
-        if str(h.get("symbol") or "") not in current_symbols
-        and str(h.get("last_seen") or "") != stamp_full
-    ]
-    out.sort(key=lambda h: str(h.get("symbol") or ""))
-    out.sort(key=lambda h: str(h.get("last_seen") or ""), reverse=True)
-    return out
-
-
 def _source_snapshot(
     conn: Any,
     name: str,
@@ -675,7 +651,7 @@ def observe(conn: Any, adapter: Any = None, board_items: list[dict] | None = Non
     today = now.date().isoformat()
     _roll_state(today)
     stamp = now.strftime("%H:%M:%S")
-    quotes = get_market_extra_snapshot(conn, "fund_flow", today)
+    quotes = get_market_extra_snapshot(conn, "fund_flow", today, copy=False)
 
     wash_src, pool_total = _wash_source(conn, quotes)
     sources: dict[str, dict[str, Any]] = {
@@ -722,12 +698,6 @@ def observe(conn: Any, adapter: Any = None, board_items: list[dict] | None = Non
             _persist_hits(conn, today, _display_rows(), stamp)
         except EXTERNAL_FAILURES as e:
             logger.warning("主板启动点存档写入失败（不影响展示）: %s: %s", type(e).__name__, e)
-    _state["departed"] = _departed_rows(
-        conn,
-        today,
-        stamp,
-        {str(r.get("symbol") or "") for r in _display_rows()},
-    )
 
 
 def note() -> str:
@@ -801,11 +771,6 @@ def format_terminal_block() -> str:
             lines.append("  — 行情未就绪（批量报价未覆盖，不判阶段）")
             for i, r in enumerate(unready, 1):
                 lines.append(f"    {i}. {_row_line(r)}")
-    departed = _state.get("departed") or []
-    if departed:
-        lines.append(f"  — 当日进入过（已离池，{len(departed)} 只）")
-        for h in departed:
-            lines.append(f"    · {_departed_line(h)}")
     lines.append(f"  {note()}")
     hist = _form_histogram()
     if hist:
@@ -822,20 +787,6 @@ def _row_line(r: Mapping[str, Any]) -> str:
     label = name if name and name != symbol else "—"
     heat = f" · 人气 {r['heat']}" if r.get("heat") else ""
     return f"{symbol} {label} {price} {pct} | [{r.get('form') or '?'}] {r['profile']} · {source}{heat}"
-
-
-def _departed_line(h: Mapping[str, Any]) -> str:
-    """离池票用 `·` 前缀，避免被 `ai_digest.panel` 当成当前命中行解析。"""
-    symbol = str(h.get("symbol") or "")
-    name = str(h.get("name") or symbol)
-    label = name if name and name != symbol else "—"
-    seen = str(h.get("last_seen") or "")
-    seen_time = seen.split(" ", 1)[1] if " " in seen else seen
-    source = str(h.get("source") or SOURCE_WASH)
-    return (
-        f"{symbol} {label} {_fmt_price(h.get('last_price'))} {_fmt_pct(h.get('last_percent'))}"
-        f" | [{h.get('form') or '?'}] {h.get('profile') or ''} · {source} · 最后可见 {seen_time}"
-    )
 
 
 def snapshot_payload() -> dict[str, Any]:
@@ -871,7 +822,6 @@ def snapshot_payload() -> dict[str, Any]:
         "form_histogram": _form_histogram(),
         "sources": source_payload,
         "flow_surge": [dict(a) for a in _state["flow_alerts"].values()],
-        "departed": [dict(h) for h in _state.get("departed") or []],
         "pending": [_signal_row(r) for r in display if not r.get("unready") and r.get("stage") == MBL_STAGE_PENDING],
         "started": [_signal_row(r) for r in display if not r.get("unready") and r.get("stage") == MBL_STAGE_STARTED],
         "unready": [_signal_row(r) for r in display if r.get("unready")],
