@@ -45,7 +45,9 @@ def get_conn(db_path: str | None = None) -> sqlite3.Connection:
         from scanner import config as _config  # 调用时读模块属性，patch 可见
 
         db_path = _config.DB_PATH
-    conn = sqlite3.connect(db_path, timeout=10.0)
+    from scanner.db.batch_conn import BatchConnection
+
+    conn = sqlite3.connect(db_path, timeout=10.0, factory=BatchConnection)
     conn.execute("PRAGMA busy_timeout=10000")
     conn.execute("PRAGMA journal_mode=WAL")
     return conn

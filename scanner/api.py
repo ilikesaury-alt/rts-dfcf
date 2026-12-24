@@ -50,6 +50,26 @@ logger = logging.getLogger(__name__)
 # （kline/分时/榜单/市值/指数）自动受益，无需各自处理。
 _session_refresh_lock = threading.Lock()
 
+# 单轮行情批量补全缓存：由主循环在轮首 begin/轮末 end 清空；仅在一轮内复用跨模块
+# 重叠 symbols 的批量报价，避免 A/B/C/主板/主力异动各自重复请求同一批股票。
+_QUOTE_ROUND_LOCK = threading.Lock()
+_QUOTE_ROUND_CACHE: dict[str, dict] = {}
+_QUOTE_ROUND_ACTIVE = False
+
+
+def begin_quote_round() -> None:
+    global _QUOTE_ROUND_ACTIVE
+    with _QUOTE_ROUND_LOCK:
+        _QUOTE_ROUND_CACHE.clear()
+        _QUOTE_ROUND_ACTIVE = True
+
+
+def end_quote_round() -> None:
+    global _QUOTE_ROUND_ACTIVE
+    with _QUOTE_ROUND_LOCK:
+        _QUOTE_ROUND_CACHE.clear()
+        _QUOTE_ROUND_ACTIVE = False
+
 
 def _is_session_expired(resp: requests.Response) -> bool:
     """session 失效信号：401/403、400(token 过期)、被重定向到 passport 登录、
@@ -893,8 +913,14 @@ def fetch_hot_quotes_batch(session: requests.Session, symbols: list[str], batch_
     """
     if not symbols:
         return {}
-
-    batches = [symbols[i : i + batch_size] for i in range(0, len(symbols), batch_size)]
+    uniq = list(dict.fromkeys(symbols))
+    with _QUOTE_ROUND_LOCK:
+        active = _QUOTE_ROUND_ACTIVE
+        cached = {sym: _QUOTE_ROUND_CACHE[sym] for sym in uniq if sym in _QUOTE_ROUND_CACHE} if active else {}
+    missing = [sym for sym in uniq if sym not in cached]
+    if not missing:
+        return cached
+    batches = [missing[i : i + batch_size] for i in range(0, len(missing), batch_size)]
 
     def _fetch_batch(batch: list[str]) -> dict[str, dict]:
         url = f"https://stock.xueqiu.com/v5/stock/batch/quote.json?symbol={','.join(batch)}"
@@ -935,6 +961,12 @@ def fetch_hot_quotes_batch(session: requests.Session, symbols: list[str], batch_
     for part in partials:
         result.update(part)
 
+    if active:
+        with _QUOTE_ROUND_LOCK:
+            _QUOTE_ROUND_CACHE.update(result)
+        merged = {sym: dict(q) for sym, q in cached.items()}
+        merged.update({sym: dict(q) for sym, q in result.items()})
+        return merged
     if not result:
         logger.warning("hot_watch 批量行情补全返回空（全部批次失败）")
     return result

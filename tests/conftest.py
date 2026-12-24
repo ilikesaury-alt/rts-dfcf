@@ -42,6 +42,7 @@ def _isolate_process_caches():
     只清缓存不动数据：生产语义（长驻进程 + TTL 复用）不受影响。
     以后再有同款模块级缓存，一并加进来。
     """
+    import scanner.api as api_mod
     import scanner.concept as concept_mod
     import scanner.db.snapshot_cache as snapshot_cache_mod
     import scanner.kline_fetch as kf_mod
@@ -50,6 +51,8 @@ def _isolate_process_caches():
     kf_mod._neg_kline.clear()
     snapshot_cache_mod._cache.clear()
     snapshot_cache_mod._tracked.clear()
+    api_mod._QUOTE_ROUND_CACHE.clear()
+    api_mod._QUOTE_ROUND_ACTIVE = False
     yield
 
 

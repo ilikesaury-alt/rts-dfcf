@@ -33,6 +33,7 @@ else:
 
 from scanner import after_hours, crosssection, main_force_watch, mainboard_launch_watch
 from scanner.announcement_prefetch import request_prefetch
+from scanner.api import begin_quote_round, end_quote_round
 from scanner.backtest import backfill_outcomes
 from scanner.config import (
     AFTERNOON_END,
@@ -65,6 +66,7 @@ from scanner.database import (
     save_kline_to_db,
     save_recommendations,
 )
+from scanner.db.batch_conn import begin_round_batch, end_round_batch
 from scanner.display import display
 from scanner.feishu import crosssection_has_content, push_feishu
 from scanner.fundamentals import start_fund_risk_warmup
@@ -605,6 +607,8 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                     continue
 
                 conn = _ensure_conn(conn)
+                begin_round_batch(conn)
+                begin_quote_round()
 
                 xq_raw = adapter.fetch_biaosheng()
                 _prof.mark("biaosheng")
@@ -618,6 +622,8 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                     _prof.mark("mainboard")
                     _observe_main_force(conn, adapter)
                     _prof.mark("main_force")
+                    end_quote_round()
+                    end_round_batch(conn, commit=True)
                     print("\r  [!] 飙升榜数据为空，等待刷新...", end="", flush=True)
                     time.sleep(interval)
                     continue
@@ -879,6 +885,10 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                 # 与「按 c 复制」同一份 tee 采集文本，不重渲染不重算；每轮整份覆盖，
                 # 文件里只留最近一次。写盘异常在 save_panel_round 内部吞掉，绝不断主循环。
                 save_panel_round()
+                # 本轮主连接写入合并为一次物理提交；随后的公告预取/本地看板
+                # 由独立连接写入，必须先释放主连接写锁。
+                end_quote_round()
+                end_round_batch(conn, commit=True)
 
                 # ── 候选票公告预取（m025，非阻塞旁路）──
                 # 位置：**紧跟 save_panel_round 之后**（渲染已完成、view 是终稿）。
@@ -987,8 +997,14 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                     _remaining -= _step
                 print()
             except KeyboardInterrupt:
+                end_quote_round()
+                with contextlib.suppress(sqlite3.Error):
+                    end_round_batch(conn, commit=False)
                 raise
             except requests.RequestException as e:
+                end_quote_round()
+                with contextlib.suppress(sqlite3.Error):
+                    end_round_batch(conn, commit=False)
                 # 处理器内 print 不可裸调：stdout 管道已断（tee 读端被杀/SSH 断连）
                 # 且本轮首个 print 前就抛网络异常时，此处再抛 BrokenPipeError 不会被
                 # 同级 handler 捕获 → 守护进程终止（2026-09-29 审查修复）。
@@ -999,10 +1015,16 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                     _silence_stdout()
                 time.sleep(min(interval, 60))
             except (BrokenPipeError, OSError) as e:
+                end_quote_round()
+                with contextlib.suppress(sqlite3.Error):
+                    end_round_batch(conn, commit=False)
                 _log_exception(f"输出异常（stdout 已降级）: {e}")
                 _silence_stdout()
                 time.sleep(min(interval, 30))
             except Exception as e:
+                end_quote_round()
+                with contextlib.suppress(sqlite3.Error):
+                    end_round_batch(conn, commit=False)
                 _log_exception("循环异常", e)
                 try:
                     print(f"\n  [!] 循环异常，已自动续跑: {type(e).__name__}: {e}")

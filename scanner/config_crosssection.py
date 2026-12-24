@@ -375,6 +375,10 @@ CS_XQ_PAGES = int(_env_float("RTS_CS_XQ_PAGES", 15))
 # 雪球单页条数（上限 100：实测 size>100 静默降为 30，故硬限在这一层）
 CS_XQ_PAGE_SIZE = 100
 
+# 雪球分页并发数（有界；每线程独立 Session 复用连接池；仅在真实 requests.Session
+# 且首页满页时启用，失败页仍按整轮丢弃处理）
+CS_XQ_CONCURRENCY = int(_env_float("RTS_CS_XQ_CONCURRENCY", 4))
+
 # 雪球取数上限（防止异常页数配置把请求打爆）：页数 × 每页。
 # 取全量时该值 ≈1412，分位分母与东财路径同为全市场口径。
 CS_XQ_RANK_WINDOW = CS_XQ_PAGES * CS_XQ_PAGE_SIZE
@@ -404,6 +408,7 @@ __all__ = [
     "CS_SOURCE",
     "CS_XQ_PAGES",
     "CS_XQ_PAGE_SIZE",
+    "CS_XQ_CONCURRENCY",
     "CS_XQ_RANK_WINDOW",
     "CS_ENABLED",
     "CS_TTL_SEC",

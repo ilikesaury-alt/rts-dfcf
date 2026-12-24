@@ -11,15 +11,18 @@ import json
 import logging
 import re
 import sqlite3
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import date as _date
 from datetime import timedelta as _td
-from typing import Collection, Sequence
+from typing import Any, Collection, Sequence
 
 from scanner.config import (
+    FUND_OUTFLOW_NET_PCT,
     HOT_MAX_MARKET_CAP,
     HOT_MIN_PERCENT,
+    MAX_STOCK_PRICE,
     MOMENTUM_LAUNCH_VOL,
     OFFBOARD_DISPLAY_TOP,
     OFFBOARD_DWELL_MAX,
@@ -35,6 +38,8 @@ from scanner.config import (
 )
 from scanner.display_gates import code_of, common_hard_gate
 from scanner.hot_watch import is_hot_universe
+from scanner.market_snapshot import MarketSnapshot
+from scanner.market_snapshot import available as market_snapshot_available
 from scanner.models import make_kline_bar
 from scanner.offboard_flow import load_flow_history, sum_main_net
 from scanner.trading_session import is_trading_day
@@ -176,19 +181,41 @@ def offboard_gate(c: OffboardCandidate, *, retain: bool = False) -> str | None:
     )
     if reason:
         return reason
-    if not is_hot_universe(c.exchange, c.code):
+    extra = _offboard_extra_reason(
+        code=c.code,
+        exchange=c.exchange,
+        percent=c.percent,
+        volume_ratio=c.volume_ratio,
+        amount=c.amount,
+        float_cap=c.float_market_capital,
+        retain=retain,
+    )
+    return extra if extra else _flow_gate_reason(c)
+
+
+def _offboard_extra_reason(
+    *,
+    code: str,
+    exchange: str,
+    percent: float,
+    volume_ratio: float,
+    amount: float,
+    float_cap: float,
+    retain: bool,
+) -> str | None:
+    if not is_hot_universe(exchange, code):
         return "非创业板个股(非沪深交易所)"
-    if c.percent <= HOT_MIN_PERCENT:
+    if percent <= HOT_MIN_PERCENT:
         return "当前非上涨状态"
-    if c.percent > OFFBOARD_T2_TODAY_MAX:
-        return f"涨幅过高({c.percent:.2f}%>{OFFBOARD_T2_TODAY_MAX:.0f}%)"
-    if not retain and c.volume_ratio < MOMENTUM_LAUNCH_VOL:
-        return f"量比不足({c.volume_ratio:.2f}<{MOMENTUM_LAUNCH_VOL})"
-    if not retain and c.amount < OFFBOARD_MIN_AMOUNT:
-        return f"成交额不足({c.amount / 1e4:.0f}万<{OFFBOARD_MIN_AMOUNT / 1e4:.0f}万)"
-    if c.float_market_capital < OFFBOARD_MIN_FLOAT_CAP:
-        return f"流通市值过小({c.float_market_capital / 1e8:.1f}亿<{OFFBOARD_MIN_FLOAT_CAP / 1e8:.0f}亿)"
-    return _flow_gate_reason(c)
+    if percent > OFFBOARD_T2_TODAY_MAX:
+        return f"涨幅过高({percent:.2f}%>{OFFBOARD_T2_TODAY_MAX:.0f}%)"
+    if not retain and volume_ratio < MOMENTUM_LAUNCH_VOL:
+        return f"量比不足({volume_ratio:.2f}<{MOMENTUM_LAUNCH_VOL})"
+    if not retain and amount < OFFBOARD_MIN_AMOUNT:
+        return f"成交额不足({amount / 1e4:.0f}万<{OFFBOARD_MIN_AMOUNT / 1e4:.0f}万)"
+    if float_cap < OFFBOARD_MIN_FLOAT_CAP:
+        return f"流通市值过小({float_cap / 1e8:.1f}亿<{OFFBOARD_MIN_FLOAT_CAP / 1e8:.0f}亿)"
+    return None
 
 #: (正则, code, 读数分组号 | None)。顺序敏感：先匹配到的赢。
 #: 用正则而不是 `startswith`：部分理由串的**数值在开头**（`10日主力累计-500万<0万`、
@@ -227,6 +254,23 @@ _REASON_RULES: tuple[tuple[str, str, int | None], ...] = (
 
 _REASON_RULES_COMPILED = tuple((re.compile(pat), code, grp) for pat, code, grp in _REASON_RULES)
 
+
+def _reason_head(pattern: str) -> str:
+    body = pattern[1:] if pattern.startswith("^") else pattern
+    if not body:
+        return ""
+    if body[0].isdigit() or body.startswith(r"\d"):
+        return "#digit"
+    return body[:1]
+
+
+_REASON_RULES_BY_HEAD: dict[str, tuple] = {}
+for _rule in _REASON_RULES_COMPILED:
+    _head = _reason_head(_rule[0].pattern)
+    _REASON_RULES_BY_HEAD.setdefault(_head, ())
+    _REASON_RULES_BY_HEAD[_head] += (_rule,)
+
+
 def reason_code(reason: str) -> tuple[str, float | None]:
     """拒绝理由串 → `(门 ID, 该门读数)`。`code='unknown'` = 未覆盖的新分支（应补规则）。
 
@@ -235,7 +279,10 @@ def reason_code(reason: str) -> tuple[str, float | None]:
     解析不出来时 `value=None`（code 仍然正确，聚合不受影响）。
     """
     text = str(reason or "")
-    for pat, code, grp in _REASON_RULES_COMPILED:
+    if not text:
+        return "unknown", None
+    head = "#digit" if text[0].isdigit() else text[0]
+    for pat, code, grp in _REASON_RULES_BY_HEAD.get(head, ()):
         m = pat.match(text)
         if m is None:
             continue
@@ -486,6 +533,7 @@ def _snapshot_row_to_candidate(symbol: str, payload: dict, names: dict[str, str]
     本函数对「快照值」与「实时值」无感，同一套字段码解析，故覆盖对它是透明的。
     """
     code = code_of(symbol)
+    main_pct = to_float(payload.get("main_pct"), None)
     return OffboardCandidate(
         symbol=symbol,
         code=code,
@@ -498,15 +546,97 @@ def _snapshot_row_to_candidate(symbol: str, payload: dict, names: dict[str, str]
         # 上报原值：量比去偏时由 `volume_bias.apply_bias` 写进快照（vol_ratio_raw），
         # 未去偏时为 0 ⇒ 落库时写 NULL（旧行同义）。
         volume_ratio_raw=to_float(payload.get("vol_ratio_raw"), 0.0) or 0.0,
-        main_pct=to_float(payload.get("main_pct"), 0.0) or 0.0,
+        main_pct=main_pct or 0.0,
         volume=to_float(payload.get("volume"), 0.0) or 0.0,
         amount=to_float(payload.get("amount"), 0.0) or 0.0,
         market_capital=to_float(payload.get("total_cap"), 0.0) or 0.0,
         float_market_capital=to_float(payload.get("float_cap"), 0.0) or 0.0,
         turnover_rate=to_float(payload.get("turnover"), 0.0) or 0.0,
         exchange=symbol[:2],
-        ff_pct=to_float(payload.get("main_pct"), None),
+        ff_pct=main_pct,
     )
+
+def _build_candidates_vectorized(
+    snapshot: dict[str, dict],
+    board_codes: set[str],
+    skip: set[str],
+    names: dict[str, str],
+) -> tuple[list[OffboardCandidate], list[tuple[str, str]]]:
+    import numpy as np
+
+    ms = MarketSnapshot.from_payloads(snapshot, names)
+    n = ms.n
+    if n == 0:
+        return [], []
+    filtered = ms.active_prefix_mask.copy()
+    if board_codes:
+        board_mask = np.fromiter((code in board_codes for code in ms.codes), dtype=bool, count=n)
+        filtered &= ~board_mask
+    if skip:
+        skip_mask = np.fromiter((sym in skip for sym in ms.symbols), dtype=bool, count=n)
+        filtered &= ~skip_mask
+    reasons = np.full(n, None, dtype=object)
+    active = filtered.copy()
+
+    def assign_scalar(mask: Any, text: str) -> None:
+        m = active & mask
+        if m.any():
+            reasons[m] = text
+            active[m] = False
+
+    def assign_fmt(mask: Any, fn: Any) -> None:
+        m = active & mask
+        if not m.any():
+            return
+        for idx in np.flatnonzero(m):
+            reasons[idx] = fn(int(idx))
+        active[m] = False
+
+    assign_scalar(ms.st_mask, "ST/退市风险股")
+    assign_scalar(~ms.gem_mask, "非创业板个股")
+    assign_scalar(ms.price <= 0, "无有效报价")
+    assign_scalar(ms.volume <= 0, "无成交量(停牌或未成交)")
+    assign_fmt(ms.price > MAX_STOCK_PRICE, lambda i: f"价格过高({float(ms.price[i]):.2f}>{MAX_STOCK_PRICE:.0f})")
+    assign_fmt(
+        (ms.total_cap > 0) & (ms.total_cap > HOT_MAX_MARKET_CAP),
+        lambda i: f"市值过大({float(ms.total_cap[i]) / 1e8:.0f}亿>{HOT_MAX_MARKET_CAP / 1e8:.0f}亿)",
+    )
+    mp_ok = np.isfinite(ms.main_pct)
+    assign_fmt(mp_ok & (ms.main_pct <= FUND_OUTFLOW_NET_PCT), lambda i: f"主力净流出({float(ms.main_pct[i]):.1f}%)")
+    hot_mask = np.fromiter(
+        (is_hot_universe(sym[:2], code) for sym, code in zip(ms.symbols, ms.codes, strict=True)),
+        dtype=bool,
+        count=n,
+    )
+    assign_scalar(~hot_mask, "非创业板个股(非沪深交易所)")
+    assign_scalar(ms.percent <= HOT_MIN_PERCENT, "当前非上涨状态")
+    assign_fmt(
+        ms.percent > OFFBOARD_T2_TODAY_MAX,
+        lambda i: f"涨幅过高({float(ms.percent[i]):.2f}%>{OFFBOARD_T2_TODAY_MAX:.0f}%)",
+    )
+    assign_fmt(
+        ms.vol_ratio < MOMENTUM_LAUNCH_VOL,
+        lambda i: f"量比不足({float(ms.vol_ratio[i]):.2f}<{MOMENTUM_LAUNCH_VOL})",
+    )
+    assign_fmt(
+        ms.amount < OFFBOARD_MIN_AMOUNT,
+        lambda i: f"成交额不足({float(ms.amount[i]) / 1e4:.0f}万<{OFFBOARD_MIN_AMOUNT / 1e4:.0f}万)",
+    )
+    assign_fmt(
+        ms.float_cap < OFFBOARD_MIN_FLOAT_CAP,
+        lambda i: f"流通市值过小({float(ms.float_cap[i]) / 1e8:.1f}亿<{OFFBOARD_MIN_FLOAT_CAP / 1e8:.0f}亿)",
+    )
+    out: list[OffboardCandidate] = []
+    rejects: list[tuple[str, str]] = []
+    for i in np.flatnonzero(filtered):
+        sym = ms.symbols[int(i)]
+        reason = reasons[int(i)]
+        if reason is not None:
+            rejects.append((sym, str(reason)))
+            continue
+        out.append(_snapshot_row_to_candidate(sym, snapshot[sym], names))
+    return out, rejects
+
 
 def build_candidates(
     snapshot: dict[str, dict],
@@ -536,22 +666,41 @@ def build_candidates(
     rejects: list[tuple[str, str]] = []
     sums: dict[str, float] = {}
 
-    for symbol, payload in snapshot.items():
-        if not payload:
-            continue
-        code = code_of(symbol)
-        # 先做零成本过滤（代码前缀 / 榜内 / 已推荐），再构造对象跑门 —— 门里有价格、
-        # 市值等多个浮点比较，对 5000 多行全跑一遍是纯浪费。
-        if not code.startswith(("300", "301")):
-            continue
-        if code in board_codes or symbol in skip:
-            continue
-        c = _snapshot_row_to_candidate(symbol, payload, names)
-        reason = offboard_gate(c)
-        if reason:
-            rejects.append((symbol, reason))
-            continue
-        out.append(c)
+    if market_snapshot_available():
+        out, rejects = _build_candidates_vectorized(snapshot, board_codes, skip, names)
+    else:  # pragma: no cover - 极简环境无 numpy：标量路径
+        for symbol, payload in snapshot.items():
+            if not payload:
+                continue
+            code = code_of(symbol)
+            if not code.startswith(("300", "301")):
+                continue
+            if code in board_codes or symbol in skip:
+                continue
+            name = str(payload.get("name") or names.get(symbol) or code)
+            reason = common_hard_gate(
+                name=name,
+                code=code,
+                current=to_float(payload.get("price"), 0.0) or 0.0,
+                market_cap=to_float(payload.get("total_cap"), 0.0) or 0.0,
+                volume=to_float(payload.get("volume"), 0.0) or 0.0,
+                ff_pct=to_float(payload.get("main_pct"), None),
+                max_market_cap=HOT_MAX_MARKET_CAP,
+            )
+            if not reason:
+                reason = _offboard_extra_reason(
+                    code=code,
+                    exchange=symbol[:2],
+                    percent=to_float(payload.get("percent"), 0.0) or 0.0,
+                    volume_ratio=to_float(payload.get("vol_ratio"), 0.0) or 0.0,
+                    amount=to_float(payload.get("amount"), 0.0) or 0.0,
+                    float_cap=to_float(payload.get("float_cap"), 0.0) or 0.0,
+                    retain=False,
+                )
+            if reason:
+                rejects.append((symbol, reason))
+                continue
+            out.append(_snapshot_row_to_candidate(symbol, payload, names))
 
     # ── 第二阶段：N 日主力累计净流入门（2026-11-03）──
     # 放最后是**性能**考虑：全市场 1400+ 只查一次要 1.4s，而幸存者通常几十只。
@@ -613,6 +762,10 @@ def _clean_bars(raw) -> list:
             out.append(bar)
     return out
 
+_CLEANED_KLINES_CACHE: OrderedDict[tuple[str, str, str], list] = OrderedDict()
+_CLEANED_KLINES_CACHE_MAX = 512
+
+
 def _read_cached_klines(conn, symbols: list[str], fetch_date: str) -> dict[str, list]:
     """读当日已缓存的榜外日线 → {symbol: [bar, ...]}（缺失者不出现在结果里）。"""
     if conn is None or not symbols:
@@ -631,13 +784,25 @@ def _read_cached_klines(conn, symbols: list[str], fetch_date: str) -> dict[str, 
             logger.warning("榜外K线池读取失败（按无数据继续）: %s", e)
             continue
         for sym, payload in rows:
-            try:
-                bars = json.loads(payload)
-            except (json.JSONDecodeError, TypeError):
+            if not isinstance(payload, str):
                 continue
-            cleaned = _clean_bars(bars)
+            key = (sym, fetch_date, payload)
+            cached = _CLEANED_KLINES_CACHE.get(key)
+            if cached is None:
+                try:
+                    bars = json.loads(payload)
+                except (json.JSONDecodeError, TypeError):
+                    cleaned: list = []
+                else:
+                    cleaned = _clean_bars(bars)
+                _CLEANED_KLINES_CACHE[key] = cleaned
+                while len(_CLEANED_KLINES_CACHE) > _CLEANED_KLINES_CACHE_MAX:
+                    _CLEANED_KLINES_CACHE.popitem(last=False)
+            else:
+                _CLEANED_KLINES_CACHE.move_to_end(key)
+                cleaned = cached
             if cleaned:
-                out[sym] = cleaned
+                out[sym] = [dict(bar) for bar in cleaned]
     return out
 
 def _fetch_klines_batch(adapter, symbols: list[str]) -> dict[str, list]:

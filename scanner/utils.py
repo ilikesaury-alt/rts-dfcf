@@ -4,6 +4,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+from functools import lru_cache
 from typing import overload
 
 from scanner.config import CACHE_MAX_ENTRIES
@@ -49,6 +50,11 @@ def to_float(v, default: float | None = 0.0) -> float | None:
     inf 与任何数值比较恒为真/假，会绕过节流与越界/档位判断（如 current > MAX_STOCK_PRICE），
     故统一用 math.isfinite。
     """
+    t = type(v)
+    if t is float:
+        return v if math.isfinite(v) else default
+    if t is int:
+        return float(v)
     try:
         f = float(v)
         return default if not math.isfinite(f) else f  # NaN/±inf → default
@@ -112,6 +118,7 @@ def cache_put(cache: dict, key, value, max_entries: int = CACHE_MAX_ENTRIES) -> 
         cache.pop(next(iter(cache)))
 
 
+@lru_cache(maxsize=16384)
 def is_st(name: str) -> bool:
     """风险警示股（ST/*ST）与退市整理期股（含"退市" / 名为"XX退" / 以"退"开头）。
 
@@ -166,6 +173,7 @@ def today_close_from_kline(kline, today_str, fallback: float = 0.0) -> float:
     return fallback
 
 
+@lru_cache(maxsize=16384)
 def _strip_exchange(code: str) -> str:
     if len(code) > 2 and code[:2] in ("SH", "SZ", "BJ"):
         return code[2:]

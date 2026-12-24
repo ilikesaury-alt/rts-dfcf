@@ -1840,6 +1840,65 @@ class TestXueqiuPartialPagination:
         assert cs._fetch_from_xueqiu() == {}
 
 
+class TestXueqiuConcurrentPagination:
+    def _fake_session(self, monkeypatch, pages, *, lock, calls):
+        import requests as _requests
+
+        class _S(_requests.Session):
+            def __init__(self):
+                super().__init__()
+                self.calls = calls
+                self.lock = lock
+
+            def get(self, url, params=None, timeout=None):
+                page = int(params["page"])
+                with self.lock:
+                    self.calls.append(page)
+                rows = pages.get(page)
+                if isinstance(rows, Exception):
+                    raise rows
+                if isinstance(rows, _FakeResponse):
+                    return rows
+                if rows is None:
+                    return _FakeResponse({"data": {"list": []}})
+                return _FakeResponse({"data": {"count": len(rows), "list": rows}})
+
+        return _S()
+
+    def test_real_session_full_first_page_uses_bounded_concurrency(self, monkeypatch):
+        import threading
+
+        lock = threading.Lock()
+        calls: list[int] = []
+        page1 = [_xq_row(f"SZ30{i:04d}", f"N{i}", 1.0) for i in range(100)]
+        page2 = [_xq_row("SZ300200", "B", 0.8)]
+        main = self._fake_session(monkeypatch, {1: page1, 2: page2, 3: []}, lock=lock, calls=calls)
+        monkeypatch.setattr(cs, "_xq_get_session", lambda: main)
+        monkeypatch.setattr(cs, "_clone_xq_session", lambda sess: self._fake_session(monkeypatch, {1: page1, 2: page2, 3: []}, lock=lock, calls=calls))
+        monkeypatch.setattr(cs, "CS_XQ_PAGES", 3)
+        monkeypatch.setattr(cs, "CS_XQ_CONCURRENCY", 2)
+        monkeypatch.setattr(cs, "_xq_workers", None)
+        out = cs._fetch_from_xueqiu()
+        assert len(out) == 101
+        assert set(calls) == {1, 2, 3}
+
+    def test_concurrent_page_failure_drops_whole_round(self, monkeypatch):
+        import threading
+
+        lock = threading.Lock()
+        calls: list[int] = []
+        page1 = [_xq_row(f"SZ30{i:04d}", f"N{i}", 1.0) for i in range(100)]
+        main = self._fake_session(
+            monkeypatch, {1: page1, 2: _FakeResponse({}, status_code=500)}, lock=lock, calls=calls
+        )
+        monkeypatch.setattr(cs, "_xq_get_session", lambda: main)
+        monkeypatch.setattr(cs, "_clone_xq_session", lambda sess: self._fake_session(monkeypatch, {1: page1}, lock=lock, calls=calls))
+        monkeypatch.setattr(cs, "CS_XQ_PAGES", 2)
+        monkeypatch.setattr(cs, "CS_XQ_CONCURRENCY", 2)
+        monkeypatch.setattr(cs, "_xq_workers", None)
+        assert cs._fetch_from_xueqiu() == {}
+
+
 def test_gate_conjunction_is_not_reimplemented_outside_the_single_source():
     """三闸合取**只许**出现在 `crosssection_view.display_hidden_gate`。
 

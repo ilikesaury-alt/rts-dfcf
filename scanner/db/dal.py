@@ -597,19 +597,16 @@ def save_offboard_rejections(
     rec_date = today or now_beijing().date().isoformat()
     now_t = now_beijing().isoformat(timespec="seconds")
 
-    # 兼容两种行形状（m026 前后）：
-    #   · 9 元组（现行 `_rejection_rows`）：sym, name, reason, pct, vr, mp, gate, code, value
-    #   · 6 元组（旧调用方 / 外部脚本）：sym, name, reason, pct, vr, mp —— 结构化三列由
-    #     本函数**自己解析**补齐（`reason_code` 在 dal 侧不 import 以免循环依赖，故内联）。
-    # 刻意不硬性要求 9 元组：`save_offboard_rejections` 是库层公共函数，收紧入参会
-    # 静默打断既有调用方（本次改动就撞到单测）。
-    def _norm(r: tuple) -> tuple:
+    params: list[tuple] = []
+    for r in rows:
         if len(r) >= 9:
-            return tuple(r[:9])
-        # 6 元组：补 gate / code / value（gate 未知 → None，不做猜测）
-        return (*tuple(r[:6]), None, None, None)
-
-    payload = [(rec_date, *_norm(r)[:9], now_t, now_t) for r in rows]
+            sym, name, reason, pct, vr, mp, gate, code, value = r[:9]
+        else:
+            sym, name, reason, pct, vr, mp = r[:6]
+            gate = code = value = None
+        params.append(
+            (rec_date, sym, name, reason, pct, vr, mp, gate, code, value, now_t, now_t, reason, pct, vr, mp)
+        )
     try:
         conn.executemany(
             "INSERT INTO offboard_rejections "
@@ -630,11 +627,10 @@ def save_offboard_rejections(
             "hits = offboard_rejections.hits + 1, "
             "updated = excluded.updated",
             # 首次态四列 + first_time 刻意不出现在 DO UPDATE 里 ⇒ 首次写入即冻结。
-            # 注意 INSERT 分支里 first_* 也要给值（就是本次的值）。
-            [(*p, p[3], p[4], p[5], p[6]) for p in payload],
+            params,
         )
         conn.commit()
-        return len(payload)
+        return len(params)
     except sqlite3.Error as e:
         logger.warning(f"save_offboard_rejections 落库失败（B段拒绝留痕缺失，不影响扫描）: {e}")
         try:

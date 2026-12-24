@@ -112,19 +112,30 @@ def load_flow_history(
 
     placeholders = ",".join("?" * len(uniq))
     date_placeholders = ",".join("?" * len(dates))
-    rows = conn.execute(
-        f"SELECT symbol, date, payload_json FROM market_extra_cache "  # noqa: S608 - 占位符由 len() 决定
-        f"WHERE data_type = ? AND symbol IN ({placeholders}) AND date IN ({date_placeholders}) "
-        f"ORDER BY symbol ASC, date DESC",
-        (FLOW_DATA_TYPE, *uniq, *dates),
-    ).fetchall()
-
+    sql_params = (FLOW_DATA_TYPE, *uniq, *dates)
     out: dict[str, list[tuple[str, float]]] = {}
-    for sym, date, payload in rows:
-        net = _parse_main_net(payload)
-        if net is None:
-            continue
-        out.setdefault(sym, []).append((date, net))
+    try:
+        rows = conn.execute(
+            f"SELECT symbol, date, json_extract(payload_json, '$.main_net') FROM market_extra_cache "  # noqa: S608 - 占位符由 len() 决定
+            f"WHERE data_type = ? AND symbol IN ({placeholders}) AND date IN ({date_placeholders}) "
+            f"ORDER BY symbol ASC, date DESC",
+            sql_params,
+        ).fetchall()
+        for sym, date, net in rows:
+            if isinstance(net, (int, float)):
+                out.setdefault(sym, []).append((date, float(net)))
+    except sqlite3.OperationalError:
+        rows = conn.execute(
+            f"SELECT symbol, date, payload_json FROM market_extra_cache "  # noqa: S608 - 占位符由 len() 决定
+            f"WHERE data_type = ? AND symbol IN ({placeholders}) AND date IN ({date_placeholders}) "
+            f"ORDER BY symbol ASC, date DESC",
+            sql_params,
+        ).fetchall()
+        for sym, date, payload in rows:
+            net = _parse_main_net(payload)
+            if net is None:
+                continue
+            out.setdefault(sym, []).append((date, net))
 
     # 有 symbol 在最近 window 个全局日期里无足够记录（停牌/新股/坏行）⇒ 对这批
     # 回落最原始的全历史查询并截断，保持「每票自身最近 window 条有效记录」语义。

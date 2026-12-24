@@ -122,9 +122,12 @@ import sys
 import threading
 import time
 from collections import Counter, defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from statistics import median
 from typing import Any, Mapping
+
+import requests
 
 from scanner import market_extra
 from scanner.config import (
@@ -158,6 +161,7 @@ from scanner.config import (
     CS_TTL_SEC,
     CS_VOL_RATIO_WEIGHT,
     CS_WARMUP_ROUNDS,
+    CS_XQ_CONCURRENCY,
     CS_XQ_PAGE_SIZE,
     CS_XQ_PAGES,
     CS_XQ_RANK_WINDOW,
@@ -420,6 +424,111 @@ class _ValidatedSnapshot(dict):
     """雪球路径在取数循环内已完成 `_valid_snapshot` 的字段归一/过滤，带此标记。"""
 
 
+_xq_workers: tuple[Any, list[Any]] | None = None
+_xq_workers_lock = threading.Lock()
+
+
+def _clone_xq_session(session: Any) -> Any:
+    clone = requests.Session()
+    clone.trust_env = getattr(session, "trust_env", False)
+    clone.headers.update(session.headers)
+    clone.cookies.update(session.cookies)
+    probe = getattr(session, "proxies", None)
+    if isinstance(probe, Mapping):
+        clone.proxies.update(probe)
+    return clone
+
+
+def _xq_worker_sessions(session: Any, count: int) -> list[Any]:
+    if not isinstance(session, requests.Session):
+        return [session] * count
+    global _xq_workers
+    with _xq_workers_lock:
+        if _xq_workers is None or _xq_workers[0] is not session:
+            _xq_workers = (session, [_clone_xq_session(session) for _ in range(max(0, count - 1))])
+        _main, clones = _xq_workers
+        while len(clones) < count - 1:
+            clones.append(_clone_xq_session(session))
+        for clone in clones[: count - 1]:
+            clone.cookies.clear()
+            clone.cookies.update(session.cookies)
+            clone.headers.clear()
+            clone.headers.update(session.headers)
+            clone.trust_env = getattr(session, "trust_env", False)
+        return [session, *clones[: count - 1]]
+
+
+def _xq_fetch_page(session: Any, page: int) -> list[dict] | None:
+    try:
+        resp = session.get(
+            "https://stock.xueqiu.com/v5/stock/screener/quote/list.json",
+            params={
+                "page": page,
+                "size": CS_XQ_PAGE_SIZE,
+                "order": "desc",
+                "order_by": "percent5m",
+                "market": "CN",
+                "type": "cyb",
+            },
+            timeout=15,
+        )
+    except EXTERNAL_FAILURES as e:
+        logger.warning("横截面雪球取数失败（第 %d 页）: %s: %s", page, type(e).__name__, e)
+        return None
+    if resp.status_code != 200:
+        logger.warning("横截面雪球取数 HTTP %s（第 %d 页）", resp.status_code, page)
+        return None
+    try:
+        payload = resp.json()
+    except ValueError as e:
+        logger.warning("横截面雪球取数非 JSON（第 %d 页）: %s", page, e)
+        return None
+    data = payload.get("data") if isinstance(payload, dict) else None
+    return list((data.get("list") if isinstance(data, dict) else None) or [])
+
+
+def _absorb_xq_rows(out: dict[str, dict], rows: list[dict]) -> None:
+    for row in rows:
+        sym = _normalize_symbol(row.get("symbol"))
+        if not sym:
+            continue
+        name = str(row.get("name") or "")
+        if is_st(name):
+            continue
+        price = _fast_float(row.get("current"))
+        volume = _fast_float(row.get("volume"))
+        amount = _fast_float(row.get("amount"))
+        if price is None or volume is None or amount is None:
+            continue
+        if price <= 0 or volume <= 0 or amount <= 0:
+            continue
+        pct = _fast_float(row.get("percent"), 0.0) or 0.0
+        out[sym] = {
+            "price": price,
+            "percent": pct,
+            "volume": volume,
+            "amount": amount,
+            "vol_ratio": _fast_float(row.get("volume_ratio")),
+            "name": name,
+            "percent5m": _fast_float(row.get("percent5m")),
+            "turnover": _fast_float(row.get("turnover_rate")),
+            "main_net": None,
+            "float_cap": _fast_float(row.get("float_market_capital")),
+        }
+
+
+def _xq_result(out: dict[str, dict], failed_page: int | None) -> dict[str, dict]:
+    if failed_page is not None and out:
+        logger.warning(
+            "横截面雪球取数中断（第 %s 页失败，已取 %d 只 / 全集 %d） ⇒ 本轮整轮丢弃、不产出信号",
+            failed_page,
+            len(out),
+            CS_XQ_RANK_WINDOW,
+        )
+        return {}
+    return out
+
+
 def _fetch_from_xueqiu() -> dict[str, dict]:
     """从雪球 screener 取创业板 `percent5m` 降序前 N 页。
 
@@ -442,90 +551,66 @@ def _fetch_from_xueqiu() -> dict[str, dict]:
     另带 `name`，与东财 f14 同用途。
     """
     session = _xq_get_session()
-    base = "https://stock.xueqiu.com/v5/stock/screener/quote/list.json"
     out: dict[str, dict] = _ValidatedSnapshot()
-    #: 哪个页失败了（None = 全部正常结束）。**非空 + 已有数据 = 截断的全集**，
-    #: 不能当全集用（见尾段说明）。
-    failed_page: int | None = None
-    for page in range(1, max(1, CS_XQ_PAGES) + 1):
-        try:
-            resp = session.get(
-                base,
-                params={
-                    "page": page,
-                    "size": CS_XQ_PAGE_SIZE,
-                    "order": "desc",
-                    "order_by": "percent5m",
-                    "market": "CN",
-                    "type": "cyb",  # 创业板（实测 count=1412，正是本层取数域）
-                },
-                timeout=15,
-            )
-        except EXTERNAL_FAILURES as e:
-            logger.warning("横截面雪球取数失败（第 %d 页）: %s: %s", page, type(e).__name__, e)
-            failed_page = page
-            break
-        if resp.status_code != 200:
-            logger.warning("横截面雪球取数 HTTP %s（第 %d 页）", resp.status_code, page)
-            failed_page = page
-            break
-        # 形状防御放在解析处，而不是用 `except Exception` 兜（项目硬规则：只 catch
-        # `EXTERNAL_FAILURES`，编程错误必须冒泡）—— 上游偶发回 list/None/非 JSON。
-        try:
-            payload = resp.json()
-        except ValueError as e:  # 非 JSON（WAF 页）
-            logger.warning("横截面雪球取数非 JSON（第 %d 页）: %s", page, e)
-            failed_page = page
-            break
-        data = payload.get("data") if isinstance(payload, dict) else None
-        rows = (data.get("list") if isinstance(data, dict) else None) or []
-        if not rows:
-            break  # 空页 = 末页（正常结束，不是失败）
-        for row in rows:
-            sym = _normalize_symbol(row.get("symbol"))
-            if not sym:
-                continue
-            name = str(row.get("name") or "")
-            if is_st(name):
-                continue
-            price = _fast_float(row.get("current"))
-            volume = _fast_float(row.get("volume"))
-            amount = _fast_float(row.get("amount"))
-            if price is None or volume is None or amount is None:
-                continue
-            if price <= 0 or volume <= 0 or amount <= 0:
-                continue
-            pct = _fast_float(row.get("percent"), 0.0) or 0.0
-            out[sym] = {
-                "price": price,
-                "percent": pct,
-                "volume": volume,
-                "amount": amount,
-                "vol_ratio": _fast_float(row.get("volume_ratio")),
-                "name": name,
-                # 雪球原生 5 分钟涨速（%）。东财路径没有该字段，靠环形缓冲差分算。
-                "percent5m": _fast_float(row.get("percent5m")),
-                "turnover": _fast_float(row.get("turnover_rate")),
-                # 不映射 main_net_inflows：与 f62 口径不一致（见模块 docstring）。
-                "main_net": None,
-                "float_cap": _fast_float(row.get("float_market_capital")),
-            }
-        # 已取够 CS_XQ_RANK_WINDOW 就停（省请求）
-        if len(out) >= CS_XQ_RANK_WINDOW:
-            break
-    if failed_page is not None and out:
-        # 🔴 截断的全集**不能当全集用**：分位分母是 `CS_XQ_RANK_WINDOW=1500`，中途断在第 2 页
-        #   就只剩 100 只 ⇒ p95+ 会在残缺分母上凭空算出「异动」，而 `persist` 是当日
-        #   **单调累计且不回退**的 ⇒ 假信号会在全天污染 persist 与「今日优选」准入门槛
-        #   （≥30 轮）。宁可丢这一轮（下一轮 60s 后重试）也不污染当日口径。
-        logger.warning(
-            "横截面雪球取数中断（第 %s 页失败，已取 %d 只 / 全集 %d）"
-            " ⇒ 本轮整轮丢弃、不产出信号",
-            failed_page,
-            len(out),
-            CS_XQ_RANK_WINDOW,
-        )
+    max_pages = max(1, CS_XQ_PAGES)
+    window = CS_XQ_RANK_WINDOW
+    rows1 = _xq_fetch_page(session, 1)
+    if rows1 is None:
         return {}
+    if not rows1:
+        return out
+    _absorb_xq_rows(out, rows1)
+    if len(out) >= window or max_pages <= 1:
+        return out
+    failed_page: int | None = None
+    concurrency = max(1, int(CS_XQ_CONCURRENCY))
+    use_concurrent = (
+        concurrency > 1
+        and len(rows1) >= CS_XQ_PAGE_SIZE
+        and isinstance(session, requests.Session)
+    )
+    if not use_concurrent:
+        for page in range(2, max_pages + 1):
+            rows = _xq_fetch_page(session, page)
+            if rows is None:
+                failed_page = page
+                break
+            if not rows:
+                break
+            _absorb_xq_rows(out, rows)
+            if len(out) >= window:
+                break
+        return _xq_result(out, failed_page)
+    workers = _xq_worker_sessions(session, concurrency)
+    pages = list(range(2, max_pages + 1))
+    pos = 0
+    while pos < len(pages):
+        batch = pages[pos : pos + concurrency]
+        batch_workers = workers[: len(batch)]
+        if len(batch) == 1:
+            results = [_xq_fetch_page(batch_workers[0], batch[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+                futures = [pool.submit(_xq_fetch_page, worker, page) for worker, page in zip(batch_workers, batch, strict=True)]
+                results = [f.result() for f in futures]
+        stop = False
+        for page, rows in zip(batch, results, strict=True):
+            if rows is None:
+                failed_page = page
+                stop = True
+                break
+            if not rows:
+                stop = True
+                break
+            _absorb_xq_rows(out, rows)
+            if len(out) >= window:
+                stop = True
+                break
+        if stop:
+            break
+        pos += len(batch)
+    return _xq_result(out, failed_page)
+
     return out
 
 
