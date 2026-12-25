@@ -452,33 +452,41 @@ def parse_panel_text(text: str) -> PanelSnapshot | None:
     return PanelSnapshot(date=date, time=time, regions=tuple(regions), dropped=dropped)
 
 
-# ── 主板连扳启动点区（`◆` 区块，2026-12-12）─────────────────────────────────
+# ── 主板连板启动区（`◆` 区块，2026-12-24 重适配；2026-12-25 移除主力异动子段）──
 #
-# 为什么单独一套：这一区同样**不是** `view/render._table_row` 的表格，而是
-# `mainboard_launch_watch.format_terminal_block()` 手工拼的：
+# 该区不是表格，而是 `mainboard_launch_watch.format_terminal_block()` 手工拼的：
 #
-#     ◆ 主板连扳启动点 · 10:31:05 | 样本 洗盘池 6 只 · 核对 6 只 · 命中 6 只 · 飙升榜 候选 20/命中 1 …
-#       — 待启动（结构成立·今日未拉升）
-#         1. SZ000158 常山北明 13.88 +4.98% | [B 涨停后回调] 洗盘后企稳·…企稳·主力+5.37亿
-#       — 已启动（今日已拉升·确认）
-#         1. SH600410 华胜天成 20.10 +9.98% | [C 深度调整] 洗盘后企稳·…企稳·主力…
+#     ◆ 主板连板启动 · 10:31:05 | 样本 画像池 350 只 · 命中 90 只 · 首板 3 …
+#       — 首板启动（今日首板·画像匹配）
+#         1. SZ002242 九阳股份 10.33 +10.01% | [B 涨停后回调] 首板·换手板·可买·前20日+12.7%…
+#       — 待启动（画像匹配·今日未拉升）
+#         1. SH600410 华胜天成 20.10 +4.98% | [C 深度调整] 待启动·前20日… · 启动画像池 · 人气 …
 #       <note() 口径行>
-#       形态分布 B 涨停后回调×5 C 深度调整×1 …
+#       形态分布 B 涨停后回调×5 E 假破位反包×1 …
 #
 # 列宽切格那套解不了 ⇒ 按行形态解析（与 `≡` 区同一思路）。
 #
 # ⚠ 面板**每轮整份覆盖**，故这里拿到的是**最近一轮**，不是全天累计。命中 0 时块里只有
 #   首行 + 形态分布，必须能区分「块在、命中 0」与「块根本不在」（后者=扫描器没跑或
 #   `RTS_MB_LAUNCH=0`）—— 前者是「今天没有启动点」，后者是「这层没在工作」。
-_MBL_REGION_RE = re.compile(r"^\s*◆\s*主板连扳启动点\s*(?:·\s*(?P<time>\d{2}:\d{2}:\d{2}))?\s*\|?(?P<head>.*)$")
-_MBL_STAGE_RE = re.compile(r"^\s*—\s*(?P<stage>待启动|已启动|行情未就绪)")
+_MBL_REGION_RE = re.compile(
+    r"^\s*◆\s*主板连板启动(?:\s*·\s*主力异动)?\s*(?:·\s*(?P<time>\d{2}:\d{2}:\d{2}))?\s*\|?(?P<head>.*)$"
+)
+_MBL_STAGE_RE = re.compile(r"^\s*—\s*(?P<stage>首板启动|连板观察|已拉升|待启动|行情未就绪)")
+_MBL_STAGE_MAP = {
+    "首板启动": "首板",
+    "连板观察": "连板",
+    "已拉升": "拉升",
+    "待启动": "待启动",
+    "行情未就绪": "行情未就绪",
+}
 _MBL_ROW_RE = re.compile(
     r"^\s*\d{1,3}\.\s+(?P<symbol>(?:SH|SZ|BJ)?\d{6})\s+(?P<name>\S+)\s+"
     r"(?P<price>[\d.]+|—)\s+(?P<pct>[+-]?\d+(?:\.\d+)?%|—%)\s*\|\s*"
     r"\[(?P<form>[^\]]*)\]\s*(?P<profile>.*)$"
 )
 _MBL_HITS_RE = re.compile(r"命中\s*(\d+)\s*只")
-_MBL_CHECKED_RE = re.compile(r"(?:核对|检查)\s*(\d+)\s*只")
+_MBL_CHECKED_RE = re.compile(r"(?:核对|检查|画像池)\s*(\d+)\s*只")
 
 #: 主板块的列（送进提示词的「本区列」，与 `_region_lines` 渲染逐项同序）。
 _MBL_COLS: tuple[str, ...] = ("价格", "涨幅", "阶段", "形态", "画像")
@@ -486,7 +494,7 @@ _MBL_COLS: tuple[str, ...] = ("价格", "涨幅", "阶段", "形态", "画像")
 
 @dataclass(frozen=True)
 class MblBlock:
-    """面板里 `◆ 主板连扳启动点` 一区的结构化产物（**最近一轮**）。"""
+    """面板里 `◆ 主板连板启动` 一区的结构化产物（**最近一轮**）。"""
 
     date: str
     time: str
@@ -511,7 +519,7 @@ class MblBlock:
         regions = (
             (
                 PanelRegion(
-                    title=f"主板连扳启动点 — 命中 {self.hits} 只",
+                    title=f"主板连板启动 — 命中 {self.hits} 只",
                     columns=_MBL_COLS,
                     rows=self.rows,
                     note=self.note,
@@ -524,7 +532,7 @@ class MblBlock:
 
 
 def parse_mbl_text(text: str) -> MblBlock | None:
-    """面板原文 → 主板连扳启动点区；没有该块 ⇒ None（调用方据此报「这层没在工作」）。"""
+    """面板原文 → 主板连板启动区；没有该块 ⇒ None（调用方据此报「这层没在工作」）。"""
     lines = text.splitlines()
     date = ""
     for line in lines:
@@ -550,7 +558,7 @@ def parse_mbl_text(text: str) -> MblBlock | None:
                 break
             st = _MBL_STAGE_RE.match(raw)
             if st:
-                stage = st.group("stage")
+                stage = _MBL_STAGE_MAP.get(st.group("stage"), st.group("stage"))
                 continue
             rm = _MBL_ROW_RE.match(raw)
             if rm:
@@ -569,12 +577,12 @@ def parse_mbl_text(text: str) -> MblBlock | None:
             s = raw.strip()
             if s.startswith("形态分布 "):
                 hist = s
-            elif s.startswith("待启动 = "):  # note() 口径原文
+            elif s.startswith("首板="):  # note() 口径原文
                 note = s
         return MblBlock(
             date=date,
             time=time,
-            # `核对 N 只` = 本轮核对过的洗盘池候选数（旧版块头写「检查」）
+            # `画像池 N 只`（或旧版块头 `核对 N 只`）= 本轮画像池样本数
             checked=int(checked_m.group(1)) if checked_m else 0,
             hits=int(hits_m.group(1)) if hits_m else 0,
             rows=tuple(rows),

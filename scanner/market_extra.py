@@ -36,6 +36,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any
 
 import requests as _requests
 
@@ -46,6 +47,8 @@ from scanner.config import (
     FUND_FLOW_HOST,
     FUND_FLOW_PARTIAL_TTL_SEC,
     FUND_FLOW_TTL_SEC,
+    MF_ACTIVE_LOOKBACK_DAYS,
+    MF_ACTIVE_TOP_N,
     ZT_POOL_FETCH_TIMEOUT,
     ZT_POOL_TTL_SEC,
     now_beijing,
@@ -136,6 +139,36 @@ def register_fund_flow_codes(codes) -> None:
             _ff_extra_codes.clear()
             _ff_extra_codes_date = today
         _ff_extra_codes.update(norm)
+
+
+def register_active_mainboard_fund_flow_codes(conn: Any) -> int:
+    """注册近 N 个完整交易日成交额前 MF_ACTIVE_TOP_N 的主板并集（活跃前提下的 f62 取数域）。"""
+    today = now_beijing().date().isoformat()
+    dates_sql = (
+        "SELECT DISTINCT date FROM daily_kline"
+        " WHERE substr(symbol,3,3) IN ('000','001','002','003','600','601','603','605')"
+        " AND date < ? AND close > 0 AND volume > 0"
+        " ORDER BY date DESC LIMIT ?"
+    )
+    pick_sql = (
+        "SELECT symbol FROM daily_kline"
+        " WHERE date = ?"
+        " AND substr(symbol,3,3) IN ('000','001','002','003','600','601','603','605')"
+        " AND close > 0 AND volume > 0"
+        " ORDER BY close * volume DESC, symbol ASC LIMIT ?"
+    )
+    try:
+        dates = [str(r[0]) for r in conn.execute(dates_sql, (today, MF_ACTIVE_LOOKBACK_DAYS)).fetchall()]
+        codes_set: set[str] = set()
+        for d in dates:
+            codes_set.update(str(r[0]) for r in conn.execute(pick_sql, (d, MF_ACTIVE_TOP_N)).fetchall() if r and r[0])
+    except EXTERNAL_FAILURES as e:
+        logger.warning("活跃主板 f62 取数域注册查询失败: %s: %s", type(e).__name__, e)
+        return 0
+    codes = sorted(codes_set)
+    if codes:
+        register_fund_flow_codes(codes)
+    return len(codes)
 
 
 def _registered_ff_codes() -> set[str]:
@@ -299,9 +332,7 @@ def _collect_fund_flow(box: dict, deadline: float, codes: list[str] | None = Non
             # proxies=eastmoney_no_proxy()：强制直连东财，绕开系统 HTTP(S)_PROXY。
             # 不绕开时，本机午后代理抖动会把该请求打成 ProxyError（2026-10-22 故障：
             # 整取 0 只 + 每轮重试死循环，见 net.eastmoney_no_proxy 说明）。
-            resp = _requests.get(
-                url, params=p, timeout=10, headers=EASTMONEY_HEADERS, proxies=eastmoney_no_proxy()
-            )
+            resp = _requests.get(url, params=p, timeout=10, headers=EASTMONEY_HEADERS, proxies=eastmoney_no_proxy())
             j = resp.json()
             if not isinstance(j, dict):
                 return None, f"批{idx} 响应非 JSON 对象"
@@ -465,7 +496,10 @@ def fetch_fund_flow_rank(*, force: bool = False) -> dict[str, dict]:
         result, timed_out, err = _fetch_fund_flow_bounded(FUND_FLOW_FETCH_TIMEOUT, codes)
         if timed_out:
             if result:
-                print(f"  [!] 个股资金流拉取超时，已获取 {len(result)} 只（部分数据），下一轮扫描重试补全", file=sys.stderr)
+                print(
+                    f"  [!] 个股资金流拉取超时，已获取 {len(result)} 只（部分数据），下一轮扫描重试补全",
+                    file=sys.stderr,
+                )
             else:
                 # 0 只不是"部分数据"：首批请求失败（网络/代理/无 data）或线程连一批都没
                 # 跑完。2026-10-12 前两者共用同一文案，把真故障读成"少几只、下轮补"。
@@ -546,15 +580,17 @@ def fetch_daily_bars(symbols: list[str], day: str) -> dict[str, KlineBar]:
             sym = code_to_sym.get(str(row.get("f12") or "").strip())
             if not sym:
                 continue
-            bar = make_kline_bar({
-                "date": day,
-                "open": _num(row, "f17"),
-                "high": _num(row, "f15"),
-                "low": _num(row, "f16"),
-                "close": _num(row, "f2"),
-                "volume": _num(row, "f5") * 100.0,
-                "percent": _num(row, "f3"),
-            })
+            bar = make_kline_bar(
+                {
+                    "date": day,
+                    "open": _num(row, "f17"),
+                    "high": _num(row, "f15"),
+                    "low": _num(row, "f16"),
+                    "close": _num(row, "f2"),
+                    "volume": _num(row, "f5") * 100.0,
+                    "percent": _num(row, "f3"),
+                }
+            )
             if bar is not None:
                 out[sym] = bar
 

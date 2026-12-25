@@ -1,4 +1,4 @@
-"""`--source mbl`：主板连扳启动点**最近一轮** → AI 调研输入（2026-12-17 口径变更）。
+"""`--source mbl`：主板连板启动**最近一轮** → AI 调研输入。
 
 三件事：
 ① 数据源是**存档表**（m033），按 `last_seen` 取最后一轮，字段与终端相同；
@@ -33,14 +33,14 @@ def _db() -> sqlite3.Connection:
     return conn
 
 
-def _insert(conn, symbol="SH600410", name="华胜天成", first_stage="待启动", last_stage="已启动"):
+def _insert(conn, symbol="SH600410", name="华胜天成", first_stage="待启动", last_stage="首板"):
     conn.execute(
         "INSERT INTO mainboard_launch_hit(date, symbol, name, round_time, first_stage, first_percent,"
         " price, form, form_note, profile, main_net, last_stage, last_percent, last_price,"
-        " last_main_net, last_seen, updated_at)"
-        " VALUES('2026-12-11',?,'华胜天成','10:00:00',?,4.98,13.88,'C','低点破位后收回',"
-        "'洗盘后企稳·11-24 -8.50% → 11-25 -1.20%企稳·主力+5.37亿',5.37e8,?,9.98,14.9,"
-        "6.1e8,'2026-12-11 13:48:33','x')",
+        " last_main_net, last_seen, updated_at, source)"
+        " VALUES('2026-12-11',?,'华胜天成','10:00:00',?,4.98,13.88,'E','低点破9.80后收回',"
+        "'首板·换手板·可买·前20日+12.7%·MA20+4.1%·涨停1日·主力+5.37亿',5.37e8,?,9.98,14.9,"
+        "6.1e8,'2026-12-11 13:48:33','x','启动画像池')",
         (symbol, first_stage, last_stage),
     )
     conn.commit()
@@ -120,23 +120,21 @@ class TestResolve:
         # 与终端行同字段：价格 / 涨幅 / 阶段 / 形态 / 画像 / 来源
         assert row["价格"] == "14.90"
         assert row["涨幅"] == "+9.98%"
-        assert row["阶段"] == "已启动"
-        assert row["形态"] == "[C 深度调整]"
-        assert row["来源"] == "洗盘池"
+        assert row["阶段"] == "首板"
+        assert row["形态"] == "[E 假破位反包]"
+        assert row["来源"] == "启动画像池"
         assert row["人气"].startswith("榜"), "人气画像列与终端同文案"
-        assert "洗盘后企稳" in row["画像"]
+        assert "前20日+12.7%" in row["画像"]
         assert row["画像"].endswith("主力+6.10亿"), "主力金额取最近一轮，不用首写冻结值"
         reg = info["panel"].regions[0]
         assert "最近一轮" in reg.title
-        assert "T-2≤-7%" in reg.note, "区内口径原文要随行（不是重写的摘要）"
+        assert "T-1前20日" in reg.note, "区内口径原文要随行（不是重写的摘要）"
 
     def test_only_latest_round_is_returned(self) -> None:
         """存档整日累加；按 `last_seen` 取最后一轮，掉出展示的票不进素材。"""
         conn = _db()
         _insert(conn, symbol="SH600410")
-        conn.execute(
-            "UPDATE mainboard_launch_hit SET last_seen='2026-12-11 13:49:33' WHERE symbol='SH600410'"
-        )
+        conn.execute("UPDATE mainboard_launch_hit SET last_seen='2026-12-11 13:49:33' WHERE symbol='SH600410'")
         conn.execute(
             "INSERT INTO mainboard_launch_hit(date,symbol,name,round_time,first_stage,first_percent,"
             "last_stage,last_percent,last_seen)"
@@ -155,9 +153,7 @@ class TestResolve:
         """资金异动单独成区，与终端告警段同源。"""
         conn = _db()
         _insert(conn)
-        conn.execute(
-            "UPDATE mainboard_launch_hit SET flow_surge=4e7, flow_surge_at='2026-12-11 13:50:00'"
-        )
+        conn.execute("UPDATE mainboard_launch_hit SET flow_surge=4e7, flow_surge_at='2026-12-11 13:50:00'")
         conn.commit()
         try:
             info = sources._resolve_mbl(conn, _args())
@@ -197,7 +193,7 @@ class TestPrompt:
         finally:
             conn.close()
         # 主板池子 + 最近一轮 + 与终端同字段，三条都必须在**模型实际收到的提示词**里
-        for token in ("主板连扳启动点", "最近一轮", "创业板指", "已启动"):
+        for token in ("主板连板启动", "最近一轮", "创业板指", "首板"):
             assert token in prompt, token
         # 存档 ≠ 面板原文：措辞必须如实
         for token in ("存档", "本区口径（存档"):
@@ -205,7 +201,7 @@ class TestPrompt:
         assert "终端面板最近一次打印的原文" not in prompt
         assert "主力主力" not in prompt, "列名与值的前缀不得重复"
         # 行内容按终端列渲染（价格/涨幅/阶段/形态/画像/来源）
-        for token in ("SH600410", "华胜天成", "[C 深度调整]", "14.90", "+9.98%", "洗盘后企稳"):
+        for token in ("SH600410", "华胜天成", "[E 假破位反包]", "14.90", "+9.98%", "前20日+12.7%"):
             assert token in prompt, token
 
     def test_default_sources_do_not_get_mbl_head(self) -> None:
@@ -245,7 +241,7 @@ class TestCLI:
         assert cli.main(["--source", "mbl", "--date", "2026-12-11", "--json"]) == 0
         payload = json.loads(capsys.readouterr().out)
         assert payload["candidates"] == 0 and payload["source"] == "mbl"
-        assert "今日无主板连扳启动点" in payload["note"]
+        assert "今日无主板连板启动记录" in payload["note"]
         assert called == []
 
     def test_json_output_carries_source_and_rows(self, monkeypatch, capsys, tmp_path) -> None:
@@ -273,7 +269,7 @@ class TestCLI:
         payload = json.loads(capsys.readouterr().out)
         assert payload["source"] == "mbl" and payload["ok"] is True
         assert payload["decisions"][0]["symbol"] == "SH600410"
-        assert "主板连扳启动点" in seen["user"], "模型必须看到池子口径"
+        assert "主板连板启动" in seen["user"], "模型必须看到池子口径"
 
 
 def test_mbl_source_origin_is_known_to_agent() -> None:

@@ -5,12 +5,15 @@
 均不依赖外网。
 """
 
+import sqlite3
 import time
+from datetime import datetime
 
 import pandas as pd
 import pytest
 
 import scanner.market_extra as me
+from scanner.config import BEIJING_TZ
 
 
 def _zt_df():
@@ -505,6 +508,29 @@ class TestRegistration:
         me._ff_extra_codes_date = "19990101"
         assert me._registered_ff_codes() == set()
 
+    def test_active_mainboard_registration_reads_latest_completed_day_top_amount(self, monkeypatch):
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE daily_kline (symbol TEXT, date TEXT, close REAL, volume REAL)")
+        conn.executemany(
+            "INSERT INTO daily_kline VALUES(?,?,?,?)",
+            [
+                ("SZ000001", "2026-12-23", 10.0, 1e9),
+                ("SH600519", "2026-12-24", 100.0, 1e5),
+                ("SZ000002", "2026-12-24", 10.0, 2e8),
+                ("SZ000003", "2026-12-24", 10.0, 5e8),
+                ("SZ300001", "2026-12-24", 10.0, 9e9),
+                ("SH688001", "2026-12-24", 10.0, 9e9),
+                ("SZ000004", "2026-12-25", 10.0, 9e9),
+            ],
+        )
+        monkeypatch.setattr(me, "now_beijing", lambda: datetime(2026, 12, 25, 10, 0, tzinfo=BEIJING_TZ))
+        monkeypatch.setattr(me, "MF_ACTIVE_TOP_N", 1)
+        monkeypatch.setattr(me, "MF_ACTIVE_LOOKBACK_DAYS", 2)
+        got: list[str] = []
+        monkeypatch.setattr(me, "register_fund_flow_codes", lambda codes: got.extend(codes))
+        assert me.register_active_mainboard_fund_flow_codes(conn) == 2
+        assert sorted(got) == ["SZ000001", "SZ000003"], "近 N 日主板成交额前 N 并集；不含创业板/科创/当日"
+
 
 class TestCollect:
     def test_maps_to_xq_symbols(self, monkeypatch):
@@ -640,7 +666,9 @@ class TestCacheDateKey:
         monkeypatch.setattr(me._requests, "get", net.get)
         assert me.fetch_fund_flow_rank() == {}
         assert me.fetch_fund_flow_rank() == {}
-        assert net.calls == 2  # 首批失败含一次重试；短退避后第二次调用零请求, "失败缓存空结果：TTL 内第二次调用不再打网络"
+        assert (
+            net.calls == 2
+        )  # 首批失败含一次重试；短退避后第二次调用零请求, "失败缓存空结果：TTL 内第二次调用不再打网络"
 
     def test_zt_failure_backoff(self, monkeypatch):
         import requests as _requests

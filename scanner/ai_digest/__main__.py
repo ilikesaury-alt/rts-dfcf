@@ -248,8 +248,7 @@ def _run_symbols(args: argparse.Namespace) -> int:
                 "tool_failures": list(getattr(result, "tool_failures", ())),
                 "skipped_calls": int(getattr(result, "skipped_calls", 0)),
                 "decisions": [
-                    {"symbol": d.symbol, "name": d.name, "group": d.group}
-                    for d in parse_decisions(result.body)
+                    {"symbol": d.symbol, "name": d.name, "group": d.group} for d in parse_decisions(result.body)
                 ],
                 "decision_audit": {
                     "out_of_pool": list(audit.out_of_pool),
@@ -380,7 +379,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "cs-terminal=进过终端持续组 ∧ 进过顶部分位的跨轮投影（终端展示规则逐轮筛）；"
         "cs-pick=终端今日优选回放（当轮 p95+ ∪ 粘性3轮，准入/排序/截断全走 select_pick 单源，"
         "默认 10 只；终端只展示 5 只）；"
-        "mbl=主板连扳启动点**最近一轮**（读 mainboard_launch_hit 存档，按 last_seen 取最后一轮，字段与终端相同）。"
+        "mbl=主板连板启动**最近一轮**（读 mainboard_launch_hit 存档，按 last_seen 取最后一轮，字段与终端相同）。"
         "cs-* 均只读 v_cs_intraday·无次日标签·显式指定才出；面板源 ≡ 区仍剔除（2026-11-24 决策）",
     )
     p.add_argument("--date", help="信号日 YYYY-MM-DD（仅 log 源；默认取最新）")
@@ -431,11 +430,19 @@ def main(argv: list[str] | None = None) -> int:
     # 这不是错误（面板式输入的「最近一轮」见 `--source panel`），故 exit 0 + 结构化输出。
     if info["source"] == "mbl" and not info["rows"]:
         if args.json:
-            _emit({"ok": True, "mode": args.mode, "source": "mbl", "candidates": 0,
-                   "text": "", "note": "今日无主板连扳启动点记录（扫描器没跑 / 当日无启动点 / 存档关闭）"})
+            _emit(
+                {
+                    "ok": True,
+                    "mode": args.mode,
+                    "source": "mbl",
+                    "candidates": 0,
+                    "text": "",
+                    "note": "今日无主板连板启动记录（扫描器没跑 / 当日无首板或待启动 / 存档关闭）",
+                }
+            )
         else:
-            print(f"[i] {info['date']} 没有主板连扳启动点记录（最近一轮为空）。")
-            print("    可能原因：扫描器没跑（本区只在交易时段每轮落库）、当日无启动点、或 RTS_MB_PERSIST=0。")
+            print(f"[i] {info['date']} 没有主板连板启动记录（最近一轮为空）。")
+            print("    可能原因：扫描器没跑（本区只在交易时段每轮落库）、当日无首板/待启动、或 RTS_MB_PERSIST=0。")
             print("    想看终端最近一轮（面板原文）可加 `--source panel`。")
         return 0
 
@@ -508,7 +515,7 @@ def main(argv: list[str] | None = None) -> int:
     _research_title = {
         "panel": "终端面板 · AI 调研（v1 池选 + 沪深飙升）",
         "cs-terminal": f"横截面终端持续组∩顶部分位 · AI 调研（最近{args.rounds}轮·终端展示规则）",
-        "mbl": "主板连扳启动点 · AI 调研（最近一轮 · 读存档）",
+        "mbl": "主板连板启动 · AI 调研（最近一轮 · 读存档）",
         "cs-pick": "横截面今日优选回放 · AI 调研（复用 select_pick）",
     }.get(info["source"], "自选清单 · AI 调研")
     report_title = {
@@ -810,7 +817,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             elif info["source"] == "mbl":
                 print(
-                    f"\n主板启动点存档（模型输入，共 {total} 行）：mainboard_launch_hit "
+                    f"\n主板连板启动存档（模型输入，共 {total} 行）：mainboard_launch_hit "
                     f"· {info['date']} · 最近一轮（与终端同一批票同一组字段）"
                 )
             else:

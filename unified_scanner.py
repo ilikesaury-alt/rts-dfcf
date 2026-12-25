@@ -31,7 +31,7 @@ if _ENV_FILE:
 else:
     load_dotenv()  # 从 .env 加载环境变量（飞书 webhook 等）
 
-from scanner import after_hours, crosssection, main_force_watch, mainboard_launch_watch
+from scanner import after_hours, crosssection, main_force_watch
 from scanner.announcement_prefetch import request_prefetch
 from scanner.api import begin_quote_round, end_quote_round
 from scanner.backtest import backfill_outcomes
@@ -73,6 +73,7 @@ from scanner.fundamentals import start_fund_risk_warmup
 from scanner.historical_watch import run_historical_watch
 from scanner.hot_watch import run_hot_watch
 from scanner.log_utils import log_results
+from scanner.market_extra import register_active_mainboard_fund_flow_codes
 from scanner.models import RecommendationRow
 from scanner.offboard_watch import run_offboard_watch
 from scanner.onboard_anomaly import run_onboard_anomaly
@@ -459,16 +460,6 @@ def _observe_crosssection(conn, adapter, board_items: list[dict] | None) -> None
         logger.warning("横截面观察跳过（不影响主循环）: %s: %s", type(e).__name__, e)
 
 
-def _observe_mainboard_launch(conn, adapter, board_items: list[dict] | None) -> None:
-    """主板连扳启动点观察区接线点：外部取数失败留空，不影响主循环。"""
-    if not mainboard_launch_watch.MBL_ENABLED:
-        return
-    try:
-        mainboard_launch_watch.observe(conn, adapter, board_items)
-    except EXTERNAL_FAILURES as e:
-        logger.warning("主板启动点观察跳过（不影响主循环）: %s: %s", type(e).__name__, e)
-
-
 def _observe_main_force(conn, adapter=None) -> None:
     """主力异动观察层接线点：f62 相邻快照增量 + 次日处置/结果回填，异常不影响主循环。"""
     if not main_force_watch.MF_ENABLED:
@@ -609,6 +600,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                 conn = _ensure_conn(conn)
                 begin_round_batch(conn)
                 begin_quote_round()
+                register_active_mainboard_fund_flow_codes(conn)
 
                 xq_raw = adapter.fetch_biaosheng()
                 _prof.mark("biaosheng")
@@ -618,8 +610,6 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                 _observe_crosssection(conn, adapter, xq_raw or [])
                 _prof.mark("crosssection")
                 if not xq_raw:
-                    _observe_mainboard_launch(conn, adapter, [])
-                    _prof.mark("mainboard")
                     _observe_main_force(conn, adapter)
                     _prof.mark("main_force")
                     end_quote_round()
@@ -646,10 +636,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
 
                 res = scan_with_raw(xq_raw, conn, adapter)
                 _prof.mark("scan_with_raw")
-                # 排在 scan_with_raw 之后：collect_market_extra 已落库本轮 f62，
-                # 主板启动点读到的是新快照（榜空轮在上方单独观察，不落 f62）。
-                _observe_mainboard_launch(conn, adapter, xq_raw or [])
-                _prof.mark("mainboard")
+                # 排在 scan_with_raw 之后：collect_market_extra 已落库本轮 f62。
                 _observe_main_force(conn, adapter)
                 _prof.mark("main_force")
                 new_faces = res.new_faces
@@ -865,17 +852,11 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                             print(crosssection.format_terminal_block())
                         except EXTERNAL_FAILURES as e:
                             logger.warning("横截面块渲染跳过（不影响主循环）: %s: %s", type(e).__name__, e)
-                    if mainboard_launch_watch.MBL_ENABLED:
-                        try:
-                            print(mainboard_launch_watch.format_terminal_block())
-                        except EXTERNAL_FAILURES as e:
-                            logger.warning("主板启动点块渲染跳过（不影响主循环）: %s: %s", type(e).__name__, e)
                     if main_force_watch.MF_ENABLED:
                         try:
-                            print(main_force_watch.format_terminal_block())
-                            next_day_block = main_force_watch.format_next_day_block()
-                            if next_day_block:
-                                print(next_day_block)
+                            block = main_force_watch.format_main_block()
+                            if block:
+                                print(block)
                         except EXTERNAL_FAILURES as e:
                             logger.warning("主力异动块渲染跳过（不影响主循环）: %s: %s", type(e).__name__, e)
                 _prof.mark("display")

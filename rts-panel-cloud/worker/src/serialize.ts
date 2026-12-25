@@ -43,7 +43,7 @@ export type Regions = {
   offboard: Row[];
   /** 横截面观察层（v3）；`undefined` / `enabled:false` = 未启用/非交易时段。 */
   crosssection?: CrossSection;
-  /** 主板连扳启动点观察区；原样透传，云端不重算。 */
+  /** 主板连板启动观察区；原样透传，云端不重算。 */
   mainboard_launch?: MainboardLaunch;
   gate: Gate;
   cols?: Record<string, ColSpec[]>;
@@ -86,29 +86,26 @@ export type CrossSection = {
 export type MainboardLaunch = {
   enabled: boolean;
   time?: string;
-  /** 洗盘池样本总数（未截断）。 */
+  /** 启动画像池样本总数（前20日>0·站上MA20·形态A/B/E）。 */
   pool_total?: number;
-  /** 本轮核对只数（洗盘池候选，截断后）。 */
+  /** 本轮核对只数（= 画像池总数）。 */
   checked?: number;
-  /** 去重后命中总数（展示集 `rows` 是前 `MBL_TOP_N` 只）。 */
+  /** 画像池命中总数（展示集 `rows` 是前 `MBL_TOP_N` 只）。 */
   hits?: number;
-  /** 各源命中之和（含跨源重复）。 */
-  source_hits?: number;
   stale?: boolean;
-  /** 块头摘要（与终端首行同源）。 */
+  /** 块头摘要（与终端首行同源；前端原样渲染，不重拼）。 */
   summary?: string;
   note?: string;
+  /** 形态分布（A~G 共 7 类，纯展示不过滤）。 */
   form_histogram?: string;
-  /** 待启动 / 已启动 / 行情未就绪（与终端分段同源；展示集前 N 只）。 */
+  /** 待启动：画像匹配·今日未拉升。 */
   pending?: Row[];
+  /** 已拉升：今日≥5% 未封板（首板/连板仅计数不展示）。 */
   started?: Row[];
+  /** 行情未就绪（报价未覆盖，不判阶段）。 */
   unready?: Row[];
+  /** 可买候选展示集（拉升→待启动→异动→净额排序后前 N 只，与终端同顺序）。 */
   rows?: Row[];
-  /** 分源统计与展示集归属。 */
-  sources?: Record<
-    string,
-    { candidates: number; hits: number; shown: number; stale: boolean; note?: string; rows: Row[] }
-  >;
   /** 相邻 f62 快照增量告警记录（只展示，不剔除候选）。 */
   flow_surge?: Record<string, unknown>[];
 };

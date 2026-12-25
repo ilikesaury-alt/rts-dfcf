@@ -147,11 +147,8 @@ python -m scanner.hot_watch --offline-demo   # 12 条内置样本逐条核对，
   `hot_watch_hits`；`RTS_HOT_WATCH=0` 整体关闭。
 - kline_drift（自动）：每日对 daily_kline 锚定窗口做价格 SHA256 指纹比对（雪球前复权价
   会被除权事件静默重算 → 回测跨期不可复现），漂移即告警 + 写 logs/finalize.log。
-- **主板连扳启动点**：四源并列（**洗盘池** / **飙升榜** / **涨停池** / **横截面**），各过同一套判据（`mbl_rules.py`：主板域 + ST 过滤 + T-2≤-7% ∧ -8%<T-1≤+5% ∧ 形态 B/C），合并展示、行尾标来源、互不排名；源未就绪留痕，不换口径。
-  分**两阶段**——「待启动」（不看当日涨幅）/「已启动」（当日涨幅≥5%）；主力净额仅作画像，不设准入闸。数据严格 T-1（缺则 stale 告警，不换源）；
-  日线由 `scripts/mbl_backfill_pool.py --all` 按 `latest_closed_trading_day()` 截止补（主循环盘后自动）。
-  ⚠ 只在「洗盘后反包」生态有效（剔除 11 月剩 0.87x），衡量**晋级概率**（61% 不晋级）；盘中口径未验证。
-  阈值单源 `config_mainboard_launch.py`；存档 m033（首写冻结 + 缺失字段 COALESCE 回填一次，`RTS_MB_PERSIST=0` 关）。
+- **主力异动主区**（2026-12-25 事件驱动重定）：终端 `◆ 主力异动` 只在有今日触发或昨日待处置信号时输出（无触发不渲染空段）；f62 取数域=近 `MF_ACTIVE_LOOKBACK_DAYS`（3）个完整交易日主板成交额前 `MF_ACTIVE_TOP_N`（500）并集（约620只）∪ 当日榜单注册码 ∪ 创业板全集，阈值单源 `config_main_force.py` 暂不改；触发票按需带 `mbl_launch_pool.symbol_profile` 画像标签；`mainboard_launch_watch` 退出终端/主循环，旧启动池/硬过滤/归档仅研究测试保留（`mainboard_launch_hit` 停写、旧存档只读）。
+  触发=f62 相邻快照增量≥3000万 ∧ 占流通≥0.10% ∧ 占额≥1.0% ∧ 累计>0 ∧ 超大单/主力≥0.5 ∧ 涨幅≥3% ∧ 剔近涨停 ∧ 位置<80% ∧ 连续2档 ∧ 前2日超大单>0；先积累 30~50 完整事件再调阈值，不按单日盈亏加门；不进飞书、不自动结论。
 - **终端「一键复制」（按 c）**：本轮「v1 池选 + 沪深飙升三段」两区**完整原文**进剪贴板
   （`scanner/terminal_copy.py`；从 tee 面板文本按 `◆` 区标题切块，只去 ANSI；改区标题须同批改关键词）。
 
@@ -270,10 +267,11 @@ scanner/
   crosssection_view.py      # ≡ 段纯渲染/排序投影（画像/分节/列/两道展示闸，三出口共用）
   crosssection_store.py     # ≡ 段落库/次日标签/离线读（不持进程内状态）
   crosssection_daily.py     # ≡ 段日级组：「今日优选池」（每轮现算·准入不排名·不落库）
-  mainboard_launch_watch.py # 主板连扳启动点观察区（◆ 段；唯一候选=洗盘池；只写 hit 存档 m033）
-  main_force_watch.py       # 主力异动追踪（◆ 段；东财 f62 主力净额增量触发 + 次日 10:00 处置 → m036~m039 存档）
-  mbl_rules.py              # 主板启动点纯规则（形态分类/洗盘判据/准入/主板域；池与观察共用单源）
-  mbl_wash_pool.py          # 主板洗盘池候选（本地K线严格 T-1；盘中零网络；None=数据未就绪）
+  mainboard_launch_watch.py # 旧主板启动区（已退出终端/主循环；画像/阶段/研究测试保留）
+  main_force_watch.py       # 主力异动主区（◆ 条件渲染；f62 增量触发 + 次日 10:00 处置 → m036~m039）
+  mbl_rules.py              # 主板启动点纯规则（启动画像/阶段/形态/旧洗盘判据/主板域；池与观察共用单源）
+  mbl_launch_pool.py        # 主板启动画像池候选（本地K线严格 T-1；盘中零网络；None=数据未就绪）
+  mbl_wash_pool.py          # 旧洗盘池候选（已停用于生产；研究脚本/旧测试保留）
   mbl_universe.py           # 涨停池候选源（已退出生产路径；仅 backfill 非 --all 与离线研究）
   announcement_cache.py     # 公告缓存单源（m025）：读侧无前视 + 水位；替掉按票冻结的 12MB JSON
   announcement_prefetch.py  # 候选票公告预取（m025 写侧·主循环旁路）：daemon 线程 + 按票/整批节流

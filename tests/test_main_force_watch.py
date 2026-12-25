@@ -126,9 +126,16 @@ def test_first_round_sets_baseline_only(db):
     mf.observe(db)
     assert mf._state["events"] == {}
     block = mf.format_terminal_block()
-    assert block.startswith("◆ 今日主力异动")
+    assert block.startswith("  — 主力异动（f62 增量）· ")
+    assert "◆" not in block
     assert "今日触发 0 只 · 本轮新触发 0 只" in block
     assert "— ★本轮新触发" not in block
+
+
+def test_main_block_is_empty_without_trigger_or_next_day(db):
+    _put_flow(db, main_net=1.0e8)
+    mf.observe(db)
+    assert mf.format_main_block() == ""
 
 
 def test_adjacent_surge_records_event_and_persists(db, _reset):
@@ -757,6 +764,104 @@ def test_prior_gate_ignores_same_day_and_future_rows(db, _reset):
     db.commit()
     ok, total = mf._prior_daily_inflow(db, "SZ300051", "2026-12-22")
     assert ok is False and total is None
+
+
+def test_next_day_block_is_section_without_header(db, _reset):
+    _seed_event(db, symbol="SZ002086", first_price=10.0, last_price=10.2)
+    _reset["now"] = datetime(2026, 12, 22, 9, 40, 0, tzinfo=BEIJING_TZ)
+    mf.observe(db, adapter=_QuoteAdapter({}))
+    block = mf.format_next_day_section()
+    assert block.startswith("  — 昨日信号·次日处置 · ")
+    assert "◆" not in block
+    assert "规则：次日" in block
+    assert mf.format_next_day_block() == block
+
+
+def test_main_block_shows_standalone_header_and_rows(db, _reset):
+    _trigger(db, _reset)
+    block = mf.format_main_block()
+    assert block.startswith("◆ 主力异动 · 10:05:00 | 今日触发 1 只")
+    assert "★ 10:05:00 SZ300001 测试股 10.00 +4.00%" in block
+    assert "— 主力异动（f62 增量）" not in block
+
+
+def test_main_block_next_day_only_uses_no_trigger_header(db, _reset):
+    _seed_event(db, symbol="SZ002086", first_price=10.0, last_price=10.2)
+    _reset["now"] = datetime(2026, 12, 22, 9, 40, 0, tzinfo=BEIJING_TZ)
+    mf.observe(db, adapter=_QuoteAdapter({}))
+    block = mf.format_main_block()
+    assert block.startswith("◆ 主力异动 · 09:40:00 | 今日无触发 · 昨日信号 1 只")
+    assert "  — 昨日信号·次日处置 · " in block
+    assert "今日触发 0 只" not in block
+
+
+def test_event_rows_annotate_and_rank_profile_match_first(db):
+    """画像内主板票排前；画像外/创业板标注正确。"""
+    matched = {
+        "symbol": "SZ002086",
+        "first_time": "10:05:00",
+        "name": "东方海洋",
+        "delta": 5e7,
+        "main_net": 1.5e8,
+        "last_price": 10.0,
+        "last_percent": 4.0,
+        "launch_profile": {
+            "matched": True,
+            "ret20": 0.127,
+            "ma20_dev": 0.041,
+            "form": "E",
+            "zt10": 1,
+        },
+    }
+    unmatched = {
+        "symbol": "SZ002001",
+        "first_time": "10:06:00",
+        "name": "新和成",
+        "delta": 5e7,
+        "main_net": 1.5e8,
+        "last_price": 10.0,
+        "last_percent": 4.0,
+        "launch_profile": {"matched": False, "ret20": -0.03, "ma20_dev": -0.01, "form": "G", "zt10": 0},
+    }
+    mf._state.update(
+        {
+            "date": "2026-12-22",
+            "time": "10:06:00",
+            "sample": 2,
+            "events": {("SZ002086", "10:05:00"): matched, ("SZ002001", "10:06:00"): unmatched},
+            "new_keys": [("SZ002001", "10:06:00")],
+            "prewatched": {},
+        }
+    )
+    section = mf.format_terminal_section()
+    assert section.index("SZ002086") < section.index("SZ002001"), "画像内优先于本轮新触发"
+    assert "| 画像内 前20日+12.7% MA20+4.1% 形态E 涨停1日" in section
+    assert "| 画像外 前20日-3.0% MA20-1.0% 形态G 涨停0日" in section
+
+    assert mf._profile_annotation({"symbol": "SZ300001", "name": "测试股"}) == " | 创业板·画像参考"
+    assert mf._profile_annotation({"symbol": "SH600001", "name": "主板股"}) == " | 画像—"
+
+
+def test_attach_profiles_uses_board_specific_limit_and_caches_day(db, _reset, monkeypatch):
+    calls: list[tuple[str, str, float | None]] = []
+
+    def fake_profile(conn, sym, end=None, *, limit_pct=None):
+        calls.append((sym, str(end), limit_pct))
+        return {"matched": False, "form": "G", "zt10": 0}
+
+    monkeypatch.setattr(mf.mbl_launch_pool, "symbol_profile", fake_profile)
+    events = {
+        ("SH600001", "10:00:00"): {"symbol": "SH600001", "name": "主板股"},
+        ("SZ300001", "10:00:01"): {"symbol": "SZ300001", "name": "创业股"},
+    }
+    mf._attach_profiles(db, events, "2026-12-22")
+    assert ("SH600001", "2026-12-22", None) in calls
+    assert any(s == "SZ300001" and lim is not None and lim > 0 for s, _d, lim in calls)
+    assert events[("SH600001", "10:00:00")]["launch_profile"]["matched"] is False
+
+    calls.clear()
+    mf._attach_profiles(db, events, "2026-12-22")
+    assert calls == [], "同一天不重复读取画像"
 
 
 def test_crosssection_latest_quotes_returns_copy(monkeypatch):

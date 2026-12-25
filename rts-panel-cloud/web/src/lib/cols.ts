@@ -250,7 +250,7 @@ const CS_CELLS: Record<string, CellFn> = {
 };
 // #endregion
 
-// ── 主板连扳启动点（`mainboard_launch_watch.COLS_MBL`；列名与取值同源）──
+// ── 主板连板启动（`mainboard_launch_watch.COLS_MBL`；列名与取值同源）──
 // #region COLS:mbl
 const MBL_CELLS: Record<string, CellFn> = {
   "#": idxCell,

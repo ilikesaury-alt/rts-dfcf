@@ -186,11 +186,11 @@ _MBL_FLOW_COLS: tuple[str, ...] = ("增量", "时间", "累计")
 
 
 def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
-    """`--source mbl`：主板连扳启动点**最近一轮**（读 `mainboard_launch_hit`，m033）。
+    """`--source mbl`：主板连板启动**最近一轮**（读 `mainboard_launch_hit`，m033）。
 
-    与终端同一批票、同一顺序：`observe()` 每轮把**展示集**（终端屏幕上那几只）
-    写入存档并刷新 `last_seen`，按最大 `last_seen` 过滤即重建终端最近一轮；
-    排序键与终端展示键一致：阶段 → 异动增量↓ → 主力净额↓ → 代码↑。
+    与终端同一批票、同一顺序：`observe()` 每轮把**展示集**写入存档并刷新 `last_seen`，
+    按最大 `last_seen` 过滤即重建终端最近一轮；排序键与终端展示键一致：
+    阶段（拉升→待启动）→ 异动增量↓ → 主力净额↓ → 代码↑（首板/连板仅计数不占展示位）。
     ⚠ 不取「今日累计」：`first_*` 冻结列是进入那一刻的值，与终端当前展示不同。
     """
     from scanner.mainboard_launch_watch import _fmt_heat, _fmt_money_bare, heat_profile, load_hits
@@ -231,16 +231,16 @@ def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
                 "阶段": str(h.get("last_stage") or "—"),
                 "形态": f"[{h.get('form') or '?'}]",
                 "画像": _terminal_profile(h),
-                "来源": str(h.get("source") or "洗盘池"),
+                "来源": str(h.get("source") or "启动画像池"),
                 "人气": _fmt_heat(heat.get(str(h.get("symbol") or ""), {})),
                 "_flow_surge": h.get("flow_surge"),
                 "_main_net": h.get("last_main_net"),
             }
         )
-    stage_order = {"待启动": 0, "已启动": 1}
+    stage_order = {"拉升": 0, "待启动": 1, "首板": 2, "连板": 3}
     rows.sort(
         key=lambda r: (
-            stage_order.get(str(r["阶段"]), 2),
+            stage_order.get(str(r["阶段"]), 4),
             -float(r.get("_flow_surge") or 0.0),
             -float(r.get("_main_net") or 0.0),
             str(r["symbol"]),
@@ -257,7 +257,7 @@ def _resolve_mbl(conn: Any, args: argparse.Namespace) -> dict[str, Any]:
 
     regions: list[PanelRegion] = [
         PanelRegion(
-            title=f"主板连扳启动点 · 最近一轮（{len(hits)} 只）",
+            title=f"主板连板启动 · 最近一轮（{len(hits)} 只）",
             columns=_MBL_COLS,
             rows=tuple(rows),
             note=mbl_note(),
@@ -313,18 +313,20 @@ def _fmt_price(v: Any) -> str:
 
 
 def _terminal_profile(h: Any) -> str:
-    """画像 = 存档里的洗盘证据 + 最近一轮主力净额。
-
-    `profile` 列首写冻结，`last_main_net` 每轮覆盖；终端 `_row_from` 用后者重算，
-    素材直接读前者会与屏幕上的主力金额不一致。
-    """
+    """画像 = 存档里的启动画像 + 最近一轮主力净额（替换首写冻结的主力值）。"""
     from scanner.mainboard_launch_watch import _fmt_money
 
     profile = str(h.get("profile") or "")
-    head, sep, _tail = profile.rpartition("企稳·")
-    if not sep:
+    latest = _fmt_money(h.get("last_main_net"))
+    marker = "·主力"
+    idx = profile.find(marker)
+    if idx < 0:
         return profile
-    return f"{head}{sep}{_fmt_money(h.get('last_main_net'))}"
+    tail = profile[idx + len(marker) :]
+    sep = tail.find("·")
+    if sep >= 0:
+        return profile[:idx] + "·" + latest + tail[sep:]
+    return profile[:idx] + "·" + latest
 
 
 def _resolve_rows(args: argparse.Namespace) -> dict[str, Any]:
@@ -388,7 +390,7 @@ def _resolve_rows(args: argparse.Namespace) -> dict[str, Any]:
 #: 必须与 `agent.build_research_prompt` 的 `_cs_origins` 白名单逐字一致，否则会被
 #: 静默改写成「终端面板最近一次打印的原文」—— cs-terminal 曾踩过（2026-12-08）。
 _RESEARCH_ORIGIN = {
-    "mbl": "主板连扳启动点 · 最近一轮（存档）",
+    "mbl": "主板连板启动 · 最近一轮（存档）",
     "cs-terminal": "横截面终端持续组投影",
     "cs-pick": "横截面今日优选回放",
     "panel": "终端面板原文",
@@ -409,10 +411,10 @@ def _research_origin(source: str) -> str:
 #: 非默认池子的口径追加句（只有 `build_research_prompt` 一处拼装 ⇒ 巡检基准同源）。
 _EXTRA_HEAD: dict[str, tuple[str, ...]] = {
     "mbl": (
-        "本批候选是**主板连扳启动点**（000/001/002/003/600/601/603/605）的**最近一轮**："
+        "本批候选是**主板连板启动**（000/001/002/003/600/601/603/605）的**最近一轮**："
         "与终端屏幕同一轮、同一批票、同一组字段（价格/涨幅/阶段/形态/画像/来源/人气）。",
-        "「阶段」取最近一轮；终端按「待启动/已启动」分组展示，这里按同一顺序排列。",
-        "价格与涨幅是最近一轮的盘中快照；画像含洗盘证据与主力净额。",
+        "「阶段」取最近一轮（首板/连板/拉升/待启动）；终端按同一顺序分组展示，这里按同一顺序排列。",
+        "画像=T-1 启动画像（前20日>0·站上MA20·形态A/B/E·近10日涨停数）+ 主力净额/异动。",
         "「人气」= 近 5 日上榜次数 / 涨停次数 + 当日量比与换手，只作画像，不设准入闸。",
         "工具里的「市场概览」指数是创业板指 —— 本批候选是主板，只能当参考环境。",
     ),

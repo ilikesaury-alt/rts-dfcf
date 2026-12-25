@@ -48,7 +48,7 @@ const TITLES = {
   pool: { short: "v1 池选", full: "◆ v1 池选 — 新票优先·类别优先·排名升序·资金流降序" },
   hist: { short: "v1 回捞", full: "◆ v1 回捞" },
   hot: { short: "沪深飙升", full: "◆ 沪深飙升 · 极有可能大涨" },
-  mb: { short: "主板连扳启动点", full: "◆ 主板连扳启动点" },
+  mb: { short: "主板连板启动", full: "◆ 主板连板启动" },
 } as const;
 
 /** 段标题的括号正文：与 `scanner/view/model.py` 的 `hot_subtitle` / `offboard_subtitle` 逐字一致。 */
@@ -240,17 +240,17 @@ function RegionList({ snapshot, activeKey, collapsed, onToggle }: RegionListProp
           foldWhenEmpty
           segments={[
             {
-              title: "— 待启动（结构成立·今日未拉升）",
-              rows: mainboard_launch.pending ?? [],
-              profile: "mbl",
-            },
-            {
-              title: "— 已启动（今日已拉升·确认）",
+              title: "— 已拉升（今日≥5%·未封板）",
               rows: mainboard_launch.started ?? [],
               profile: "mbl",
             },
             {
-              title: "— 行情未就绪（批量报价未覆盖，不判阶段）",
+              title: "— 待启动（画像匹配·今日未拉升）",
+              rows: mainboard_launch.pending ?? [],
+              profile: "mbl",
+            },
+            {
+              title: "— 行情未就绪（报价未覆盖，不判阶段）",
               rows: mainboard_launch.unready ?? [],
               profile: "mbl",
             },

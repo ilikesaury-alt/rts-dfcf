@@ -123,7 +123,7 @@ def cols_payload() -> dict[str, list[dict]]:
     | `pool` / `hist` / `hot` | `view.model.COLS_*` | 与终端逐列同序 |
     | `onboard` | 复用 `COLS_HOT` | 榜内异动段与榜内飙升段同表头（终端同款）|
     | `crosssection` | `crosssection.COLS_CS` | `≡` 块是自由文本，这张表只服务面板 |
-    | `mbl` | `mainboard_launch_watch.COLS_MBL` | `◆ 主板连扳启动点` 块（终端/面板同源列投影）|
+    | `mbl` | `mainboard_launch_watch.COLS_MBL` | `◆ 主板连板启动` 块（终端/面板同源列投影）|
 
     ⚠ `offboard` 不在本表：它复用 `hot` 的列投影（前端 `isBoardSegment` 区分取哪个
     cell 函数），与终端「同区不同段、同表头」的语义一致。
@@ -208,7 +208,7 @@ def _crosssection() -> dict[str, Any]:
 
 
 def _mainboard_launch() -> dict[str, Any]:
-    """主板连扳启动点观察区 → 面板载荷（终端块同源进程内状态）。"""
+    """主板连板启动观察区 → 面板载荷（终端块同源进程内状态）。"""
     from scanner import mainboard_launch_watch
 
     try:

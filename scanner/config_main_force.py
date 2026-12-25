@@ -52,6 +52,12 @@ MF_SUPER_SUM_HIGH = 2e8
 
 MF_LIMIT_UP_NEAR = 0.90
 
+# f62 取数域（2026-12-25 用户前提：主力异动票一定活跃）：主板注册近
+# MF_ACTIVE_LOOKBACK_DAYS 个完整交易日成交额前 N 的并集（默认 3 日 × 500，实测约 617 只；
+# 单日池会漏掉先验所需的历史快照）+ 当日榜单注册码，其余主板不拉；创业板仍由全集覆盖。
+MF_ACTIVE_TOP_N = int(os.environ.get("RTS_MF_ACTIVE_TOP_N", "500"))
+MF_ACTIVE_LOOKBACK_DAYS = int(os.environ.get("RTS_MF_ACTIVE_LOOKBACK_DAYS", "3"))
+
 # 飙升榜前置提示（60 秒级）：默认只作为资金确认同票行的附注，不单独占展示位。
 MF_PRE_MIN_PCT = 1.0
 MF_PRE_MAX_PCT = 7.0
@@ -84,6 +90,8 @@ __all__ = [
     "MF_SUPER_SUM_LOW",
     "MF_SUPER_SUM_HIGH",
     "MF_LIMIT_UP_NEAR",
+    "MF_ACTIVE_TOP_N",
+    "MF_ACTIVE_LOOKBACK_DAYS",
     "MF_PRE_MIN_PCT",
     "MF_PRE_MAX_PCT",
     "MF_PRE_MIN_RANK_CHANGE",

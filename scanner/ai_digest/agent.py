@@ -192,8 +192,7 @@ _PCT_KEYS = {"percent", "main_pct", "accum_5d"}
 #: 提示词里再次写死，且幻觉巡检照旧跑（基准 = 同一份证据）。
 SUMMARY_SYSTEM_PROMPT = "\n".join(
     [
-        "你是 A 股调研报告的**撰写员**（不是分析师）。给你候选清单与已经查到的全部证据，"
-        "把它们整理成一份**简洁**报告。",
+        "你是 A 股调研报告的**撰写员**（不是分析师）。给你候选清单与已经查到的全部证据，把它们整理成一份**简洁**报告。",
         "",
         "硬性规则：",
         "1. 只许使用证据里出现过的数字，一个都不许新增、估算、换算、求平均或求和（事后有机器逐个核对）。",
@@ -240,6 +239,7 @@ def build_summary_messages(
         {"role": "user", "content": "\n".join(lines)},
     ]
 
+
 def _candidate_lines(candidates: list[dict[str, Any]]) -> list[str]:
     """候选清单 → 提示词行：只渲染非 None 的字段。"""
     lines = []
@@ -261,8 +261,8 @@ def _candidate_lines(candidates: list[dict[str, Any]]) -> list[str]:
 _ORIGIN_LABELS: dict[str, tuple[str, str]] = {
     "横截面终端持续组投影": ("横截面终端持续组投影", "本区口径（投影快照）"),
     "横截面今日优选回放": ("横截面今日优选回放", "本区口径（投影快照）"),
-    "主板连扳启动点 · 最近一轮（存档）": (
-        "主板连扳启动点存档（最近一轮 · 与终端同一批票）",
+    "主板连板启动 · 最近一轮（存档）": (
+        "主板连板启动存档（最近一轮 · 与终端同一批票）",
         "本区口径（存档 · 最近一轮）",
     ),
 }
@@ -325,12 +325,9 @@ def build_research_prompt(
         # 措辞必须如实：横截面是 v_cs_intraday 投影、主板启动点是**存档**，都不是
         # 股票池.md 原文。写错会让模型去相信不存在的列语义/时效（「面板最近一次打印」
         # 意味着实时，而存档可能差几分钟到几小时）。
-        _origin, _note_label = _ORIGIN_LABELS.get(
-            origin, ("终端面板最近一次打印的原文", "本区口径（面板原文）")
-        )
+        _origin, _note_label = _ORIGIN_LABELS.get(origin, ("终端面板最近一次打印的原文", "本区口径（面板原文）"))
         head = [
-            f"以下是{_origin}（{panel.date} {panel.time}），共 "
-            f"{panel.total} 只，分 {len(panel.regions)} 个区。",
+            f"以下是{_origin}（{panel.date} {panel.time}），共 {panel.total} 只，分 {len(panel.regions)} 个区。",
             "**各区口径互不相同，不要跨区排名** —— 它们本就是并列的独立观察段。",
             "",
         ]
@@ -548,9 +545,7 @@ def _backfill_stale_features(
         #   （本地路径靠 `finalized` 字段判，远程没有这个字段，只能按日期判）。
         today = now_beijing().date().isoformat()
         newest_is_today = bool(rows) and rows[-1][0] == today
-        feats[sym] = features_from_bars(
-            sym, rows, newest_finalized=not newest_is_today, backfilled=True
-        )
+        feats[sym] = features_from_bars(sym, rows, newest_finalized=not newest_is_today, backfilled=True)
     return feats
 
 
@@ -603,16 +598,10 @@ def _evidence_banner(
     """
     lines: list[str] = []
     if stop_reason == "time":
-        lines.append(
-            f"⚠ 已到时间预算（{max_seconds or 0:.0f}s / {rounds} 轮），"
-            "以下基于已取得的证据，可能有未查项："
-        )
+        lines.append(f"⚠ 已到时间预算（{max_seconds or 0:.0f}s / {rounds} 轮），以下基于已取得的证据，可能有未查项：")
     elif stop_reason == "budget_calls":
         extra = f"，{skipped_total} 次未执行" if skipped_total else ""
-        lines.append(
-            f"⚠ 工具调用预算耗尽（{max_calls} 次 / {rounds} 轮{extra}），"
-            "以下基于已取得的证据，可能有未查项："
-        )
+        lines.append(f"⚠ 工具调用预算耗尽（{max_calls} 次 / {rounds} 轮{extra}），以下基于已取得的证据，可能有未查项：")
     elif stop_reason == "budget_rounds":
         lines.append(
             f"⚠ 轮数预算耗尽（{rounds}/{max_rounds} 轮，模型未能自己收尾），"
@@ -625,9 +614,7 @@ def _evidence_banner(
         # 而「零取证」的结论与调了十次工具的报告在结构上同样无法区分。
         lines.append("⚠ 本次没有调用任何工具（结论仅基于候选清单，无外部证据）：")
     if failures:
-        lines.append(
-            f"⚠ 本轮 {len(failures)} 个工具查询失败（{'、'.join(failures)}），相关结论缺少证据："
-        )
+        lines.append(f"⚠ 本轮 {len(failures)} 个工具查询失败（{'、'.join(failures)}），相关结论缺少证据：")
     return "\n".join(lines)
 
 
@@ -678,9 +665,7 @@ def run_research(
     if prefetch_features and user_prompt is None:
         feats = _prefetch_features(candidates, panel, ctx)
 
-    user = user_prompt or build_research_prompt(
-        candidates, origin, panel=panel, brief=brief, features=feats
-    )
+    user = user_prompt or build_research_prompt(candidates, origin, panel=panel, brief=brief, features=feats)
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": RESEARCH_SYSTEM_PROMPT},
         {"role": "user", "content": user},
@@ -693,9 +678,7 @@ def run_research(
     skipped: list[dict[str, Any]] = []
     skipped_total = 0
     time_exhausted = False
-    deadline = (
-        None if not max_seconds or max_seconds <= 0 else time.monotonic() + float(max_seconds)
-    )
+    deadline = None if not max_seconds or max_seconds <= 0 else time.monotonic() + float(max_seconds)
 
     #: 软闸只提醒一次，不反复念叨（反复注入会挤占上下文且让模型以为必须立刻停）。
     soft_stop_warned = False
@@ -705,11 +688,7 @@ def run_research(
     #: 不扣的话「跑满轮次 + 再打一次总结」必然超预算（实测总结 18~157s）。
     #: 但预留**不得超过总预算的一半** —— 否则小预算（如 `--max-seconds 45`）会被预留吃光，
     #: 一轮调研都不跑却照旧出报告（看起来像正常调研）。
-    round_deadline = (
-        None
-        if deadline is None
-        else deadline - min(_SUMMARY_RESERVE_S, float(max_seconds or 0) * 0.5)
-    )
+    round_deadline = None if deadline is None else deadline - min(_SUMMARY_RESERVE_S, float(max_seconds or 0) * 0.5)
 
     #: 并发度：本轮出现 ≥2 个工具失败（多为限频/反爬）就减半，避免越挫越凶。
     workers = _PARALLEL_WORKERS
@@ -801,8 +780,7 @@ def run_research(
                 #   ⇒ 模型以为「已查过、没数据」（幻觉温床），报告头也无任何告警。
                 meta.append((name, {}))
                 bad_args[pos] = (
-                    f"（本次未执行 {name}：工具参数不是合法 JSON（{type(e).__name__}），"
-                    "请按 schema 重新发起这一项）"
+                    f"（本次未执行 {name}：工具参数不是合法 JSON（{type(e).__name__}），请按 schema 重新发起这一项）"
                 )
                 continue
             meta.append((name, args))
@@ -834,11 +812,13 @@ def run_research(
         # 且模型必须知道「这几次没查」而不是以为查过了。
         for tc in skipped:
             nm = tc.get("name") or ""
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tc.get("id") or nm,
-                "content": f"（本次未执行 {nm}：已达工具调用上限 {max_calls} 次，请基于已有数据给结论）",
-            })
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc.get("id") or nm,
+                    "content": f"（本次未执行 {nm}：已达工具调用上限 {max_calls} 次，请基于已有数据给结论）",
+                }
+            )
         skipped_total += len(skipped)
 
         # 限频退避（2026-12-10）：同一轮 ≥2 个工具失败 ⇒ 砍半并发 + 短暂冷却。
@@ -853,13 +833,15 @@ def run_research(
         # 软闸：到阈值就提醒收敛，但**不截断** —— 让它自己用剩下的一两轮收尾。
         if not soft_stop_warned and len(calls) >= soft_stop_at:
             soft_stop_warned = True
-            messages.append({
-                "role": "user",
-                "content": (
-                    f"（已用 {len(calls)}/{max_calls} 次工具调用。请不要再扩大查询范围 —— "
-                    "用现有数据给结论；若还有最关键的一两项没查，只补那一项。）"
-                ),
-            })
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"（已用 {len(calls)}/{max_calls} 次工具调用。请不要再扩大查询范围 —— "
+                        "用现有数据给结论；若还有最关键的一两项没查，只补那一项。）"
+                    ),
+                }
+            )
 
     # 预算用尽仍未给结论 → **第二阶段：独立总结**。
     #

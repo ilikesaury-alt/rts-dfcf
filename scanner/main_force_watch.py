@@ -1,4 +1,4 @@
-"""主力异动追踪（主板+创业板）：今日触发清单 + 次日持有/离场提示。
+"""主力异动追踪（主板+创业板）：终端主区 `◆ 主力异动`（有触发/昨日信号才显示）+ 次日持有/离场提示。
 
 ## 目标口径（2026-12-23 重设计，用户决策）
 
@@ -31,7 +31,7 @@
 
 ## 展示与次日处置
 
-- 「今日主力异动」：当日触发全量保留到收盘（不再 10 分钟过期），新触发 ★ 置顶，
+- 终端主区 `◆ 主力异动`（2026-12-25 起）：有今日触发或昨日待处置信号才渲染；今日触发行保留到收盘，新触发 ★ 置顶，
   最多 `MF_TOP_N` 行；每行给 触发时刻/价格→现价涨幅 / Δ（占流通·占额）/ 累计 / 后续 /
   超大单占比 / 量比 / 信号后与最高。前置飙升榜默认只作为同票资金确认行的附注
   （`MF_SHOW_PREWATCH=1` 才单独显示）。
@@ -57,7 +57,7 @@ import sqlite3
 from datetime import date, datetime, timedelta
 from typing import Any, Mapping
 
-from scanner import crosssection
+from scanner import crosssection, mbl_launch_pool
 from scanner.config import (
     BEIJING_TZ,
     HOT_LIMIT_PCT_GEM,
@@ -92,6 +92,7 @@ from scanner.config import (
 )
 from scanner.db.queries import get_market_extra_snapshot_with_updated
 from scanner.limit_rules import limit_prices, near_limit_pct
+from scanner.mbl_rules import is_mainboard as _is_mainboard
 from scanner.trading_session import is_trading_day, is_trading_time, nth_trading_day_after
 from scanner.utils import EXTERNAL_FAILURES, is_st, to_float
 
@@ -487,12 +488,33 @@ def _roll_state(conn: Any, today: str) -> None:
                 _delete_events(conn, today, drop)
             except EXTERNAL_FAILURES as e:
                 logger.warning("主力异动旧事件清理失败（不影响展示）: %s: %s", type(e).__name__, e)
+    _attach_profiles(conn, _state["events"], today)
     _hydrate_prewatch(conn, today)
 
 
 def _live_quotes() -> dict[str, dict[str, Any]]:
     """当轮横截面快照（创业板）；横截面关闭或本轮无快照时返回 {}。"""
     return crosssection.latest_quotes()
+
+
+def _attach_profiles(conn: Any, events: Mapping[tuple[str, str], dict[str, Any]], today: str) -> None:
+    """给当日事件补 T-1 启动画像（展示标注/排序用；不进存档列）。"""
+    for ev in events.values():
+        if ev.get("_profile_date") == today:
+            continue
+        sym = str(ev.get("symbol") or "")
+        name = str(ev.get("name") or "")
+        if not sym:
+            continue
+        mainboard = _is_mainboard(sym, name)
+        limit_pct = None if mainboard else max(HOT_LIMIT_PCT_GEM - 0.2, 0.0)
+        try:
+            prof = mbl_launch_pool.symbol_profile(conn, sym, end=today, limit_pct=limit_pct)
+        except EXTERNAL_FAILURES as e:
+            logger.warning("主力异动画像补全失败 %s: %s", sym, e)
+            prof = None
+        ev["launch_profile"] = prof
+        ev["_profile_date"] = today
 
 
 def _new_event(
@@ -671,6 +693,7 @@ def observe(conn: Any, adapter: Any = None) -> None:
         seen.add(sym)
         new_keys.append(key)
     _refresh_events(events, live, snap, today, stamp)
+    _attach_profiles(conn, events, today)
     if MF_PERSIST and events:
         try:
             _persist_events(conn, today, list(events.values()), f"{today} {stamp}")
@@ -1019,6 +1042,9 @@ def _visible_rows() -> list[dict[str, Any]]:
                 "ev": ev,
                 "pre": prewatched.get(sym),
                 "new": (sym, stamp) in new_keys,
+                "profile_matched": bool(
+                    isinstance(ev.get("launch_profile"), Mapping) and ev["launch_profile"].get("matched")
+                ),
             }
         )
     if MF_SHOW_PREWATCH:
@@ -1035,9 +1061,17 @@ def _visible_rows() -> list[dict[str, Any]]:
                     "symbol": sym,
                     "pre": pre,
                     "new": sym in new_pre,
+                    "profile_matched": False,
                 }
             )
-    rows.sort(key=lambda r: (0 if r["new"] else 1, -r["sort_ts"], r["symbol"]))
+    rows.sort(
+        key=lambda r: (
+            0 if r.get("profile_matched") else 1,
+            0 if r["new"] else 1,
+            -r["sort_ts"],
+            r["symbol"],
+        )
+    )
     return rows
 
 
@@ -1099,6 +1133,26 @@ def _pre_label(pre: Mapping[str, Any] | None) -> str:
     )
 
 
+def _profile_annotation(ev: Mapping[str, Any]) -> str:
+    sym = str(ev.get("symbol") or "")
+    name = str(ev.get("name") or "")
+    if not _is_mainboard(sym, name):
+        return " | 创业板·画像参考"
+    prof = ev.get("launch_profile")
+    if not isinstance(prof, Mapping):
+        return " | 画像—"
+    matched = "画像内" if prof.get("matched") else "画像外"
+    ret20 = _num(prof.get("ret20"))
+    ma20 = _num(prof.get("ma20_dev"))
+    parts = [matched]
+    if ret20 is not None:
+        parts.append(f"前20日{ret20 * 100:+.1f}%")
+    if ma20 is not None:
+        parts.append(f"MA20{ma20 * 100:+.1f}%")
+    parts.append(f"形态{prof.get('form') or '?'} 涨停{int(prof.get('zt10') or 0)}日")
+    return " | " + " ".join(parts)
+
+
 def _row_line(idx: int, row: Mapping[str, Any]) -> str:
     mark = "★" if row["new"] else " "
     sym = str(row["symbol"])
@@ -1134,16 +1188,32 @@ def _row_line(idx: int, row: Mapping[str, Any]) -> str:
         f" {_super3_text(_num(ev.get('super_sum_3d')))} {pos_txt}"
         f" | 信号后 {_ret_pct(ev.get('last_price'), ev.get('first_price'))}"
         f" 最高 {_ret_pct(ev.get('peak_price'), ev.get('first_price'))}{flag_txt}"
+        f"{_profile_annotation(ev)}"
     )
 
 
-def format_terminal_block() -> str:
+def state_time() -> str:
+    return str(_state.get("time") or "")
+
+
+def summary_text() -> str:
+    if not _state.get("time"):
+        return ""
+    rows = _visible_rows()
+    new_count = sum(1 for r in rows if r["new"])
+    return (
+        f"主力异动 触发 {len(_state['events'])} 只 · 新触发 {new_count} 只 · 样本 {int(_state.get('sample') or 0)} 只"
+    )
+
+
+def format_terminal_section() -> str:
+    """合并区内的主力异动子段（`—` 起头，不含 `◆` 标题）。"""
     if not MF_ENABLED or not _state.get("time"):
         return ""
     rows = _visible_rows()
     new_count = sum(1 for r in rows if r["new"])
     lines = [
-        f"◆ 今日主力异动 · {_state['time']} | 今日触发 {len(_state['events'])} 只"
+        f"  — 主力异动（f62 增量）· {_state['time']} | 今日触发 {len(_state['events'])} 只"
         f" · 本轮新触发 {new_count} 只 · 样本 {int(_state.get('sample') or 0)} 只"
         f" · 主板+创业板 · Δ≥{MF_SURGE_MIN / 1e4:g}万"
         f" 且占流通≥{MF_MIN_DELTA_RATIO_CAP * 100:g}% 占额≥{MF_MIN_DELTA_RATIO_AMOUNT * 100:g}%"
@@ -1154,13 +1224,51 @@ def format_terminal_block() -> str:
     if not rows:
         return "\n".join(lines)
     lines.append(
-        "  — ★本轮新触发；Δ=东财 f62 主力净额相邻快照增量；累计/后续=累计主力净额；"
-        "超大单=超大单/主力（仅标注）；信号后/最高相对触发价"
+        "    ★本轮新触发；Δ=东财 f62 主力净额相邻快照增量；累计/后续=累计主力净额；"
+        "超大单=超大单/主力（仅标注）；信号后/最高相对触发价；画像内/外=T-1启动画像"
     )
     for i, row in enumerate(rows[:MF_TOP_N], 1):
         lines.append(_row_line(i, row))
     if len(rows) > MF_TOP_N:
-        lines.append(f"  （展示前 {MF_TOP_N}，共 {len(rows)} 只）")
+        lines.append(f"    （展示前 {MF_TOP_N}，共 {len(rows)} 只）")
+    return "\n".join(lines)
+
+
+def format_terminal_block() -> str:
+    """兼容旧调用：返回合并区内的主力异动子段（无独立 ◆ 标题）。"""
+    return format_terminal_section()
+
+
+def format_main_block() -> str:
+    """终端主区：有触发或昨日待处置信号才输出；两者皆空返回空串。"""
+    if not MF_ENABLED or not _state.get("time"):
+        return ""
+    rows = _visible_rows()
+    nxt = _state.get("next") or {}
+    nxt_rows = nxt.get("rows") or []
+    events_n = len(_state.get("events") or {})
+    if not rows and not nxt_rows:
+        return ""
+    lines: list[str] = []
+    if events_n:
+        new_count = sum(1 for r in rows if r["new"])
+        lines.append(
+            f"◆ 主力异动 · {_state['time']} | 今日触发 {events_n} 只"
+            f" · 本轮新触发 {new_count} 只 · 样本 {int(_state.get('sample') or 0)} 只"
+        )
+        if rows:
+            lines.append(
+                "    ★本轮新触发；Δ=东财 f62 主力净额相邻快照增量；累计/后续=累计主力净额；"
+                "超大单=超大单/主力（仅标注）；信号后/最高相对触发价；画像内/外=T-1启动画像"
+            )
+            for i, row in enumerate(rows[:MF_TOP_N], 1):
+                lines.append(_row_line(i, row))
+            if len(rows) > MF_TOP_N:
+                lines.append(f"    （展示前 {MF_TOP_N}，共 {len(rows)} 只）")
+    else:
+        lines.append(f"◆ 主力异动 · {_state['time']} | 今日无触发 · 昨日信号 {len(nxt_rows)} 只")
+    if nxt_rows:
+        lines.append(format_next_day_section())
     return "\n".join(lines)
 
 
@@ -1169,8 +1277,8 @@ def _fmt_opt_pct(v: Any) -> str:
     return f"{x:+.2f}%" if x is not None else "—"
 
 
-def format_next_day_block() -> str:
-    """「昨日信号·次日处置」块：无昨日信号时返回空串。"""
+def format_next_day_section() -> str:
+    """合并区内「昨日信号·次日处置」子段；无昨日信号返回空串。"""
     if not MF_ENABLED:
         return ""
     nxt = _state.get("next") or {}
@@ -1181,9 +1289,9 @@ def format_next_day_block() -> str:
     exit_n = sum(1 for r in rows if r["hint"] == "离场")
     pending = sum(1 for r in rows if r["hint"] == "待判")
     lines = [
-        f"◆ 昨日信号·次日处置 · {nxt.get('time') or '—'} | 信号日 {nxt.get('signal_date') or '—'}"
+        f"  — 昨日信号·次日处置 · {nxt.get('time') or '—'} | 信号日 {nxt.get('signal_date') or '—'}"
         f" 共 {len(rows)} 只 · 持有 {hold} · 离场 {exit_n} · 待判 {pending}",
-        f"  — 规则：次日 {MF_NEXT_DECISION_TIME} 仍在涨停价 → 持有，否则 → 离场（判定后当日固定）；"
+        f"    规则：次日 {MF_NEXT_DECISION_TIME} 仍在涨停价 → 持有，否则 → 离场（判定后当日固定）；"
         f"强度=当日涨幅(≥+{MF_NEXT_STRONG_PCT:g}%强 / 0~{MF_NEXT_STRONG_PCT:g}%中 / <0弱)",
     ]
     for i, r in enumerate(rows[:MF_TOP_N], 1):
@@ -1209,3 +1317,8 @@ def format_next_day_block() -> str:
             f" | 强度 {r['strength']} · {dec_txt}"
         )
     return "\n".join(lines)
+
+
+def format_next_day_block() -> str:
+    """兼容旧调用：返回合并区内的次日处置子段（无独立 ◆ 标题）。"""
+    return format_next_day_section()
