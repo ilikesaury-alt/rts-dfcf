@@ -2,7 +2,7 @@
 #
 # 目标口径（用户决策）：当日盘中买 → 次日看走势强度卖，快进快出。
 # 股票池：沪深主板，且 T-1 `launch_profile.matched`（启动画像准入门槛；创业板不入池）。
-# 2026-12-27 用户决策：只看主板启动画像区域，画像从展示标签改为前置准入，展示上限 2。
+# 2026-12-27 用户决策：只看主板启动画像区域，画像从展示标签改为前置准入，展示上限 3。
 #
 # 信号定义：东财 f62 主力净额的相邻快照增量（约 5 分钟一笔）。
 #   · 绝对下限 MF_SURGE_MIN + 两个相对下限（占流通市值 / 占成交额）共同约束：
@@ -35,7 +35,7 @@ MF_MIN_DELTA_RATIO_CAP = 0.001  # Δmain_net / 流通市值 ≥ 0.10%
 MF_MIN_DELTA_RATIO_AMOUNT = 0.01  # Δmain_net / 当日成交额 ≥ 1.0%
 MF_MIN_CUM_MAIN_NET = 0.0  # 累计主力净额必须严格大于 0
 MF_MAX_DELTA_GAP_SEC = 900.0
-MF_TOP_N = 2  # 终端展示上限（2026-12-27：少而精）
+MF_TOP_N = 3  # 终端展示上限（2026-12-28：少而精）
 MF_PERSIST = os.environ.get("RTS_MF_PERSIST", "1") != "0"
 MF_KEEP_DAYS = 60
 MF_FAKE_VOL_RATIO = 2.0

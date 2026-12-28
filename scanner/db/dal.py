@@ -942,12 +942,18 @@ def save_concepts_cache(conn: sqlite3.Connection, concepts_map: dict[str, list[s
             pass  # 回滚/清理失败无补救手段，外层已记录原始错误；仅捕获 sqlite3.Error，避免吞掉代码 bug
 
 
-def save_market_extra_cache(conn: sqlite3.Connection, data_map: dict[str, dict], data_type: str):
+def save_market_extra_cache(
+    conn: sqlite3.Connection,
+    data_map: dict[str, dict],
+    data_type: str,
+    *,
+    updated: str | None = None,
+):
     """批量写入 market_extra_cache（INSERT OR REPLACE，按 symbol+data_type 覆盖）。"""
     if not data_map:
         return
     today = now_beijing().date().isoformat()
-    now = now_beijing().isoformat()
+    now = updated or now_beijing().isoformat()
     try:
         conn.executemany(
             "INSERT OR REPLACE INTO market_extra_cache (symbol, date, data_type, payload_json, updated) "

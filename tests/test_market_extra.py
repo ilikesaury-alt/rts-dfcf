@@ -587,7 +587,7 @@ class TestCollect:
         monkeypatch.setattr(me._requests, "get", net.get)
         monkeypatch.setattr(me, "get_market_extra_cache", lambda *a, **k: {})
         saved = {}
-        monkeypatch.setattr(me, "save_market_extra_cache", lambda conn, m, dt: saved.update({dt: dict(m)}))
+        monkeypatch.setattr(me, "save_market_extra_cache", lambda conn, m, dt, **kw: saved.update({dt: dict(m)}))
         result = me.collect_market_extra(None, ["SZ300001", "SZ300002"])
         assert "SZ300001" in result
         assert result["SZ300001"]["zt"]["lianban"] == 1
@@ -605,7 +605,7 @@ class TestCollect:
         monkeypatch.setattr(me._requests, "get", net.get)
         monkeypatch.setattr(me, "get_market_extra_cache", lambda *a, **k: {})
         saved = {}
-        monkeypatch.setattr(me, "save_market_extra_cache", lambda conn, m, dt: saved.update({dt: dict(m)}))
+        monkeypatch.setattr(me, "save_market_extra_cache", lambda conn, m, dt, **kw: saved.update({dt: dict(m)}))
         result = me.collect_market_extra(None, ["SH600519"], include_zt=False)
         assert result["SH600519"]["fund_flow"]["main_pct"] == 8.5
         assert saved.get("fund_flow", {}).get("SH600519", {}).get("main_net") == 123456789.0
@@ -621,7 +621,7 @@ class TestCollect:
         """
         monkeypatch.setattr(me, "get_market_extra_cache", lambda *a, **k: {})
         saved = {}
-        monkeypatch.setattr(me, "save_market_extra_cache", lambda conn, m, dt: saved.update({dt: dict(m)}))
+        monkeypatch.setattr(me, "save_market_extra_cache", lambda conn, m, dt, **kw: saved.update({dt: dict(m)}))
         monkeypatch.setattr(
             me,
             "fetch_fund_flow_rank",
@@ -640,7 +640,7 @@ class TestCollect:
         monkeypatch.setattr(me._requests, "get", net.get)
         monkeypatch.setattr(me, "get_market_extra_cache", lambda *a, **k: {})
         saved = {}
-        monkeypatch.setattr(me, "save_market_extra_cache", lambda conn, m, dt: saved.update({dt: dict(m)}))
+        monkeypatch.setattr(me, "save_market_extra_cache", lambda conn, m, dt, **kw: saved.update({dt: dict(m)}))
         assert me.collect_market_extra(None, [], include_zt=False) == {}
         assert net.calls == 0
         assert saved == {}
@@ -656,7 +656,7 @@ class TestCollect:
         monkeypatch.setattr(me._requests, "get", net.get)
         monkeypatch.setattr(me, "get_market_extra_cache", lambda *a, **k: {})
         saved = {}
-        monkeypatch.setattr(me, "save_market_extra_cache", lambda conn, m, dt: saved.update({dt: dict(m)}))
+        monkeypatch.setattr(me, "save_market_extra_cache", lambda conn, m, dt, **kw: saved.update({dt: dict(m)}))
         result = me.collect_market_extra(None, [], include_zt=False, ensure_universe=True)
         assert result == {}, "返回值仍是「本批命中」，无候选时必为空"
         assert net.calls > 0, "必须真的拉一次全集"
@@ -671,7 +671,7 @@ class TestCollect:
             me, "get_market_extra_cache", lambda conn, syms, dt, intraday_ttl_sec=None: {"SZ300001": {"lianban": 5}}
         )
         saved = {}
-        monkeypatch.setattr(me, "save_market_extra_cache", lambda conn, m, dt: saved.update({dt: dict(m)}))
+        monkeypatch.setattr(me, "save_market_extra_cache", lambda conn, m, dt, **kw: saved.update({dt: dict(m)}))
         result = me.collect_market_extra(None, ["SZ300001"], include_flow=False)
         assert result["SZ300001"]["zt"]["lianban"] == 5
         assert fake.zt_calls == 0
@@ -685,11 +685,29 @@ class TestCollect:
         # DB 层 intraday_ttl 过期返回空 → 视为缺失 → 触发 fetch
         monkeypatch.setattr(me, "get_market_extra_cache", lambda conn, syms, dt, intraday_ttl_sec=None: {})
         saved = {}
-        monkeypatch.setattr(me, "save_market_extra_cache", lambda conn, m, dt: saved.update({dt: dict(m)}))
+        monkeypatch.setattr(me, "save_market_extra_cache", lambda conn, m, dt, **kw: saved.update({dt: dict(m)}))
         result = me.collect_market_extra(None, ["SZ300001"], include_flow=False)
         assert result["SZ300001"]["zt"]["lianban"] == 1  # 来自 fetch 而非 DB
         assert fake.zt_calls == 1
         assert net.calls == 0  # include_flow=False 不打资金流网络
+
+    def test_collect_reuses_fetch_timestamp_for_cached_snapshot(self, monkeypatch):
+        """DB 重写同一缓存快照时 updated 必须保持实际拉取时刻，不能每轮刷新。"""
+        fetched = {"300001": {"main_net": 1e7, "main_pct": 8.5, "super_net": 0}}
+        fetched_ts = 1766896800.0
+        with me._extra_lock:
+            me._ff_cache[me._today_key()] = (fetched, fetched_ts, None, {"300001"})
+        monkeypatch.setattr(me, "get_market_extra_cache", lambda *a, **k: {})
+        monkeypatch.setattr(me, "fetch_fund_flow_rank", lambda: fetched)
+        saved = {}
+
+        def fake_save(conn, m, dt, *, updated=None):
+            saved[dt] = dict(m)
+            saved["updated"] = updated
+
+        monkeypatch.setattr(me, "save_market_extra_cache", fake_save)
+        me.collect_market_extra(None, ["SZ300001"], include_zt=False)
+        assert saved["updated"] == datetime.fromtimestamp(fetched_ts, tz=BEIJING_TZ).isoformat()
 
     def test_empty_symbols(self, monkeypatch):
         assert me.collect_market_extra(None, []) == {}
@@ -778,6 +796,14 @@ class TestDbCacheIntradayTtl:
         # 无 intraday_ttl（stock_report 场景）返回当天条目
         got2 = get_market_extra_cache(memory_db, ["SZ300001"], "zt_pool", intraday_ttl_sec=300)
         assert got2["SZ300001"]["lianban"] == 2
+
+    def test_save_explicit_updated_timestamp(self, memory_db):
+        from scanner.database import save_market_extra_cache
+
+        ts = "2026-12-28T10:00:00+08:00"
+        save_market_extra_cache(memory_db, {"SZ300001": {"main_pct": 1.0}}, "fund_flow", updated=ts)
+        row = memory_db.execute("SELECT updated FROM market_extra_cache").fetchone()
+        assert row[0] == ts
 
     def test_intraday_ttl_excludes_old_entry(self, memory_db):
         from datetime import timedelta

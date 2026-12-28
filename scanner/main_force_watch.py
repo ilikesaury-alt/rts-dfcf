@@ -1,4 +1,4 @@
-"""主力异动追踪（主板·启动画像内）：终端主区 `◆ 主力异动`（有触发/昨日信号才显示）+ 次日持有/离场提示。
+"""主力异动追踪（主板·启动画像内）：终端主区 `◆ 主力异动`（有事件给触发行，无事件给最接近通过的具体票与未通过原因）+ 次日持有/离场提示。
 
 ## 目标口径（2026-12-23 重设计，用户决策）
 
@@ -31,8 +31,9 @@
 
 ## 展示与次日处置
 
-- 终端主区 `◆ 主力异动`（2026-12-25 起）：有今日触发或昨日待处置信号才渲染；今日触发行保留到收盘，新触发 ★ 置顶，
-  最多 `MF_TOP_N`（2）行；每行给 触发时刻/价格→现价涨幅 / Δ（占流通·占额）/ 累计 / 后续 /
+- 终端主区 `◆ 主力异动`（2026-12-25 起）：有今日触发或昨日待处置信号给事件行；无事件时输出最接近通过的
+  具体票与首个未通过原因（最多 `MF_TOP_N` 只，附 f62 告警），不输出候选；今日触发行保留到收盘，新触发 ★ 置顶，
+  最多 `MF_TOP_N`（3）行；每行给 触发时刻/价格→现价涨幅 / Δ（占流通·占额）/ 累计 / 后续 /
   超大单占比 / 量比 / 信号后与最高。前置飙升榜默认只作为同票资金确认行的附注
   （`MF_SHOW_PREWATCH=1` 才单独显示）。
 - 「昨日信号·次日处置」：交易时段每轮读上一交易日信号 + 当日实时行情；按用户交易习惯
@@ -175,6 +176,8 @@ def _empty_state() -> dict[str, Any]:
         "date": "",
         "time": "",
         "sample": 0,
+        "near_misses": [],
+        "flow_warning": "",
         "prev": {},
         "streak": {},
         "events": {},
@@ -626,6 +629,120 @@ def observe_prewatch(conn: Any, xq_raw: list[dict] | None) -> None:
     _state.update({"time": stamp, "new_pre": new_pre})
 
 
+def _current_flow_warning() -> str:
+    try:
+        from scanner.market_extra import fund_flow_warning
+
+        return fund_flow_warning()
+    except EXTERNAL_FAILURES as e:
+        logger.warning("主力异动读取 f62 健康状态失败: %s: %s", type(e).__name__, e)
+        return ""
+
+
+def _trigger_failure(payload: Mapping[str, Any], info: Mapping[str, Any] | None) -> str:
+    diag = info or {}
+    phase = str(diag.get("phase") or "")
+    if phase == "baseline":
+        return "等待下一档增量基准"
+    if phase == "unchanged":
+        return "本轮快照未更新"
+    if phase == "gap":
+        gap = _num(diag.get("gap"))
+        mins = f"{gap / 60:.1f}分钟" if gap is not None and gap > 0 else "超时"
+        return f"快照间隔{mins}，重设基准"
+    delta = _num(diag.get("delta"))
+    streak = int(diag.get("streak") or 0)
+    reasons: list[str] = []
+    if delta is None:
+        reasons.append("无相邻增量")
+    elif delta < MF_SURGE_MIN:
+        reasons.append(f"Δ{_fmt_money_bare(delta)}<{MF_SURGE_MIN / 1e4:g}万")
+        if streak < MF_CONFIRM_ROUNDS:
+            reasons.append(f"连续档{streak}/{MF_CONFIRM_ROUNDS}")
+    elif streak < MF_CONFIRM_ROUNDS:
+        reasons.append(f"连续档{streak}/{MF_CONFIRM_ROUNDS}")
+    else:
+        float_cap = _num(payload.get("float_cap"))
+        if float_cap is not None and float_cap > 0 and delta / float_cap < MF_MIN_DELTA_RATIO_CAP:
+            reasons.append(f"占流通{delta / float_cap * 100:.2f}%<{MF_MIN_DELTA_RATIO_CAP * 100:g}%")
+        amount = _num(payload.get("amount"))
+        if amount is not None and amount > 0 and delta / amount < MF_MIN_DELTA_RATIO_AMOUNT:
+            reasons.append(f"占额{delta / amount * 100:.2f}%<{MF_MIN_DELTA_RATIO_AMOUNT * 100:g}%")
+    return "；".join(reasons) if reasons else "触发复核未通过（涨幅/涨停/日内位置）"
+
+
+def _near_misses(
+    conn: Any,
+    snap: Mapping[str, tuple[dict[str, Any], float]],
+    live: Mapping[str, Mapping[str, Any]],
+    today: str,
+    diag: Mapping[str, Mapping[str, Any]],
+    seen: set[str],
+) -> list[dict[str, Any]]:
+    """本轮最接近通过的主板票及各自首个未通过原因（最多 MF_TOP_N 只）。"""
+    rows: list[dict[str, Any]] = []
+    for sym, (payload, _ts) in snap.items():
+        name = str(payload.get("name") or sym)
+        if is_st(name) or not _A_SHARE_RE.match(sym) or not _is_mainboard(sym, name):
+            continue
+        if sym in seen:
+            continue
+        net = _num(payload.get("main_net"))
+        pct = _first_num(live.get(sym, {}).get("percent"), payload.get("percent"))
+        super_ratio = _super_ratio(payload)
+        progress = 0
+        profile_matched = False
+        if net is None:
+            reason = "累计主力净额缺失"
+        elif net <= MF_MIN_CUM_MAIN_NET:
+            reason = f"累计主力净额≤0（{_fmt_money_bare(net)}）"
+        else:
+            progress += 1
+            if _super_weak(payload):
+                reason = (
+                    f"超大单/主力{super_ratio * 100:.0f}%<{MF_FAKE_SUPER_RATIO * 100:g}%"
+                    if super_ratio is not None
+                    else "超大单占比不足"
+                )
+            else:
+                progress += 1
+                if pct is None:
+                    reason = "涨幅缺失"
+                elif pct < MF_MIN_TRIGGER_PCT:
+                    reason = f"涨幅{_fmt_pct(pct)}<{MF_MIN_TRIGGER_PCT:g}%"
+                else:
+                    progress += 1
+                    if _is_limit_up(sym, pct):
+                        reason = f"涨幅{_fmt_pct(pct)}近涨停"
+                    else:
+                        progress += 1
+                        prior_ok, _ = _prior_daily_inflow(conn, sym, today)
+                        if not prior_ok:
+                            reason = f"前{MF_PRIOR_DAYS}日超大单先验不足"
+                        else:
+                            progress += 1
+                            if _launch_profile_for(conn, sym, today, name) is None:
+                                reason = "启动画像外"
+                            else:
+                                progress += 1
+                                profile_matched = True
+                                reason = _trigger_failure(payload, diag.get(sym))
+        rows.append(
+            {
+                "symbol": sym,
+                "name": name,
+                "pct": pct,
+                "net": net,
+                "super_ratio": super_ratio,
+                "progress": progress,
+                "reason": reason,
+                "profile_matched": profile_matched,
+            }
+        )
+    rows.sort(key=lambda r: (-int(r["progress"]), -(r["net"] or 0.0), str(r["symbol"])))
+    return rows[:MF_TOP_N]
+
+
 def observe(conn: Any, adapter: Any = None) -> None:
     """逐轮观察：东财 f62 相邻快照增量触发 → 刷新事件/次日处置 → 落库。"""
     if not MF_ENABLED or not is_trading_time():
@@ -636,14 +753,22 @@ def observe(conn: Any, adapter: Any = None) -> None:
     _roll_state(conn, today)
     snap = _load_snapshot(conn, today)
     live = dict(_live_quotes())
+    _state.update(
+        {
+            "time": stamp,
+            "sample": len(snap),
+            "near_misses": [],
+            "flow_warning": _current_flow_warning(),
+        }
+    )
     _refresh_next_day(conn, adapter, today, stamp, snap, live)
     if not snap:
-        _state["time"] = stamp
         return
     prev: dict[str, tuple[float, float]] = _state["prev"]
     streak: dict[str, int] = _state["streak"]
     events: dict[tuple[str, str], dict[str, Any]] = _state["events"]
     seen = {str(e.get("symbol") or "") for e in events.values()}
+    diag: dict[str, dict[str, Any]] = {}
     candidates: list[tuple[str, dict[str, Any], float, float | None, dict[str, Any]]] = []
     for sym, (payload, updated_ts) in snap.items():
         name = str(payload.get("name") or "")
@@ -655,17 +780,21 @@ def observe(conn: Any, adapter: Any = None) -> None:
         base = prev.get(sym)
         if base is None:
             prev[sym] = (net, updated_ts)
+            diag[sym] = {"phase": "baseline", "delta": None, "streak": 0}
             continue
         base_net, base_ts = base
         if updated_ts <= base_ts:
+            diag[sym] = {"phase": "unchanged", "delta": None, "streak": streak.get(sym, 0)}
             continue
         gap = updated_ts - base_ts
         prev[sym] = (net, updated_ts)
         if gap > MF_MAX_DELTA_GAP_SEC:
             streak[sym] = 0
+            diag[sym] = {"phase": "gap", "delta": None, "streak": 0, "gap": gap}
             continue
         delta = net - base_net
         streak[sym] = streak.get(sym, 0) + 1 if delta > 0 else 0
+        diag[sym] = {"phase": "ok", "delta": delta, "streak": streak[sym]}
         if delta < MF_SURGE_MIN or streak[sym] < MF_CONFIRM_ROUNDS:
             continue
         if sym in seen:
@@ -718,6 +847,7 @@ def observe(conn: Any, adapter: Any = None) -> None:
             live[sym] = {"price": price, "percent": pct}
         seen.add(sym)
         new_keys.append(key)
+    _state["near_misses"] = _near_misses(conn, snap, live, today, diag, seen)
     _refresh_events(events, live, snap, today, stamp)
     _attach_profiles(conn, events, today)
     if MF_PERSIST and events:
@@ -725,7 +855,7 @@ def observe(conn: Any, adapter: Any = None) -> None:
             _persist_events(conn, today, list(events.values()), f"{today} {stamp}")
         except EXTERNAL_FAILURES as e:
             logger.warning("主力异动存档写入失败（不影响展示）: %s: %s", type(e).__name__, e)
-    _state.update({"time": stamp, "sample": len(snap), "new_keys": new_keys})
+    _state.update({"time": stamp, "new_keys": new_keys})
 
 
 # ── 次日处置 ──
@@ -1232,6 +1362,34 @@ def summary_text() -> str:
     )
 
 
+def _near_miss_line(idx: int, row: Mapping[str, Any]) -> str:
+    sym = str(row.get("symbol") or "")
+    name = str(row.get("name") or sym)
+    pct = _fmt_pct(row.get("pct"))
+    net = _fmt_money_bare(_num(row.get("net")))
+    ratio = _num(row.get("super_ratio"))
+    super_txt = f" 超大单{ratio * 100:+.0f}%" if ratio is not None else ""
+    tag = " 画像内" if row.get("profile_matched") else ""
+    return f"    {idx}. {sym} {name} {pct} 累计{net}{super_txt}{tag} | 未通过：{row.get('reason') or '—'}"
+
+
+def _near_miss_lines() -> list[str]:
+    rows = _state.get("near_misses") or []
+    if not rows:
+        if int(_state.get("sample") or 0) > 0:
+            return ["    本轮无主板非ST票"]
+        return ["    本轮快照为空（f62 未取到或未刷新）"]
+    lines = [f"    本轮未通过（最接近 {len(rows)} 只）："]
+    for i, row in enumerate(rows[:MF_TOP_N], 1):
+        lines.append(_near_miss_line(i, row))
+    return lines
+
+
+def _flow_warning_line() -> str:
+    warning = str(_state.get("flow_warning") or "").strip()
+    return f"    [!] {warning}" if warning else ""
+
+
 def format_terminal_section() -> str:
     """合并区内的主力异动子段（`—` 起头，不含 `◆` 标题）。"""
     if not MF_ENABLED or not _state.get("time"):
@@ -1247,7 +1405,11 @@ def format_terminal_section() -> str:
         f" · 涨幅≥{MF_MIN_TRIGGER_PCT:g}% · 累计主力净额>0 · 连续{MF_PRIOR_DAYS}日前超大单>0"
         f" · 连续{MF_CONFIRM_ROUNDS}档正增量 · 位置<{MF_MAX_INTRADAY_POS:g}% · 同票一行"
     ]
+    warning = _flow_warning_line()
+    if warning:
+        lines.append(warning)
     if not rows:
+        lines.extend(_near_miss_lines())
         return "\n".join(lines)
     lines.append(
         "    ★本轮新触发；Δ=东财 f62 主力净额相邻快照增量；累计/后续=累计主力净额；"
@@ -1266,15 +1428,13 @@ def format_terminal_block() -> str:
 
 
 def format_main_block() -> str:
-    """终端主区：有触发或昨日待处置信号才输出；两者皆空返回空串。"""
+    """终端主区：有事件给触发行，无事件给最接近通过的具体票与原因。"""
     if not MF_ENABLED or not _state.get("time"):
         return ""
     rows = _visible_rows()
     nxt = _state.get("next") or {}
     nxt_rows = nxt.get("rows") or []
     events_n = len(_state.get("events") or {})
-    if not rows and not nxt_rows:
-        return ""
     lines: list[str] = []
     if events_n:
         new_count = sum(1 for r in rows if r["new"])
@@ -1282,17 +1442,22 @@ def format_main_block() -> str:
             f"◆ 主力异动 · {_state['time']} | 今日触发 {events_n} 只"
             f" · 本轮新触发 {new_count} 只 · 样本 {int(_state.get('sample') or 0)} 只"
         )
-        if rows:
-            lines.append(
-                "    ★本轮新触发；Δ=东财 f62 主力净额相邻快照增量；累计/后续=累计主力净额；"
-                "超大单=超大单/主力（仅标注）；信号后/最高相对触发价；画像内/外=T-1启动画像"
-            )
-            for i, row in enumerate(rows[:MF_TOP_N], 1):
-                lines.append(_row_line(i, row))
-            if len(rows) > MF_TOP_N:
-                lines.append(f"    （展示前 {MF_TOP_N}，共 {len(rows)} 只）")
     else:
         lines.append(f"◆ 主力异动 · {_state['time']} | 今日无触发 · 昨日信号 {len(nxt_rows)} 只")
+    warning = _flow_warning_line()
+    if warning:
+        lines.append(warning)
+    if not events_n:
+        lines.extend(_near_miss_lines())
+    if events_n and rows:
+        lines.append(
+            "    ★本轮新触发；Δ=东财 f62 主力净额相邻快照增量；累计/后续=累计主力净额；"
+            "超大单=超大单/主力（仅标注）；信号后/最高相对触发价；画像内/外=T-1启动画像"
+        )
+        for i, row in enumerate(rows[:MF_TOP_N], 1):
+            lines.append(_row_line(i, row))
+        if len(rows) > MF_TOP_N:
+            lines.append(f"    （展示前 {MF_TOP_N}，共 {len(rows)} 只）")
     if nxt_rows:
         lines.append(format_next_day_section())
     return "\n".join(lines)

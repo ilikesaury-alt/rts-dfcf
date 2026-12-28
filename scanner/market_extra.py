@@ -36,11 +36,13 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 from typing import Any
 
 import requests as _requests
 
 from scanner.config import (
+    BEIJING_TZ,
     ENABLE_FUND_FLOW,
     ENABLE_ZT_POOL,
     FUND_FLOW_FETCH_TIMEOUT,
@@ -133,6 +135,17 @@ def fund_flow_warning() -> str:
     if status == "partial":
         return f"个股资金流快照不完整{suffix}，主力异动/榜外异动/资金闸可能缺数"
     return f"个股资金流获取失败{suffix}，主力异动/榜外异动/资金闸本次无数据"
+
+
+def _last_fund_flow_fetch_iso() -> str | None:
+    """进程缓存最近一次实际拉取 f62 的时刻（ISO）；缓存命中重写不得冒充新快照。"""
+    with _extra_lock:
+        entry = _ff_cache.get(_today_key())
+    if not entry or len(entry) < 2 or not isinstance(entry[1], (int, float)):
+        return None
+    return datetime.fromtimestamp(entry[1], tz=BEIJING_TZ).isoformat()
+
+
 # 当日注册的非创业板拉取码（榜内主板票，A 段量比/榜内异动段读取依赖）。按日清零：
 # 昨日榜单票今日掉榜后不再浪费请求位（快照里留有其最后值，读侧无 TTL 依赖）。
 _ff_extra_codes: set[str] = set()
@@ -758,7 +771,9 @@ def collect_market_extra(
                 # ≈榜单票 ⇒ 榜外段 0 候选；2026-10-16 实测全天仅 19 行（完整
                 # 5059 行）、B 段/榜内异动段全天零产出。
                 if mapped:
-                    save_market_extra_cache(conn, mapped, _FUND_FLOW)
+                    # updated 必须保持 f62 实际拉取时刻：缓存命中重复落库不能刷新它，
+                    # 否则主力异动会把同一快照当新档（Δ=0）并反复清零连续档。
+                    save_market_extra_cache(conn, mapped, _FUND_FLOW, updated=_last_fund_flow_fetch_iso())
                 for sym in miss_flow:
                     if sym in mapped:
                         result.setdefault(sym, {})["fund_flow"] = mapped[sym]

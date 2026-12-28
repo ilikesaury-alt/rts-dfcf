@@ -139,10 +139,44 @@ def test_first_round_sets_baseline_only(db):
     assert "— ★本轮新触发" not in block
 
 
-def test_main_block_is_empty_without_trigger_or_next_day(db):
+def test_main_block_shows_round_status_without_trigger_or_next_day(db):
     _put_flow(db, main_net=1.0e8)
     mf.observe(db)
-    assert mf.format_main_block() == ""
+    assert mf._state["events"] == {}
+    block = mf.format_main_block()
+    assert block.startswith("◆ 主力异动 · 10:00:00 | 今日无触发 · 昨日信号 0 只")
+    assert "本轮未通过（最接近 1 只）：" in block
+    assert (
+        "1. SZ000001 测试股 +4.00% 累计+1.00亿 超大单+120% 画像内"
+        " | 未通过：等待下一档增量基准"
+    ) in block
+
+
+def test_main_block_reports_empty_snapshot(db):
+    mf.observe(db)
+    block = mf.format_main_block()
+    assert "今日无触发" in block
+    assert "本轮快照为空（f62 未取到或未刷新）" in block
+
+
+def test_main_block_reports_static_gate_reason(db):
+    _put_flow(db, main_net=1.0e8, percent=1.0)
+    mf.observe(db)
+    block = mf.format_main_block()
+    assert (
+        "1. SZ000001 测试股 +1.00% 累计+1.00亿 超大单+120%"
+        " | 未通过：涨幅+1.00%<3%"
+    ) in block
+
+
+def test_main_block_surfaces_flow_warning(db, monkeypatch):
+    import scanner.market_extra as me
+
+    monkeypatch.setattr(me, "fund_flow_warning", lambda: "个股资金流获取失败（ConnectionError: reset）")
+    _put_flow(db, main_net=1.0e8)
+    mf.observe(db)
+    block = mf.format_main_block()
+    assert "    [!] 个股资金流获取失败（ConnectionError: reset）" in block
 
 
 def test_adjacent_surge_records_event_and_persists(db, _reset):
@@ -152,6 +186,7 @@ def test_adjacent_surge_records_event_and_persists(db, _reset):
     _put_flow(db, main_net=1.0e8, updated="2026-12-22T10:04:00+08:00")
     mf.observe(db)
     assert mf._state["events"] == {}, "单档正增量不触发（需连续 2 档）"
+    assert "未通过：Δ+1000万<3000万；连续档1/2" in mf.format_main_block()
 
     _reset["now"] = datetime(2026, 12, 22, 10, 5, 0, tzinfo=BEIJING_TZ)
     _put_flow(db, main_net=1.5e8, updated="2026-12-22T10:05:00+08:00")
@@ -906,8 +941,8 @@ def test_profile_gate_fails_closed_when_profile_unavailable(db, _reset, monkeypa
     assert _events(db) == []
 
 
-def test_main_block_display_cap_is_two():
-    assert mf.MF_TOP_N == 2
+def test_main_block_display_cap_is_three():
+    assert mf.MF_TOP_N == 3
 
     def row(symbol: str, first_time: str) -> dict:
         return {
@@ -926,17 +961,18 @@ def test_main_block_display_cap_is_two():
         {
             "date": "2026-12-22",
             "time": "10:05:00",
-            "sample": 3,
+            "sample": 4,
             "events": {
                 ("SH600001", "10:03:00"): row("SH600001", "10:03:00"),
                 ("SH600002", "10:02:00"): row("SH600002", "10:02:00"),
                 ("SH600003", "10:01:00"): row("SH600003", "10:01:00"),
+                ("SH600004", "10:00:00"): row("SH600004", "10:00:00"),
             },
             "new_keys": [],
             "prewatched": {},
         }
     )
     block = mf.format_main_block()
-    assert "SH600001" in block and "SH600002" in block
-    assert "SH600003" not in block
-    assert "（展示前 2，共 3 只）" in block
+    assert "SH600001" in block and "SH600002" in block and "SH600003" in block
+    assert "SH600004" not in block
+    assert "（展示前 3，共 4 只）" in block
