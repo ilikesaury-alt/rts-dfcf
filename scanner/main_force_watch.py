@@ -1,4 +1,4 @@
-"""主力异动追踪（主板+创业板）：终端主区 `◆ 主力异动`（有触发/昨日信号才显示）+ 次日持有/离场提示。
+"""主力异动追踪（主板·启动画像内）：终端主区 `◆ 主力异动`（有触发/昨日信号才显示）+ 次日持有/离场提示。
 
 ## 目标口径（2026-12-23 重设计，用户决策）
 
@@ -8,8 +8,8 @@
 
 ## 信号定义
 
-- 股票池：沪深主板 + 创业板（`SH60xxxx` / `SZ00xxxx` / `SZ30xxxx`），剔 ST/退市；
-  科创板、北交所、ETF、港股不入池（前置与资金两侧同一正则 `_A_SHARE_RE`）。
+- 股票池：沪深主板非 ST/退市，且 T-1 满足 `launch_profile.matched`（启动画像前置准入；
+  创业板、科创板、北交所、ETF、港股不入池）。2026-12-27 起画像由展示标签改为准入门槛。
 - 盘中触发增量 `Δmain_net`（东财 f62 主力净额相邻快照差分，约 5 分钟一笔）。
 - 触发量相对化（阈值单源见 `config_main_force`）：
   `Δ ≥ MF_SURGE_MIN` 且 `Δ/float_cap ≥ MF_MIN_DELTA_RATIO_CAP`
@@ -32,7 +32,7 @@
 ## 展示与次日处置
 
 - 终端主区 `◆ 主力异动`（2026-12-25 起）：有今日触发或昨日待处置信号才渲染；今日触发行保留到收盘，新触发 ★ 置顶，
-  最多 `MF_TOP_N` 行；每行给 触发时刻/价格→现价涨幅 / Δ（占流通·占额）/ 累计 / 后续 /
+  最多 `MF_TOP_N`（2）行；每行给 触发时刻/价格→现价涨幅 / Δ（占流通·占额）/ 累计 / 后续 /
   超大单占比 / 量比 / 信号后与最高。前置飙升榜默认只作为同票资金确认行的附注
   （`MF_SHOW_PREWATCH=1` 才单独显示）。
 - 「昨日信号·次日处置」：交易时段每轮读上一交易日信号 + 当日实时行情；按用户交易习惯
@@ -317,10 +317,28 @@ def _passes_relative(delta: float, payload: Mapping[str, Any]) -> bool:
     return not (amount is not None and amount > 0 and delta / amount < MF_MIN_DELTA_RATIO_AMOUNT)
 
 
+def _launch_profile_for(conn: Any, symbol: str, day: str, name: str = "") -> dict[str, Any] | None:
+    """主板票 T-1 启动画像准入门槛：`launch_profile.matched` 才返回画像。
+
+    非主板（含创业板）、画像未匹配、数据未到 T-1 或读取失败一律返回 None（fail-closed）。
+    """
+    if not _is_mainboard(symbol, name):
+        return None
+    try:
+        prof = mbl_launch_pool.symbol_profile(conn, symbol, end=day)
+    except EXTERNAL_FAILURES as e:
+        logger.warning("主力异动启动画像读取失败 %s: %s", symbol, e)
+        return None
+    if not isinstance(prof, Mapping) or not prof.get("matched"):
+        return None
+    return dict(prof)
+
+
 def _event_passes(conn: Any, ev: Mapping[str, Any], day: str) -> bool:
     """按现行准入口径复核一条事件（冻结字段 + 历史快照）：用于读回旧口径存量行。"""
     sym = str(ev.get("symbol") or "")
-    if not _A_SHARE_RE.match(sym) or is_st(str(ev.get("name") or "")):
+    name = str(ev.get("name") or "")
+    if not _A_SHARE_RE.match(sym) or not _is_mainboard(sym, name) or is_st(name):
         return False
     delta = _num(ev.get("delta"))
     if delta is None or delta < MF_SURGE_MIN:
@@ -339,6 +357,8 @@ def _event_passes(conn: Any, ev: Mapping[str, Any], day: str) -> bool:
         ok, _ = _prior_daily_inflow(conn, sym, day)
         if not ok:
             return False
+    if _launch_profile_for(conn, sym, day, name) is None:
+        return False
     return not _is_limit_up(sym, ev.get("first_percent"))
 
 
@@ -408,7 +428,8 @@ def _delete_events(conn: Any, today: str, keys: list[tuple[str, str]]) -> None:
 
 def _pre_event_from(item: Mapping[str, Any], stamp: str) -> dict[str, Any] | None:
     sym = str(item.get("symbol") or "")
-    if not _A_SHARE_RE.match(sym) or is_st(str(item.get("name") or "")):
+    name = str(item.get("name") or "")
+    if not _A_SHARE_RE.match(sym) or not _is_mainboard(sym, name) or is_st(name):
         return None
     pct = _num(item.get("percent"))
     rank_change = _num(item.get("rank_change"))
@@ -623,10 +644,10 @@ def observe(conn: Any, adapter: Any = None) -> None:
     streak: dict[str, int] = _state["streak"]
     events: dict[tuple[str, str], dict[str, Any]] = _state["events"]
     seen = {str(e.get("symbol") or "") for e in events.values()}
-    candidates: list[tuple[str, dict[str, Any], float, float | None]] = []
+    candidates: list[tuple[str, dict[str, Any], float, float | None, dict[str, Any]]] = []
     for sym, (payload, updated_ts) in snap.items():
         name = str(payload.get("name") or "")
-        if is_st(name) or not _A_SHARE_RE.match(sym):
+        if is_st(name) or not _A_SHARE_RE.match(sym) or not _is_mainboard(sym, name):
             continue
         net = _num(payload.get("main_net"))
         if net is None:
@@ -663,11 +684,14 @@ def observe(conn: Any, adapter: Any = None) -> None:
         prior_ok, prior_sum = _prior_daily_inflow(conn, sym, today)
         if not prior_ok:
             continue
-        candidates.append((sym, payload, delta, prior_sum))
+        prof = _launch_profile_for(conn, sym, today, name)
+        if prof is None:
+            continue
+        candidates.append((sym, payload, delta, prior_sum, prof))
     need_quotes = [c[0] for c in candidates if not (_first_pos(c[1].get("high")) and _first_pos(c[1].get("low")))]
     quotes = _fetch_quotes(need_quotes, adapter) if need_quotes else {}
     new_keys: list[tuple[str, str]] = []
-    for sym, payload, delta, prior_sum in candidates:
+    for sym, payload, delta, prior_sum, prof in candidates:
         raw_q = quotes.get(sym) or {}
         lv = live.get(sym) or {}
         price = _first_pos(raw_q.get("current"), lv.get("price"), payload.get("price"))
@@ -687,6 +711,8 @@ def observe(conn: Any, adapter: Any = None) -> None:
         ev["prior_super_sum"] = prior_sum
         today_super = _num(payload.get("super_net"))
         ev["super_sum_3d"] = today_super + prior_sum if today_super is not None and prior_sum is not None else None
+        ev["launch_profile"] = prof
+        ev["_profile_date"] = today
         events[key] = ev
         if price is not None:
             live[sym] = {"price": price, "percent": pct}
@@ -1215,7 +1241,7 @@ def format_terminal_section() -> str:
     lines = [
         f"  — 主力异动（f62 增量）· {_state['time']} | 今日触发 {len(_state['events'])} 只"
         f" · 本轮新触发 {new_count} 只 · 样本 {int(_state.get('sample') or 0)} 只"
-        f" · 主板+创业板 · Δ≥{MF_SURGE_MIN / 1e4:g}万"
+        f" · 主板·启动画像内 · Δ≥{MF_SURGE_MIN / 1e4:g}万"
         f" 且占流通≥{MF_MIN_DELTA_RATIO_CAP * 100:g}% 占额≥{MF_MIN_DELTA_RATIO_AMOUNT * 100:g}%"
         f" · 剔近涨停(≥{HOT_LIMIT_PCT_MAIN * MF_LIMIT_UP_NEAR:g}%/{HOT_LIMIT_PCT_GEM * MF_LIMIT_UP_NEAR:g}%)"
         f" · 涨幅≥{MF_MIN_TRIGGER_PCT:g}% · 累计主力净额>0 · 连续{MF_PRIOR_DAYS}日前超大单>0"

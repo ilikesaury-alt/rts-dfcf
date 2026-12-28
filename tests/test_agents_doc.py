@@ -1,13 +1,12 @@
-"""AGENTS.md 维护纪律守卫（2026-11-03）。
+"""AGENTS.md 维护纪律守卫（2026-11-03，2026-12-25 收紧）。
 
-AGENTS.md 是**给 agent 读的入口文档**，不是设计文档。历史上它被塞进实现细节、
-证据数字、沿革史 ⇒ 越写越长、越写越没人看。本守卫把「不许再堆」变成机器可查的规则：
+AGENTS.md 是**给 agent 读的入口文档**，只留核心判断；实现细节、证据数字、沿革史
+放模块 docstring / 测试 / docs/HISTORY-agents-full-2026-11.md。可机检的规则先转测试
+或 Lint，本文件只留无法自动判定的判断。守卫把「不许再堆」变成机器可查的规则：
 
-1. 文件总行数 ≤ 330（2026-11-25 实测 300）；
-2. 单条 bullet ≤ 20 行（2026-11-25 实测最长 6 行，新条目仍不得更长）；
+1. 文件总行数 ≤ 120；
+2. 单条 bullet ≤ 8 行；
 3. 必须保留「AGENTS.md 维护纪律」小节及其四条规则 —— 删掉纪律等于关掉守卫。
-
-⚠ 上限刻意留了余量而不是卡死在现状：目的是**阻止继续膨胀**，不是逼人删历史条目。
 """
 
 from __future__ import annotations
@@ -17,8 +16,8 @@ import re
 import pytest
 
 AGENTS_MD = "AGENTS.md"
-MAX_TOTAL_LINES = 330
-MAX_BULLET_LINES = 20
+MAX_TOTAL_LINES = 120
+MAX_BULLET_LINES = 8
 DISCIPLINE_HEADING = "## AGENTS.md 维护纪律"
 
 _BULLET_RE = re.compile(r"^\s*[-*] ")

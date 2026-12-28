@@ -1,7 +1,8 @@
 # scanner/config_main_force.py — 主力异动追踪配置（2026-12-23 重设计）
 #
 # 目标口径（用户决策）：当日盘中买 → 次日看走势强度卖，快进快出。
-# 股票池：沪深主板 + 创业板（SH60/SZ00/SZ30）；科创板/北交所/ETF/港股不入池。
+# 股票池：沪深主板，且 T-1 `launch_profile.matched`（启动画像准入门槛；创业板不入池）。
+# 2026-12-27 用户决策：只看主板启动画像区域，画像从展示标签改为前置准入，展示上限 2。
 #
 # 信号定义：东财 f62 主力净额的相邻快照增量（约 5 分钟一笔）。
 #   · 绝对下限 MF_SURGE_MIN + 两个相对下限（占流通市值 / 占成交额）共同约束：
@@ -34,7 +35,7 @@ MF_MIN_DELTA_RATIO_CAP = 0.001  # Δmain_net / 流通市值 ≥ 0.10%
 MF_MIN_DELTA_RATIO_AMOUNT = 0.01  # Δmain_net / 当日成交额 ≥ 1.0%
 MF_MIN_CUM_MAIN_NET = 0.0  # 累计主力净额必须严格大于 0
 MF_MAX_DELTA_GAP_SEC = 900.0
-MF_TOP_N = 5
+MF_TOP_N = 2  # 终端展示上限（2026-12-27：少而精）
 MF_PERSIST = os.environ.get("RTS_MF_PERSIST", "1") != "0"
 MF_KEEP_DAYS = 60
 MF_FAKE_VOL_RATIO = 2.0
@@ -52,9 +53,9 @@ MF_SUPER_SUM_HIGH = 2e8
 
 MF_LIMIT_UP_NEAR = 0.90
 
-# f62 取数域（2026-12-25 用户前提：主力异动票一定活跃）：主板注册近
-# MF_ACTIVE_LOOKBACK_DAYS 个完整交易日成交额前 N 的并集（默认 3 日 × 500，实测约 617 只；
-# 单日池会漏掉先验所需的历史快照）+ 当日榜单注册码，其余主板不拉；创业板仍由全集覆盖。
+# f62 取数域（2026-12-25）：主板注册近 MF_ACTIVE_LOOKBACK_DAYS 个完整交易日成交额前 N 的
+# 并集（默认 3 日 × 500，实测约 617 只；单日池会漏掉先验所需的历史快照）+ 当日榜单注册码；
+# 2026-12-27 起额外注册启动画像池码（约 380 只），再经 `launch_profile.matched` 准入。
 MF_ACTIVE_TOP_N = int(os.environ.get("RTS_MF_ACTIVE_TOP_N", "500"))
 MF_ACTIVE_LOOKBACK_DAYS = int(os.environ.get("RTS_MF_ACTIVE_LOOKBACK_DAYS", "3"))
 

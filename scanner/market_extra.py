@@ -111,6 +111,28 @@ def _get_ak():
 _zt_cache: dict[str, tuple[dict, float]] = {}
 _ff_cache: dict[str, tuple[dict, float]] = {}
 _extra_lock = threading.Lock()
+_ff_health: dict[str, Any] = {"date": "", "status": "ok", "detail": "", "updated_at": 0.0}
+
+
+def _set_ff_health(status: str, detail: str = "") -> None:
+    with _extra_lock:
+        _ff_health.update({"date": _today_key(), "status": status, "detail": detail, "updated_at": time.time()})
+
+
+def fund_flow_warning() -> str:
+    """当前交易日 f62 取数健康告警（供终端/面板可见；正常或未取数返回空串）。"""
+    with _extra_lock:
+        health = dict(_ff_health)
+    if health.get("date") != _today_key():
+        return ""
+    status = str(health.get("status") or "ok")
+    if status == "ok":
+        return ""
+    detail = str(health.get("detail") or "").strip()
+    suffix = f"（{detail}）" if detail else ""
+    if status == "partial":
+        return f"个股资金流快照不完整{suffix}，主力异动/榜外异动/资金闸可能缺数"
+    return f"个股资金流获取失败{suffix}，主力异动/榜外异动/资金闸本次无数据"
 # 当日注册的非创业板拉取码（榜内主板票，A 段量比/榜内异动段读取依赖）。按日清零：
 # 昨日榜单票今日掉榜后不再浪费请求位（快照里留有其最后值，读侧无 TTL 依赖）。
 _ff_extra_codes: set[str] = set()
@@ -268,6 +290,41 @@ def _secid(code: str) -> str:
     return ("1." if code.startswith("6") else "0.") + code
 
 
+def _curl_cffi_get_json(url: str, params: dict[str, Any], timeout: float) -> dict[str, Any] | None:
+    """浏览器 TLS 指纹兜底（curl_cffi 可选依赖；未安装返回 None）。"""
+    try:
+        from curl_cffi import requests as curl_requests
+    except ImportError:
+        return None
+    session: Any = curl_requests.Session(impersonate="chrome", trust_env=False)
+    try:
+        resp = session.get(url, params=params, timeout=timeout, headers=EASTMONEY_HEADERS)
+        return resp.json()
+    finally:
+        session.close()
+
+
+def _request_json(url: str, params: dict[str, Any], timeout: float = 10.0) -> dict[str, Any]:
+    """东财请求：requests 直连失败时用 curl_cffi 浏览器指纹重试一次。"""
+    try:
+        resp = _requests.get(
+            url,
+            params=params,
+            timeout=timeout,
+            headers=EASTMONEY_HEADERS,
+            proxies=eastmoney_no_proxy(),
+        )
+        return resp.json()
+    except EXTERNAL_FAILURES as primary:
+        try:
+            payload = _curl_cffi_get_json(url, params, timeout)
+        except EXTERNAL_FAILURES:
+            raise primary from None
+        if payload is None:
+            raise primary from None
+        return payload
+
+
 def _collect_fund_flow(box: dict, deadline: float, codes: list[str] | None = None) -> dict:
     """按显式码批量拉取个股今日资金流（ulist.np/get），结果实时写入 box["value"]。
 
@@ -329,11 +386,9 @@ def _collect_fund_flow(box: dict, deadline: float, codes: list[str] | None = Non
             "fields": _FUND_FLOW_FIELDS,
         }
         try:
-            # proxies=eastmoney_no_proxy()：强制直连东财，绕开系统 HTTP(S)_PROXY。
-            # 不绕开时，本机午后代理抖动会把该请求打成 ProxyError（2026-10-22 故障：
-            # 整取 0 只 + 每轮重试死循环，见 net.eastmoney_no_proxy 说明）。
-            resp = _requests.get(url, params=p, timeout=10, headers=EASTMONEY_HEADERS, proxies=eastmoney_no_proxy())
-            j = resp.json()
+            # `_request_json` 先走 requests 直连（绕开系统代理），失败再用 curl_cffi
+            # 浏览器 TLS 指纹重试；东财连接重置/RemoteDisconnected 时多一条通道。
+            j = _request_json(url, p, timeout=10)
             if not isinstance(j, dict):
                 return None, f"批{idx} 响应非 JSON 对象"
             data = j.get("data")
@@ -491,7 +546,11 @@ def fetch_fund_flow_rank(*, force: bool = False) -> dict[str, dict]:
         univ = entry[3] if len(entry) > 3 else set(entry[0])
         if time.time() - entry[1] < eff_ttl and registered <= univ:
             return entry[0]
-    codes = sorted(set(_gem_universe_codes()) | registered)
+    gem_codes = _gem_universe_codes()
+    extra = sorted(registered - set(gem_codes))
+    # 首批固定为创业板 300000-300499 稠密码段，保持"首批 0 行 = 整体不可用"的快速失败语义；
+    # 注册码（主板榜单/启动画像池）追加在后，不改变首批锚点。
+    codes = gem_codes + extra
     try:
         result, timed_out, err = _fetch_fund_flow_bounded(FUND_FLOW_FETCH_TIMEOUT, codes)
         if timed_out:
@@ -500,20 +559,28 @@ def fetch_fund_flow_rank(*, force: bool = False) -> dict[str, dict]:
                     f"  [!] 个股资金流拉取超时，已获取 {len(result)} 只（部分数据），下一轮扫描重试补全",
                     file=sys.stderr,
                 )
+                _set_ff_health("partial", err or "拉取超时")
             else:
                 # 0 只不是"部分数据"：首批请求失败（网络/代理/无 data）或线程连一批都没
                 # 跑完。2026-10-12 前两者共用同一文案，把真故障读成"少几只、下轮补"。
                 print(f"  [!] 个股资金流获取失败（0 只）{'：' + err if err else ''}，下一轮扫描重试", file=sys.stderr)
+                _set_ff_health("error", err or "拉取超时")
             _cache_put(_ff_cache, key, (result, time.time(), FUND_FLOW_PARTIAL_TTL_SEC, set(codes)))
         else:
             # 批级失败但整体完成：此前 errs 随 done=True 静默丢弃，缺批数据被当完整
             # 快照缓存 300s 无从排查 —— 显式打出来（一次拉取至多一条）。
             if err:
                 print(f"  [!] 个股资金流拉取完成但部分批次失败：{err}", file=sys.stderr)
+                _set_ff_health("partial" if result else "error", err)
+            elif result:
+                _set_ff_health("ok")
+            else:
+                _set_ff_health("error", "返回空快照")
             _cache_put(_ff_cache, key, (result, time.time(), None, set(codes)))
         return result
     except EXTERNAL_FAILURES as e:
         print(f"  [!] 个股资金流获取失败: {e}", file=sys.stderr)
+        _set_ff_health("error", f"{type(e).__name__}: {e}")
         # 短退避：失败空结果只冻结 FUND_FLOW_PARTIAL_TTL_SEC(60s) 而非默认 300s
         # （2026-08-20 修复，此前注释声称"短退避"实际 300s 内零重试）。
         _cache_put(_ff_cache, key, ({}, time.time(), FUND_FLOW_PARTIAL_TTL_SEC, set(codes)))
@@ -712,4 +779,5 @@ def reset_extra_cache():
         _ff_cache.clear()
         _ff_extra_codes.clear()
         _ff_extra_codes_date = ""
+        _ff_health.update({"date": "", "status": "ok", "detail": "", "updated_at": 0.0})
     _ak = None

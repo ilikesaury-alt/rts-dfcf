@@ -139,6 +139,9 @@ def _clean(monkeypatch):
     # 默认屏蔽 THS 主源（返回 None = 未配置/失败），既有用例走 AKShare 兜底路径；
     # THS 主源行为在 TestFetchZtPoolThsSource 中单独覆盖。
     monkeypatch.setattr(me, "_fetch_zt_pool_ths", lambda date_key=None: None)
+    # 默认屏蔽 curl_cffi TLS 兜底，避免模拟网络失败的用例真打外网；
+    # 兜底行为在 TestFetchFundFlow 中单独覆盖。
+    monkeypatch.setattr(me, "_curl_cffi_get_json", lambda *a, **k: None)
     yield
     me.reset_extra_cache()
 
@@ -425,6 +428,40 @@ class TestFetchFundFlow:
         assert "300001" in result, "绕开系统代理后首批应正常解析出票（不再 0 只）"
         assert captured["proxies"] == {"http": None, "https": None}, "请求必须强制直连"
 
+    def test_curl_cffi_tls_fallback_on_requests_reset(self, monkeypatch):
+        """requests 被东财 RemoteDisconnected 时，用 curl_cffi 浏览器指纹兜底。"""
+        import requests as _requests
+
+        net = _NetCounter(error=_requests.ConnectionError("Remote end closed connection"))
+        monkeypatch.setattr(me._requests, "get", net.get)
+        seen: list[str] = []
+
+        def fake_curl(url, params, timeout):
+            seen.append(params["secids"])
+            return {"rc": 0, "data": {"total": 1, "diff": _ff_rows("300001")}}
+
+        monkeypatch.setattr(me, "_curl_cffi_get_json", fake_curl)
+        box = {}
+        result = me._collect_fund_flow(box, time.time() + 60, codes=["300001"])
+        assert "300001" in result
+        assert seen and "0.300001" in seen[0]
+        assert box.get("done") is True
+
+    def test_failure_sets_visible_warning_and_success_clears(self, monkeypatch):
+        import requests as _requests
+
+        net = _NetCounter(error=_requests.ConnectionError("Remote end closed connection"))
+        monkeypatch.setattr(me._requests, "get", net.get)
+        assert me.fetch_fund_flow_rank() == {}
+        warning = me.fund_flow_warning()
+        assert "个股资金流获取失败" in warning and "ConnectionError" in warning
+
+        me.reset_extra_cache()
+        net2 = _NetCounter(rows_by_code=_ff_table("300001"))
+        monkeypatch.setattr(me._requests, "get", net2.get)
+        assert me.fetch_fund_flow_rank()
+        assert me.fund_flow_warning() == ""
+
     def test_deadline_partial_marks_not_done(self, monkeypatch):
         # 多批拉到一半超时：取消剩余任务，box["done"] 不置位 → 外层按部分快照处理
         # 第 2~6 批各放一个慢码，保证 deadline 到点时首批已收集、余批未完成。
@@ -481,6 +518,16 @@ class TestRegistration:
         assert extra_reqs, "注册码必须出现在某批 secids 里"
         gem_reqs = [req for req in net.requests if req and all(c.startswith("3") for c in req)]
         assert gem_reqs, "全集批存在"
+
+    def test_first_batch_stays_gem_anchor_with_registered_mainboard(self, monkeypatch):
+        """注册主板码追加在后，不改首批 300000-300499 锚点（快速失败语义不变）。"""
+        net = _NetCounter(rows_by_code={**_ff_table("300001"), "600519": _ff_rows("600519")[0]})
+        monkeypatch.setattr(me._requests, "get", net.get)
+        me.register_fund_flow_codes(["SH600519"])
+        me.fetch_fund_flow_rank()
+        assert net.requests and net.requests[0][0] == "300000"
+        assert all(c.startswith("300") for c in net.requests[0])
+        assert "600519" in [c for req in net.requests for c in req]
 
     def test_cache_hit_when_registered_subset_of_universe(self, monkeypatch):
         net = _NetCounter(rows_by_code=_ff_table("300001"))

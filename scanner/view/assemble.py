@@ -216,6 +216,15 @@ def build_scan_view(
     except EXTERNAL_FAILURES:
         pass
 
+    try:
+        from scanner.market_extra import fund_flow_warning
+
+        _flow_warning = fund_flow_warning()
+        if _flow_warning:
+            warnings.append(_flow_warning)
+    except EXTERNAL_FAILURES:
+        pass
+
     today_recs = get_today_recommendations(conn)
     if not today_recs:
         # 三段由调用方独立取数，不依赖今日推荐。三段全空时维持旧行为（返回 None，

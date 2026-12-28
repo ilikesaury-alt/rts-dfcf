@@ -222,3 +222,17 @@ def test_symbol_profile_requires_t1_and_supports_limit_pct(monkeypatch):
         assert lp.symbol_profile(conn, "SH600099", end="2026-12-15") is None
     finally:
         conn.close()
+
+
+def test_register_fund_flow_domain_adds_launch_pool_codes(monkeypatch):
+    import unified_scanner as us
+
+    calls = {"active": 0, "codes": []}
+    monkeypatch.setattr(us, "register_active_mainboard_fund_flow_codes", lambda conn: calls.__setitem__("active", 1))
+    monkeypatch.setattr(us.mbl_launch_pool, "launch_pool", lambda conn: {"SH600001": {}, "SZ002086": {}})
+    monkeypatch.setattr(us, "register_fund_flow_codes", lambda codes: calls["codes"].append(sorted(codes)))
+
+    us._register_fund_flow_domain(object())
+
+    assert calls["active"] == 1
+    assert calls["codes"] == [["SH600001", "SZ002086"]]

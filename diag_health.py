@@ -113,9 +113,11 @@ def print_label_gaps(conn: sqlite3.Connection) -> None:
     为空，说明回填链路断了（2026-12-08 曾因脚本从未自动跑 + 45 天窗口 bug
     累积 564 行空洞）。只统计信号日 +5 自然日 < 今天的行（近期标签尚未到期不算）。
     """
-    from datetime import date, timedelta
+    from datetime import datetime, timedelta
 
-    matured = (date.today() - timedelta(days=5)).isoformat()
+    from scanner.config import BEIJING_TZ
+
+    matured = (datetime.now(BEIJING_TZ).date() - timedelta(days=5)).isoformat()
     print("\n=== 次日标签空洞率（防回填断供）===")
     rows = conn.execute(
         "SELECT substr(date,1,7) m, COUNT(*) n, "

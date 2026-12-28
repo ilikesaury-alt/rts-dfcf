@@ -170,6 +170,21 @@ def test_flow_gate_disabled_by_switch(monkeypatch):
     assert _sym_set(view.main_rows) == {"SZ300001", "SZ300002"}
 
 
+def test_build_scan_view_surfaces_fund_flow_failure_warning(monkeypatch):
+    """f62 取数失败必须出现在 view.warnings（终端/面板可见），不能只剩空区。"""
+    import scanner.market_extra as me
+
+    conn = _rec_db()
+    today = now_beijing().date().isoformat()
+    _seed_five(conn, today)
+    monkeypatch.setattr(me, "fund_flow_warning", lambda: "个股资金流获取失败（ConnectionError: reset）")
+
+    view = build_scan_view(conn)
+
+    assert view is not None
+    assert "个股资金流获取失败（ConnectionError: reset）" in view.warnings
+
+
 # ── 决策层资金流门（2026-09-14 随决策层删除）──
 # 原先这里还有 `test_decision_flow_gate_blocks_pick`：决策层直连 DB 取数、不经
 # ScanView，故必须独立施加一次资金流出门，否则会出现「终端主表已剔掉、决策推荐里

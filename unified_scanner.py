@@ -31,7 +31,7 @@ if _ENV_FILE:
 else:
     load_dotenv()  # 从 .env 加载环境变量（飞书 webhook 等）
 
-from scanner import after_hours, crosssection, main_force_watch
+from scanner import after_hours, crosssection, main_force_watch, mbl_launch_pool
 from scanner.announcement_prefetch import request_prefetch
 from scanner.api import begin_quote_round, end_quote_round
 from scanner.backtest import backfill_outcomes
@@ -73,7 +73,7 @@ from scanner.fundamentals import start_fund_risk_warmup
 from scanner.historical_watch import run_historical_watch
 from scanner.hot_watch import run_hot_watch
 from scanner.log_utils import log_results
-from scanner.market_extra import register_active_mainboard_fund_flow_codes
+from scanner.market_extra import register_active_mainboard_fund_flow_codes, register_fund_flow_codes
 from scanner.models import RecommendationRow
 from scanner.offboard_watch import run_offboard_watch
 from scanner.onboard_anomaly import run_onboard_anomaly
@@ -460,6 +460,17 @@ def _observe_crosssection(conn, adapter, board_items: list[dict] | None) -> None
         logger.warning("横截面观察跳过（不影响主循环）: %s: %s", type(e).__name__, e)
 
 
+def _register_fund_flow_domain(conn) -> None:
+    """注册本轮 f62 取数域：活跃主板 ∪ 启动画像池（主力异动准入的主板候选）。"""
+    register_active_mainboard_fund_flow_codes(conn)
+    try:
+        pool = mbl_launch_pool.launch_pool(conn)
+        if pool:
+            register_fund_flow_codes(pool.keys())
+    except EXTERNAL_FAILURES as e:
+        logger.warning("启动画像池 f62 取数域注册跳过（不影响主循环）: %s: %s", type(e).__name__, e)
+
+
 def _observe_main_force(conn, adapter=None) -> None:
     """主力异动观察层接线点：f62 相邻快照增量 + 次日处置/结果回填，异常不影响主循环。"""
     if not main_force_watch.MF_ENABLED:
@@ -600,7 +611,7 @@ def run_scanner(interval: int, no_feishu: bool, no_panel: bool = False) -> None:
                 conn = _ensure_conn(conn)
                 begin_round_batch(conn)
                 begin_quote_round()
-                register_active_mainboard_fund_flow_codes(conn)
+                _register_fund_flow_domain(conn)
 
                 xq_raw = adapter.fetch_biaosheng()
                 _prof.mark("biaosheng")

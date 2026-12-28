@@ -49,6 +49,7 @@ select = [
     "C4",           # flake8-comprehensions
     "RET",          # flake8-return
     "SIM",          # flake8-simplify
+    "DTZ",          # flake8-datetimez：生产代码时间必须带时区（BEIJING_TZ）
 ]
 ignore = [
     "S101",  # assert：本项目在测试与数据断言中大量使用，属既有风格
@@ -66,8 +67,8 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "unified_scanner.py" = ["E402"]  # load_dotenv/win32 reconfigure 必须先于 config 导入（有意为之）
-"tests/*" = ["S105", "S106", "S311", "S608"]
-"scripts/*" = ["S603", "S607", "S608"]
+"tests/*" = ["S105", "S106", "S311", "S608", "DTZ"]
+"scripts/*" = ["S603", "S607", "S608", "DTZ"]
 # 研究脚本（scripts/mbl_*.py，2026-12 主板连扳启动点实证）：一次性分析工具，
 # 非生产链路、不进主程序。允许 bootstrap 用 random（S311）、允许短变量名与
 # 未用中间变量（分析草稿性质），生产代码不受影响。
